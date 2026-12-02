@@ -835,6 +835,8 @@ pub struct Engine {
     pub upload: crate::shaper::Limiter,
     /// When this device last woke one on its network for a peer
     last_wake: Mutex<Option<Instant>>,
+    /// Said once: the tunnel's own datagrams came back out of the TUN device
+    looped_warned: AtomicBool,
     /// Networks this device offers to route
     advertise_routes: watch::Sender<Vec<Ipv4Net>>,
     /// Networks the server approved for this device, as last told
@@ -993,6 +995,7 @@ impl Engine {
             relay_others: watch::channel(false).0,
             upload: Default::default(),
             last_wake: Mutex::new(None),
+            looped_warned: AtomicBool::new(false),
             advertise_routes: watch::channel(Vec::new()).0,
             own_routes: RwLock::new(Arc::from(Vec::new())),
             granted_routes: RwLock::new(Vec::new()),
@@ -1210,7 +1213,7 @@ impl Engine {
     /// pins the socket to the current interface.
     pub fn refresh_bypass(&self) {
         if let Err(e) = crate::exit::bypass(socket2::SockRef::from(&self.udp), false) {
-            tracing::debug!("re-pinning the UDP socket: {e}");
+            tracing::warn!("re-pinning the UDP socket to the physical interface: {e}");
         }
     }
 
@@ -1990,15 +1993,29 @@ impl Engine {
         job.runs.clear();
         let (bufs, sizes, n) = (&job.bufs, &job.sizes, job.n);
         let ipv4 = |j: usize| sizes[j] >= 20 && bufs[j][0] >> 4 == 4;
+        let looped =
+            |j: usize| own_tunnel_datagram(&bufs[j][..sizes[j]], self.self_ip, self.listen_port);
         let mut i = 0;
         while i < n {
             if !ipv4(i) {
                 i += 1; // IPv4 only
                 continue;
             }
+            // The tunnel's own datagrams, routed into the tunnel because the
+            // socket's bypass did not hold: carrying them would hand the peer
+            // our mesh address as a direct endpoint, which loops
+            if looped(i) {
+                if !self.looped_warned.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(
+                        "the tunnel's own packets are routed into the tunnel (the exit-node bypass of its socket did not hold); dropping them, so peers are reached through the relay"
+                    );
+                }
+                i += 1;
+                continue;
+            }
             let dst_ip: [u8; 4] = bufs[i][16..20].try_into().unwrap();
             let mut end = i + 1;
-            while end < n && ipv4(end) && bufs[end][16..20] == dst_ip {
+            while end < n && ipv4(end) && bufs[end][16..20] == dst_ip && !looped(end) {
                 end += 1;
             }
             let range = i..end;
@@ -2333,6 +2350,13 @@ impl Engine {
             let mut batch = free.recv().await.context("tun-write stage stopped")?;
             let c0 = Instant::now();
             for train in &job {
+                // A datagram from inside the mesh came through the tunnel
+                // itself. Taking its source as a direct endpoint would send
+                // our answers back into the tunnel, where they loop and die
+                if matches!(train.src.ip(), IpAddr::V4(ip) if self.mesh.contains(ip)) {
+                    tracing::trace!(src = %train.src, "dropping a tunnel datagram that came through the tunnel");
+                    continue;
+                }
                 self.receive_run(
                     train.buf[..train.len].chunks(train.stride),
                     Src::Udp(train.src),
@@ -3464,6 +3488,21 @@ fn public_ip(ip: IpAddr, mesh: Ipv4Net) -> bool {
     }
 }
 
+/// Whether an IP packet read from the TUN device is one of the tunnel's own
+/// datagrams (WireGuard, STUN, probes): UDP from this device's mesh address
+/// and the tunnel socket's port, which no other program can hold
+fn own_tunnel_datagram(p: &[u8], self_ip: Ipv4Addr, port: u16) -> bool {
+    if p.len() < 28 || p[0] >> 4 != 4 || p[9] != 17 || p[12..16] != self_ip.octets() {
+        return false;
+    }
+    // Later fragments carry no ports
+    if u16::from_be_bytes([p[6], p[7]]) & 0x1fff != 0 {
+        return false;
+    }
+    let l4 = (p[0] & 0x0f) as usize * 4;
+    l4 >= 20 && p.get(l4..l4 + 2) == Some(&port.to_be_bytes()[..])
+}
+
 /// IPv4 peers of a dual-stack socket show up as ::ffff:a.b.c.d
 fn canonical(addr: SocketAddr) -> SocketAddr {
     SocketAddr::new(addr.ip().to_canonical(), addr.port())
@@ -3675,6 +3714,32 @@ mod tests {
             bind_udp(port).unwrap_err().kind(),
             std::io::ErrorKind::AddrInUse
         );
+    }
+
+    #[test]
+    fn own_datagrams_are_told_from_other_traffic() {
+        let me = Ipv4Addr::new(100, 64, 0, 3);
+        let packet = |src: Ipv4Addr, proto: u8, sport: u16, frag: u16| {
+            let mut p = vec![0u8; 60];
+            p[0] = 0x45;
+            p[6..8].copy_from_slice(&frag.to_be_bytes());
+            p[9] = proto;
+            p[12..16].copy_from_slice(&src.octets());
+            p[16..20].copy_from_slice(&[203, 0, 113, 9]);
+            p[20..22].copy_from_slice(&sport.to_be_bytes());
+            p[22..24].copy_from_slice(&41641u16.to_be_bytes());
+            p
+        };
+        // WireGuard or STUN from our socket, sent into the tunnel by the system
+        assert!(own_tunnel_datagram(&packet(me, 17, 57633, 0), me, 57633));
+        // Another program's UDP, TCP from the same port number, a forwarded
+        // peer's packet, a later fragment, a runt
+        assert!(!own_tunnel_datagram(&packet(me, 17, 50000, 0), me, 57633));
+        assert!(!own_tunnel_datagram(&packet(me, 6, 57633, 0), me, 57633));
+        let other = Ipv4Addr::new(100, 64, 0, 9);
+        assert!(!own_tunnel_datagram(&packet(other, 17, 57633, 0), me, 57633));
+        assert!(!own_tunnel_datagram(&packet(me, 17, 57633, 185), me, 57633));
+        assert!(!own_tunnel_datagram(&packet(me, 17, 57633, 0)[..24], me, 57633));
     }
 
     #[test]

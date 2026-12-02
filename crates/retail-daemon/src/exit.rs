@@ -963,22 +963,29 @@ mod windows {
         // IPv4 takes the index in network byte order, IPv6 in host order
         let v4 = index.to_be();
         // SAFETY: valid socket handle and option buffers of the stated size
-        // Errors are ignored because only the option matching the socket's family applies
-        unsafe {
-            setsockopt(
-                raw,
-                IPPROTO_IP,
-                IP_UNICAST_IF,
-                (&v4 as *const u32).cast(),
-                4,
-            );
-            setsockopt(
-                raw,
-                IPPROTO_IPV6,
-                IPV6_UNICAST_IF,
-                (&index as *const u32).cast(),
-                4,
-            );
+        let (ok4, ok6) = unsafe {
+            (
+                setsockopt(
+                    raw,
+                    IPPROTO_IP,
+                    IP_UNICAST_IF,
+                    (&v4 as *const u32).cast(),
+                    4,
+                ) == 0,
+                setsockopt(
+                    raw,
+                    IPPROTO_IPV6,
+                    IPV6_UNICAST_IF,
+                    (&index as *const u32).cast(),
+                    4,
+                ) == 0,
+            )
+        };
+        // Only the option matching the socket's family applies (both on a
+        // dual-stack socket), so one refusal is expected. Both refused means
+        // the socket follows the routing table, into the tunnel
+        if !ok4 && !ok6 {
+            return Err(io::Error::last_os_error());
         }
         Ok(())
     }
