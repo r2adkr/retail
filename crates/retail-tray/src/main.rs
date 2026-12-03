@@ -2730,6 +2730,7 @@ mod preview {
             },
         };
         let mut n = Notice::new("preview".into(), body, dark);
+        n.rate = 48_000_000.0;
         let h = n.height(&fonts);
         save(out, WIDTH, h, |pix, s| n.render(&fonts, pix, s))
     }

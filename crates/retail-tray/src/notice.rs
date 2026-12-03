@@ -61,6 +61,11 @@ pub struct Notice {
     pub cursor: Option<(f32, f32)>,
     /// When it closes by itself
     pub expires: Option<Instant>,
+    /// When the bytes began to move, and a recent (time, bytes) for the speed
+    since: Option<Instant>,
+    recent: Option<(Instant, u64)>,
+    /// Bytes per second, smoothed
+    pub rate: f64,
     regions: Vec<(Rect, Action)>,
 }
 
@@ -72,6 +77,9 @@ impl Notice {
             dark,
             cursor: None,
             expires: None,
+            since: None,
+            recent: None,
+            rate: 0.0,
             regions: Vec::new(),
         };
         n.set(body);
@@ -79,6 +87,29 @@ impl Notice {
     }
 
     pub fn set(&mut self, body: Body) {
+        if let Body::Busy {
+            done,
+            total: Some(_),
+            ..
+        } = body
+        {
+            let now = Instant::now();
+            self.since.get_or_insert(now);
+            if let Some((at, before)) = self.recent {
+                let secs = now.duration_since(at).as_secs_f64();
+                if secs >= 0.5 {
+                    let r = done.saturating_sub(before) as f64 / secs;
+                    self.rate = if self.rate == 0.0 {
+                        r
+                    } else {
+                        self.rate * 0.6 + r * 0.4
+                    };
+                    self.recent = Some((now, done));
+                }
+            } else {
+                self.recent = Some((now, done));
+            }
+        }
         self.expires = matches!(body, Body::Done { .. }).then(|| Instant::now() + DONE_FOR);
         self.body = body;
     }
@@ -121,8 +152,11 @@ impl Notice {
     pub fn height(&self, fonts: &Fonts) -> f32 {
         let lines = self.lines(fonts).len().max(1) as f32;
         let mut h = PAD + 20.0 + lines * LINE_H;
-        if matches!(self.body, Body::Busy { .. }) {
+        if let Body::Busy { total, .. } = self.body {
             h += 14.0;
+            if total.is_some() {
+                h += 18.0;
+            }
         }
         if self.has_buttons() {
             h += 12.0 + BUTTON_H;
@@ -197,6 +231,19 @@ impl Notice {
                     Some(total) if *total > 0 => {
                         let f = (*done as f32 / *total as f32).clamp(0.0, 1.0);
                         c.fill_rrect(TEXT_X, y, (w * f).max(4.0), 4.0, 2.0, t.accent);
+                        let pct = format!("{}%", (f * 100.0).floor());
+                        let line = gauge(*done, *total, self.rate);
+                        c.text(&line, TEXT_X, y + 22.0, 12.0, Weight::Regular, t.dim, None);
+                        let pw = c.measure(&pct, 12.0, Weight::Semibold);
+                        c.text(
+                            &pct,
+                            TEXT_X + w - pw,
+                            y + 22.0,
+                            12.0,
+                            Weight::Semibold,
+                            t.text,
+                            None,
+                        );
                     }
                     // Waiting for an answer: no amount yet
                     _ => c.fill_rrect(TEXT_X, y, w * 0.25, 4.0, 2.0, t.gray),
@@ -284,6 +331,24 @@ impl Notice {
         );
         self.regions.push((r, action));
     }
+}
+
+/// "412 MB / 1.0 GB · 45 MB/s · 23 s left"
+fn gauge(done: u64, total: u64, rate: f64) -> String {
+    let mut s = format!("{} / {}", bytes(done), bytes(total));
+    if rate >= 1.0 {
+        s.push_str(&format!(" · {}/s", bytes(rate as u64)));
+        let left = (total.saturating_sub(done) as f64 / rate).ceil() as u64;
+        let left = if left >= 3600 {
+            format!("{}h {}m", left / 3600, left % 3600 / 60)
+        } else if left >= 60 {
+            format!("{}m {}s", left / 60, left % 60)
+        } else {
+            format!("{left}s")
+        };
+        s.push_str(&format!(" · {}", trf("{time} left", &[("time", &left)])));
+    }
+    s
 }
 
 /// `text` in lines no wider than `w` at the notice's text size
