@@ -380,6 +380,9 @@ exit_checks() {  # scenario ip_b
     local bw
     bw=$(nsx hA iperf3 -c 203.0.113.80 -t 4 -J 2>/dev/null | jq -r '.end.sum_received.bits_per_second / 1e6 | floor' 2>/dev/null)
     echo "  iperf3 A->internet via exit: ${bw:-failed} Mbit/s"
+    local down
+    down=$(nsx hA iperf3 -c 203.0.113.80 -R -t 4 -J 2>/dev/null | jq -r '.end.sum_received.bits_per_second / 1e6 | floor' 2>/dev/null)
+    echo "  iperf3 internet->A via exit: ${down:-failed} Mbit/s"
     pkill -x iperf3 || true
     [ -n "$bw" ] && [ "$bw" != null ] || ok=0
 
