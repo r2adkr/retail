@@ -38,14 +38,17 @@ pub fn bind_unix(
     let Some(path) = retail_proto::local::macos_socket_path(addr) else {
         return Ok(None);
     };
-    let dir = path.parent().context("the local API socket needs a directory")?;
+    let dir = path
+        .parent()
+        .context("the local API socket needs a directory")?;
     // /var/run is group-writable on macOS. A directory directly under
     // /private/var can keep the entire socket path protected.
     anyhow::ensure!(
         dir.parent().is_some_and(retail_proto::programs::root_only),
         "the local API socket parent is writable by users other than root"
     );
-    retail_proto::programs::make_root_only(dir).context("creating the local API socket directory")?;
+    retail_proto::programs::make_root_only(dir)
+        .context("creating the local API socket directory")?;
     if let Some(stale) = retail_proto::local::macos_socket(addr)? {
         std::fs::remove_file(stale).context("removing the old local API socket")?;
     }

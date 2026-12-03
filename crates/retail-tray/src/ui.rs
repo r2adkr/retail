@@ -614,7 +614,9 @@ impl Ui {
             View::Status(s) => match (s.state, s.control_connected) {
                 (BackendState::NeedsLogin, _) => (tr("Login needed"), t.amber),
                 (BackendState::Stopped, _) => (tr("Disconnected"), t.gray),
-                (BackendState::Running, _) if s.prefs.exit_node.is_some() && s.exit_routes_active == Some(false) => {
+                (BackendState::Running, _)
+                    if s.prefs.exit_node.is_some() && s.exit_routes_active == Some(false) =>
+                {
                     (tr("Exit Node routing failed"), t.red)
                 }
                 (BackendState::Running, true) => match exit_in_use(s) {

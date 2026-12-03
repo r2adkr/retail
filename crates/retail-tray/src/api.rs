@@ -404,13 +404,16 @@ impl<T: Read + Write> Stream for T {}
 fn connect(addr: SocketAddr, verify: bool, timeout: Duration) -> Result<Box<dyn Stream>, String> {
     let unavailable = |_| tr("retaild is not running").to_string();
     #[cfg(target_os = "macos")]
-    if let Some((stream, _)) = retail_proto::local::connect_macos(addr).map_err(|e| e.to_string())? {
+    if let Some((stream, _)) =
+        retail_proto::local::connect_macos(addr).map_err(|e| e.to_string())?
+    {
         stream.set_read_timeout(Some(timeout)).ok();
         stream.set_write_timeout(Some(timeout)).ok();
         return Ok(Box::new(stream));
     }
 
-    let stream = TcpStream::connect_timeout(&addr, Duration::from_millis(800)).map_err(unavailable)?;
+    let stream =
+        TcpStream::connect_timeout(&addr, Duration::from_millis(800)).map_err(unavailable)?;
     // Changes carry invite codes, passwords and backups, and their answers
     // are acted on. Check the listener before sending anything to it.
     if verify {

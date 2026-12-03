@@ -360,21 +360,30 @@ impl App {
             ThemePref::Light => Some(Theme::Light),
             ThemePref::Dark => Some(Theme::Dark),
         };
+        // A screen too short for the page gets a window that fits, which scrolls
+        let monitor = el.primary_monitor();
+        self.settings.scroll = 0.0;
+        self.settings.max_view = monitor.as_ref().map_or(f32::MAX, |m| {
+            let h = m.size().to_logical::<f64>(m.scale_factor()).height as f32;
+            // The taskbar or menu bar and the title bar stay clear
+            (h - 96.0 - chrome::top()).max(320.0)
+        });
+        let view = self.settings.view_height();
         let mut attrs = Window::default_attributes()
             .with_title("retail Settings")
             .with_resizable(false)
             .with_theme(theme)
             .with_inner_size(LogicalSize::new(
                 settings::WIDTH as f64,
-                (self.settings.height() + chrome::top()) as f64,
+                (view + chrome::top()) as f64,
             ));
         attrs = chrome::attributes(attrs);
-        if let Some(m) = el.primary_monitor() {
+        if let Some(m) = monitor {
             let ms = m.size().to_logical::<f64>(m.scale_factor());
             let mp = m.position().to_logical::<f64>(m.scale_factor());
             attrs = attrs.with_position(LogicalPosition::new(
                 mp.x + (ms.width - settings::WIDTH as f64) / 2.0,
-                mp.y + ((ms.height - self.settings.height() as f64) / 2.5).max(0.0),
+                mp.y + ((ms.height - (view + chrome::top()) as f64) / 2.5).max(0.0),
             ));
         }
         match Canvas::new(el, attrs) {
@@ -404,12 +413,14 @@ impl App {
 
     fn redraw_settings(&mut self) {
         let (st, fonts) = (&mut self.settings, &self.fonts);
-        let h = st.height() + chrome::top();
-        let (dark, pointer) = (st.dark, st.cursor.map(chrome::to_window));
+        st.clamp_scroll();
+        let h = st.view_height() + chrome::top();
+        let pointer = st.cursor.map(|p| chrome::to_window(st.to_view(p)));
+        let dark = st.dark;
         if let Some(w) = &mut self.settings_win {
             w.present(settings::WIDTH, h, |pix, scale| {
                 chrome::frame(pix, fonts, scale, settings::WIDTH, dark, pointer, |pix| {
-                    st.render(fonts, pix, scale)
+                    st.render_view(fonts, pix, scale)
                 })
             });
         }
@@ -737,6 +748,7 @@ impl App {
                 st.tab = tab;
                 st.focus = None;
                 st.peer_scroll = 0;
+                st.scroll = 0.0;
             }
             SettingsAction::ForgetServer(server) => {
                 st.busy = Some(Instant::now());
@@ -1376,10 +1388,11 @@ impl ApplicationHandler<UserEvent> for App {
                 WindowEvent::RedrawRequested => self.redraw_settings(),
                 WindowEvent::CloseRequested => self.close_settings(),
                 WindowEvent::CursorMoved { position, .. } => {
-                    self.settings.cursor = Some(chrome::to_content((
+                    let at = chrome::to_content((
                         (position.x / scale) as f32,
                         (position.y / scale) as f32,
-                    )));
+                    ));
+                    self.settings.cursor = Some(self.settings.to_page(at));
                     self.redraw_settings();
                 }
                 WindowEvent::CursorLeft { .. } => {
@@ -1394,7 +1407,8 @@ impl ApplicationHandler<UserEvent> for App {
                     let Some(at) = self.settings.cursor else {
                         return;
                     };
-                    match chrome::button_at(settings::WIDTH, chrome::to_window(at)) {
+                    let in_window = chrome::to_window(self.settings.to_view(at));
+                    match chrome::button_at(settings::WIDTH, in_window) {
                         Some(chrome::Button::Close) => return self.close_settings(),
                         Some(chrome::Button::Minimize) => {
                             self.settings.cursor = None;
@@ -1417,7 +1431,7 @@ impl ApplicationHandler<UserEvent> for App {
                         Some(a) => self.run_settings_action(a),
                         None => {
                             self.settings.focus = None;
-                            if chrome::drags(chrome::to_window(at))
+                            if chrome::drags(in_window)
                                 && let Some(s) = &self.settings_win
                             {
                                 let _ = s.window.drag_window();
@@ -1445,7 +1459,20 @@ impl ApplicationHandler<UserEvent> for App {
                         Some((x, y)) if rows != 0 && st.over_peer_list(x, y) => {
                             st.scroll_peers(rows)
                         }
-                        _ => false,
+                        // The page itself, when the window is shorter than it
+                        _ => {
+                            let px = match delta {
+                                MouseScrollDelta::LineDelta(_, y) => -y * 48.0,
+                                MouseScrollDelta::PixelDelta(p) => (-p.y / scale) as f32,
+                            };
+                            let before = st.cursor.map(|p| st.to_view(p));
+                            let moved = st.scroll_page(px);
+                            // The pointer stays put on screen while the page moves under it
+                            if moved && let Some(p) = before {
+                                st.cursor = Some(st.to_page(p));
+                            }
+                            moved
+                        }
                     };
                     if scrolled {
                         self.redraw_settings();
@@ -2283,10 +2310,21 @@ mod preview {
                 true,
             ));
         }
+        // A short screen: the window fits it and the page scrolls
+        if let Some(h) = std::env::var("RETAIL_PREVIEW_MAX_H")
+            .ok()
+            .and_then(|v| v.parse().ok())
+        {
+            st.max_view = h;
+            st.scroll = std::env::var("RETAIL_PREVIEW_SCROLL")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0.0);
+        }
         let w = crate::settings::WIDTH;
-        save(out, w, st.height() + crate::chrome::top(), |pix, s| {
+        save(out, w, st.view_height() + crate::chrome::top(), |pix, s| {
             crate::chrome::frame(pix, &fonts, s, w, dark, None, |pix| {
-                st.render(&fonts, pix, s)
+                st.render_view(&fonts, pix, s)
             })
         })
     }

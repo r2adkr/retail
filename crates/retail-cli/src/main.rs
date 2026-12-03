@@ -1290,7 +1290,10 @@ fn print_status(st: &StatusResponse) {
             ),
         }
     } else if let Some(key) = st.prefs.exit_node {
-        println!("exit:    {} configured (tunnel routes inactive)", key.short());
+        println!(
+            "exit:    {} configured (tunnel routes inactive)",
+            key.short()
+        );
     }
     if st.prefs.advertise_exit_node {
         println!("offer:   this device is an exit node for the others");

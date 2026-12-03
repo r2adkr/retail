@@ -3737,9 +3737,17 @@ mod tests {
         assert!(!own_tunnel_datagram(&packet(me, 17, 50000, 0), me, 57633));
         assert!(!own_tunnel_datagram(&packet(me, 6, 57633, 0), me, 57633));
         let other = Ipv4Addr::new(100, 64, 0, 9);
-        assert!(!own_tunnel_datagram(&packet(other, 17, 57633, 0), me, 57633));
+        assert!(!own_tunnel_datagram(
+            &packet(other, 17, 57633, 0),
+            me,
+            57633
+        ));
         assert!(!own_tunnel_datagram(&packet(me, 17, 57633, 185), me, 57633));
-        assert!(!own_tunnel_datagram(&packet(me, 17, 57633, 0)[..24], me, 57633));
+        assert!(!own_tunnel_datagram(
+            &packet(me, 17, 57633, 0)[..24],
+            me,
+            57633
+        ));
     }
 
     #[test]

@@ -589,7 +589,10 @@ fn stop_installed_tray(paths: &[PathBuf]) -> Result<(), String> {
         let mut path = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
         // SAFETY: the output buffer is writable and sized for proc_pidpath.
         let len = unsafe { libc::proc_pidpath(pid, path.as_mut_ptr().cast(), path.len() as u32) };
-        len > 0 && paths.iter().any(|p| p.as_os_str().as_bytes() == &path[..len as usize])
+        len > 0
+            && paths
+                .iter()
+                .any(|p| p.as_os_str().as_bytes() == &path[..len as usize])
     };
     // SAFETY: geteuid has no preconditions.
     let uid = std::env::var("RETAIL_INSTALL_UID")

@@ -15,9 +15,13 @@ pub const ADMIN_HEADER: &str = "x-retail-admin";
 /// The system daemon's socket, in a directory only root can modify.
 #[cfg(target_os = "macos")]
 pub fn macos_socket_path(addr: std::net::SocketAddr) -> Option<PathBuf> {
-    addr.ip()
-        .is_loopback()
-        .then(|| PathBuf::from(format!("/private/var/retail/api-{}-{}.sock", addr.ip(), addr.port())))
+    addr.ip().is_loopback().then(|| {
+        PathBuf::from(format!(
+            "/private/var/retail/api-{}-{}.sock",
+            addr.ip(),
+            addr.port()
+        ))
+    })
 }
 
 /// Older daemons and unprivileged development instances still use TCP.

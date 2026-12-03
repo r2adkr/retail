@@ -379,7 +379,9 @@ impl App {
             ))];
         };
         let (state, color) = match s.state {
-            BackendState::Running if s.prefs.exit_node.is_some() && s.exit_routes_active == Some(false) => {
+            BackendState::Running
+                if s.prefs.exit_node.is_some() && s.exit_routes_active == Some(false) =>
+            {
                 ("● connected, Exit Node routing failed", Color::Yellow)
             }
             BackendState::Running if s.control_connected => ("● connected", Color::Green),

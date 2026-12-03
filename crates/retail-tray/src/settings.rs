@@ -69,6 +69,8 @@ const UPLOAD_STEPS: [u32; 9] = [0, 5, 10, 20, 50, 100, 200, 500, 1000];
 /// The About card: version, then the update row and the automatic-update toggle
 const ABOUT_H: f32 = 60.0 + 64.0 + 60.0;
 const ROW_H: f32 = 50.0;
+/// The title and tabs, which stay at the top while the page scrolls
+const HEADER_H: f32 = 64.0;
 /// Saved servers shown at once; more scroll
 const MAX_ROWS: usize = 4;
 /// The usage card: totals, time connected, this connection, memory
@@ -117,6 +119,10 @@ pub struct Settings {
     pub confirm_logout: Option<Instant>,
     /// Whether the daemon is coming back from an update, or being started
     pub daemon: crate::ui::DaemonWait,
+    /// How far the page is scrolled, when it is taller than the window
+    pub scroll: f32,
+    /// The tallest the window's content may be on its screen
+    pub max_view: f32,
     regions: Vec<(Rect, SettingsAction)>,
 }
 
@@ -146,6 +152,8 @@ impl Settings {
             message: None,
             confirm_logout: None,
             daemon: Default::default(),
+            scroll: 0.0,
+            max_view: f32::MAX,
             regions: Vec::new(),
         }
     }
@@ -304,6 +312,97 @@ impl Settings {
     /// The "this device" section (exit-node offer) shows once logged in
     fn show_network(&self) -> bool {
         self.logged_in() && !self.show_form() && !self.show_list()
+    }
+
+    /// The window's content height: the page, or less on a small screen
+    pub fn view_height(&self) -> f32 {
+        self.height().min(self.max_view)
+    }
+
+    /// Scrolls the page by `px`; false when it did not move
+    pub fn scroll_page(&mut self, px: f32) -> bool {
+        let before = self.scroll;
+        self.clamp_scroll();
+        self.scroll = (self.scroll + px).clamp(0.0, self.height() - self.view_height());
+        self.scroll != before
+    }
+
+    pub fn clamp_scroll(&mut self) {
+        self.scroll = self
+            .scroll
+            .clamp(0.0, (self.height() - self.view_height()).max(0.0));
+    }
+
+    /// A point in the window's content to one on the page (the title and
+    /// tabs stay put)
+    pub fn to_page(&self, p: (f32, f32)) -> (f32, f32) {
+        if p.1 < HEADER_H {
+            p
+        } else {
+            (p.0, p.1 + self.scroll)
+        }
+    }
+
+    /// A point on the page to one in the window's content
+    pub fn to_view(&self, p: (f32, f32)) -> (f32, f32) {
+        if p.1 < HEADER_H {
+            p
+        } else {
+            (p.0, p.1 - self.scroll)
+        }
+    }
+
+    /// Draws the page scrolled into `pix` (the window's content), with a
+    /// scroll bar when it does not fit
+    pub fn render_view(&mut self, fonts: &Fonts, pix: &mut Pixmap, scale: f32) {
+        self.clamp_scroll();
+        let (page_h, view_h) = (self.height(), self.view_height());
+        if page_h <= view_h + 0.5 {
+            return self.render(fonts, pix, scale);
+        }
+        let Some(mut page) = Pixmap::new(pix.width(), (page_h * scale).ceil() as u32) else {
+            return self.render(fonts, pix, scale);
+        };
+        self.render(fonts, &mut page, scale);
+        pix.draw_pixmap(
+            0,
+            -(self.scroll * scale).round() as i32,
+            page.as_ref(),
+            &tiny_skia::PixmapPaint::default(),
+            tiny_skia::Transform::identity(),
+            None,
+        );
+        // The title and tabs over it, as they are at the top
+        let header = (HEADER_H * scale).round() as u32;
+        if self.scroll > 0.0
+            && let Some(top) = tiny_skia::IntRect::from_xywh(0, 0, page.width(), header)
+                .and_then(|r| page.clone_rect(r))
+        {
+            pix.draw_pixmap(
+                0,
+                0,
+                top.as_ref(),
+                &tiny_skia::PixmapPaint::default(),
+                tiny_skia::Transform::identity(),
+                None,
+            );
+        }
+        let t = Theme::new(self.dark);
+        let mut c = Canvas { pix, fonts, scale };
+        if self.scroll > 0.0 {
+            c.hline(0.0, WIDTH, HEADER_H, t.border);
+        }
+        let track = view_h - HEADER_H;
+        let thumb = (track * view_h / page_h).max(32.0);
+        let y = HEADER_H + (track - thumb) * self.scroll / (page_h - view_h);
+        c.fill_rrect(
+            WIDTH - 7.0,
+            y + 2.0,
+            4.0,
+            thumb - 4.0,
+            2.0,
+            with_alpha(t.dim, 0.5),
+        );
     }
 
     pub fn height(&self) -> f32 {

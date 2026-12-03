@@ -288,29 +288,29 @@ async fn main() -> Result<()> {
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
-        .with_graceful_shutdown(async move {
-            tokio::select! {
-                _ = shutdown_signal() => {}
-                _ = shutdown_backend.updater.restart.notified() => {}
-                _ = shutdown_backend.stop_requested.notified() => {}
-            }
-            tracing::info!("shutting down");
-            // Nothing comes back up behind the shutdown
-            resume.abort();
-            shutdown_backend.shutdown().await;
-            #[cfg(target_os = "macos")]
-            {
-                let _ = unix_stop.send(());
-                if let Some(task) = unix_task {
-                    match task.await {
-                        Ok(Ok(())) => {}
-                        Ok(Err(e)) => tracing::warn!("local API socket: {e}"),
-                        Err(e) => tracing::warn!("local API socket task: {e}"),
-                    }
+    .with_graceful_shutdown(async move {
+        tokio::select! {
+            _ = shutdown_signal() => {}
+            _ = shutdown_backend.updater.restart.notified() => {}
+            _ = shutdown_backend.stop_requested.notified() => {}
+        }
+        tracing::info!("shutting down");
+        // Nothing comes back up behind the shutdown
+        resume.abort();
+        shutdown_backend.shutdown().await;
+        #[cfg(target_os = "macos")]
+        {
+            let _ = unix_stop.send(());
+            if let Some(task) = unix_task {
+                match task.await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => tracing::warn!("local API socket: {e}"),
+                    Err(e) => tracing::warn!("local API socket task: {e}"),
                 }
             }
-        })
-        .await?;
+        }
+    })
+    .await?;
     if updater.restarting() {
         update::restart_after_exit();
     }
