@@ -24,6 +24,7 @@ mod i18n;
 mod icon;
 mod input;
 mod install;
+mod notice;
 mod settings;
 mod setup;
 mod sysproxy;
@@ -66,6 +67,16 @@ pub enum UserEvent {
     #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
     Activated,
     Api(ApiEvent),
+    /// Shows or updates the notice with this key (files.rs)
+    Notice(String, notice::Body),
+    /// The offer is gone: its notice closes if it is still asking
+    OfferGone(u64),
+}
+
+/// A notice and its window
+struct NoticeWin {
+    n: notice::Notice,
+    c: Canvas,
 }
 
 struct Canvas {
@@ -135,6 +146,7 @@ struct App {
     settings_win: Option<Canvas>,
     dashboard: Dashboard,
     dashboard_win: Option<Canvas>,
+    notices: Vec<NoticeWin>,
     tray: Option<Tray>,
     commands: mpsc::Sender<Command>,
     api: SocketAddr,
@@ -181,6 +193,10 @@ impl App {
         self.ui.dark = dark;
         self.settings.dark = dark;
         self.dashboard.dark = dark;
+        for w in &mut self.notices {
+            w.n.dark = dark;
+            w.c.window.request_redraw();
+        }
         self.settings.theme = self.config.theme;
         let theme = match self.config.theme {
             ThemePref::System => None,
@@ -194,6 +210,136 @@ impl App {
             w.window.set_theme(theme);
         }
         self.redraw_all();
+    }
+
+    fn show_notice(&mut self, el: &ActiveEventLoop, key: String, body: notice::Body) {
+        if let Some(w) = self.notices.iter_mut().find(|w| w.n.key == key) {
+            w.n.set(body);
+        } else {
+            let n = notice::Notice::new(key, body, self.dark());
+            let h = n.height(&self.fonts);
+            let attrs = Window::default_attributes()
+                .with_title("retail")
+                .with_decorations(false)
+                .with_resizable(false)
+                .with_active(false)
+                .with_window_level(WindowLevel::AlwaysOnTop)
+                .with_inner_size(LogicalSize::new(notice::WIDTH as f64, h as f64));
+            #[cfg(windows)]
+            let attrs = {
+                use winit::platform::windows::WindowAttributesExtWindows;
+                attrs.with_skip_taskbar(true)
+            };
+            match Canvas::new(el, attrs) {
+                Ok(c) => {
+                    #[cfg(windows)]
+                    round_corners(&c.window);
+                    self.notices.push(NoticeWin { n, c });
+                }
+                Err(e) => return eprintln!("retail-tray: cannot show a notice: {e}"),
+            }
+        }
+        self.place_notices();
+    }
+
+    /// Stacks the notices at the screen's corner: the newest nearest it.
+    /// Bottom right (above the taskbar), or top right under macOS's menu bar.
+    fn place_notices(&mut self) {
+        let Some(m) = self
+            .notices
+            .first()
+            .and_then(|w| w.c.window.primary_monitor())
+        else {
+            return;
+        };
+        let scale = m.scale_factor();
+        let size = m.size().to_logical::<f64>(scale);
+        let origin = m.position().to_logical::<f64>(scale);
+        let x = origin.x + size.width - notice::WIDTH as f64 - 16.0;
+        let mut offset = if cfg!(target_os = "macos") {
+            36.0
+        } else {
+            64.0
+        };
+        for w in self.notices.iter().rev() {
+            let h = w.n.height(&self.fonts) as f64;
+            let y = if cfg!(target_os = "macos") {
+                origin.y + offset
+            } else {
+                origin.y + size.height - offset - h
+            };
+            offset += h + 10.0;
+            let _ =
+                w.c.window
+                    .request_inner_size(LogicalSize::new(notice::WIDTH as f64, h));
+            w.c.window.set_outer_position(LogicalPosition::new(x, y));
+            w.c.window.request_redraw();
+        }
+    }
+
+    fn close_notice(&mut self, i: usize) {
+        self.notices.remove(i);
+        self.place_notices();
+    }
+
+    fn redraw_notice(&mut self, i: usize) {
+        let fonts = &self.fonts;
+        let Some(w) = self.notices.get_mut(i) else {
+            return;
+        };
+        let h = w.n.height(fonts);
+        let n = &mut w.n;
+        w.c.present(notice::WIDTH, h, |pix, scale| n.render(fonts, pix, scale));
+    }
+
+    fn notice_event(&mut self, i: usize, event: WindowEvent) {
+        let scale = self.notices[i].c.scale();
+        match event {
+            WindowEvent::RedrawRequested
+            | WindowEvent::ScaleFactorChanged { .. }
+            | WindowEvent::Resized(_) => self.redraw_notice(i),
+            WindowEvent::CursorMoved { position, .. } => {
+                let w = &mut self.notices[i];
+                w.n.cursor = Some(((position.x / scale) as f32, (position.y / scale) as f32));
+                w.n.hold();
+                self.redraw_notice(i);
+            }
+            WindowEvent::CursorLeft { .. } => {
+                self.notices[i].n.cursor = None;
+                self.redraw_notice(i);
+            }
+            WindowEvent::MouseInput {
+                state: ElementState::Pressed,
+                button: MouseButton::Left,
+                ..
+            } => {
+                let w = &self.notices[i];
+                let Some((x, y)) = w.n.cursor else { return };
+                let api = self.api;
+                match w.n.action_at(x, y) {
+                    Some(notice::Action::Accept(id, name)) => {
+                        std::thread::spawn(move || files::accept(api, id, &name));
+                    }
+                    Some(notice::Action::Decline(id)) => {
+                        std::thread::spawn(move || files::decline(api, id));
+                        self.close_notice(i);
+                    }
+                    Some(notice::Action::Show(file)) => {
+                        notice::show_in_folder(&file);
+                        self.close_notice(i);
+                    }
+                    Some(notice::Action::Close) => {
+                        // Closing an offer answers it
+                        if let notice::Body::Offer { id, .. } = w.n.body {
+                            std::thread::spawn(move || files::decline(api, id));
+                        }
+                        self.close_notice(i);
+                    }
+                    None => {}
+                }
+            }
+            _ => {}
+        }
     }
 
     fn create_popup(&mut self, el: &ActiveEventLoop) -> Result<(), String> {
@@ -951,7 +1097,7 @@ impl App {
         };
         self.settings.view = self.ui.view.clone();
         if let View::Status(s) = &self.ui.view {
-            files::on_offers(self.api, &s.file_offers);
+            files::on_offers(&s.file_offers);
             let update = s.update.clone();
             let auto = s.prefs.auto_update;
             self.after_update();
@@ -1138,8 +1284,19 @@ impl ApplicationHandler<UserEvent> for App {
         }
     }
 
-    fn user_event(&mut self, _el: &ActiveEventLoop, event: UserEvent) {
+    fn user_event(&mut self, el: &ActiveEventLoop, event: UserEvent) {
         match event {
+            UserEvent::Notice(key, body) => self.show_notice(el, key, body),
+            UserEvent::OfferGone(id) => {
+                let key = files::offer_key(id);
+                if let Some(i) = self
+                    .notices
+                    .iter()
+                    .position(|w| w.n.key == key && matches!(w.n.body, notice::Body::Offer { .. }))
+                {
+                    self.close_notice(i);
+                }
+            }
             UserEvent::Show => {
                 if !self.popup_visible() {
                     self.show_popup(self.last_anchor);
@@ -1297,6 +1454,9 @@ impl ApplicationHandler<UserEvent> for App {
             self.system_dark = theme == Theme::Dark;
             self.apply_theme();
             return;
+        }
+        if let Some(i) = self.notices.iter().position(|w| w.c.id() == id) {
+            return self.notice_event(i, event);
         }
         if self.dashboard_win.as_ref().is_some_and(|d| d.id() == id) {
             let scale = self.dashboard_win.as_ref().map_or(1.0, |d| d.scale());
@@ -1564,9 +1724,19 @@ impl ApplicationHandler<UserEvent> for App {
             .chain(self.dashboard.confirm_remove.map(|(_, at)| at))
             .min()
             .map(|at| at + confirmation);
+        // Finished transfers' notices close by themselves
+        while let Some(i) = self
+            .notices
+            .iter()
+            .position(|w| w.n.expires.is_some_and(|at| now >= at))
+        {
+            self.close_notice(i);
+        }
+        let notice_deadline = self.notices.iter().filter_map(|w| w.n.expires).min();
         let deadline = popup_deadline
             .into_iter()
             .chain(confirmation_deadline)
+            .chain(notice_deadline)
             .min();
         el.set_control_flow(deadline.map_or(ControlFlow::Wait, ControlFlow::WaitUntil));
     }
@@ -1718,13 +1888,6 @@ fn main() {
                 .parse()
                 .expect("valid default address")
         });
-    // A toast's Accept or Decline button
-    #[cfg(windows)]
-    if let Some(i) = args.iter().position(|a| a == "--file-answer") {
-        i18n::set(Config::load().language);
-        files::answer_link(api, args.get(i + 1).map_or("", |s| s.as_str()));
-        return;
-    }
     // The release build's icon for the disk image's retail.app
     if let Some(path) = args
         .iter()
@@ -1766,6 +1929,8 @@ fn main() {
             preview::render_setup(&out, state, os, dark)
         } else if args.iter().any(|a| a == "--server") {
             preview::render_dashboard(&out, state, dark)
+        } else if args.iter().any(|a| a == "--notice") {
+            preview::render_notice(&out, state, dark)
         } else {
             preview::render(&out, state, dark)
         };
@@ -1816,6 +1981,7 @@ fn main() {
     let event_loop = builder.build().expect("creating the event loop");
     let proxy = event_loop.create_proxy();
     single::serve(single, proxy.clone());
+    files::set_proxy(proxy.clone());
 
     let fast_poll = Arc::new(AtomicBool::new(false));
     let dashboard_poll = Arc::new(AtomicBool::new(false));
@@ -1836,6 +2002,7 @@ fn main() {
         settings_win: None,
         dashboard: Dashboard::new(false),
         dashboard_win: None,
+        notices: Vec::new(),
         tray: None,
         commands,
         api,
@@ -2528,6 +2695,43 @@ mod preview {
         save(out, crate::setup::WIDTH, crate::setup::HEIGHT, |pix, s| {
             st.render(&fonts, pix, s)
         })
+    }
+
+    /// `--state offer`, `waiting`, `sending`, `saved` or `failed`
+    pub fn render_notice(out: &str, state: &str, dark: bool) -> Result<(), String> {
+        use crate::notice::{Body, Notice, WIDTH};
+        let fonts = crate::text::Fonts::load()?;
+        let body = match state {
+            "waiting" => Body::Busy {
+                text: "Waiting for work-laptop to accept holiday-photos.zip…".into(),
+                done: 0,
+                total: None,
+            },
+            "sending" => Body::Busy {
+                text: "Sending holiday-photos.zip to work-laptop…".into(),
+                done: 412_000_000,
+                total: Some(1_024_000_000),
+            },
+            "saved" => Body::Done {
+                text: "Saved holiday-photos.zip in Downloads.".into(),
+                error: false,
+                file: Some("holiday-photos.zip".into()),
+            },
+            "failed" => Body::Done {
+                text: "Could not send holiday-photos.zip: the device does not answer (it may need a newer retail)".into(),
+                error: true,
+                file: None,
+            },
+            _ => Body::Offer {
+                id: 1,
+                from: "work-laptop".into(),
+                name: "holiday-photos.zip".into(),
+                size: 1_024_000_000,
+            },
+        };
+        let mut n = Notice::new("preview".into(), body, dark);
+        let h = n.height(&fonts);
+        save(out, WIDTH, h, |pix, s| n.render(&fonts, pix, s))
     }
 
     fn save(
