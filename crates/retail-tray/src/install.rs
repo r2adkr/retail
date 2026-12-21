@@ -31,6 +31,58 @@ use crate::setup;
 
 const API_WAIT: Duration = Duration::from_secs(30);
 
+/// How far installing has come, for the installer window's checklist
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Stage {
+    /// Waiting for the system to grant administrator rights
+    Permission = 0,
+    Copying = 1,
+    Service = 2,
+    Joining = 3,
+}
+
+impl Stage {
+    fn from_u8(n: u8) -> Stage {
+        match n {
+            1 => Stage::Copying,
+            2 => Stage::Service,
+            3 => Stage::Joining,
+            _ => Stage::Permission,
+        }
+    }
+}
+
+static STAGE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// The stage of the installation running from this window
+pub fn stage() -> Stage {
+    Stage::from_u8(STAGE.load(std::sync::atomic::Ordering::Relaxed))
+}
+
+/// What a raised step writes in its result file while it works, for the
+/// window waiting on it; the final answer replaces it
+const STAGE_PREFIX: &str = "stage:";
+
+/// Moves the checklist on: here, or for the window that raised this step
+fn set_stage(s: Stage, o: &Opts) {
+    STAGE.store(s as u8, std::sync::atomic::Ordering::Relaxed);
+    if !o.raised_window
+        && let Some(f) = &o.result
+    {
+        write_result(f, &format!("{STAGE_PREFIX}{}", s as u8));
+    }
+}
+
+/// Reads a raised step's progress from its result file
+fn read_stage(result: &Path) {
+    if let Some(n) = std::fs::read_to_string(result)
+        .ok()
+        .and_then(|s| s.strip_prefix(STAGE_PREFIX)?.trim().parse::<u8>().ok())
+    {
+        STAGE.store(n, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 #[derive(Clone)]
 struct Opts {
     prefix: Option<PathBuf>,
@@ -294,7 +346,13 @@ pub fn run(args: &[String]) -> Option<i32> {
             }
             Ok(())
         };
-        if let Some(code) = setup::run_window(kind, version, &dir, joined, Box::new(work)) {
+        let elevated = is_admin();
+        if let Some(code) = setup::run_window(kind, version, &dir, joined, elevated, Box::new(work))
+        {
+            // The installer closed: the app takes over, as its popup
+            if code == 0 && !opts.raised_window {
+                show_tray(&opts);
+            }
             return Some(code);
         }
         // No window could open: ask in dialogs as below
@@ -340,6 +398,9 @@ pub fn run(args: &[String]) -> Option<i32> {
         return Some(code);
     }
     let desktop = after_install(&opts, installed);
+    if desktop && !installed {
+        show_tray(&opts);
+    }
     let done = match (&invite, opts.switch) {
         (Some(_), true) => trf("This computer switched to {network}.", &[("network", &network)]),
         (Some(_), false) => trf("retail is installed and this computer joined {network}.", &[("network", &network)]),
@@ -411,15 +472,23 @@ fn raised_window(me: &Path, opts: &Opts, installed: bool) -> Option<i32> {
     })
     .ok()?;
     if !done && std::fs::read_to_string(&result).is_ok_and(|s| s == INSTALLED) {
+        done = true;
         after_install(opts, installed);
     }
     let _ = std::fs::remove_file(&result);
+    if done && code == 0 {
+        show_tray(opts);
+    }
     Some(code)
 }
 
 /// Installs, raising itself to administrator if it is not one: the raised
 /// copy runs `--install` and leaves its error in a file for this one
 fn install_now(me: &Path, source: &Path, m: &Manifest, opts: &Opts) -> Result<(), String> {
+    STAGE.store(
+        Stage::Permission as u8,
+        std::sync::atomic::Ordering::Relaxed,
+    );
     if is_admin() {
         return privileged(source, m, opts);
     }
@@ -429,9 +498,15 @@ fn install_now(me: &Path, source: &Path, m: &Manifest, opts: &Opts) -> Result<()
         yes: true,
         ..opts.clone()
     };
-    let code = elevate(me, &raised)?;
+    let code = elevate(me, &raised, || read_stage(&result))?;
     let error = std::fs::read_to_string(&result).unwrap_or_default();
     let _ = std::fs::remove_file(&result);
+    // Ended before its answer (killed): its last stage is no message
+    let error = if error.starts_with(STAGE_PREFIX) {
+        String::new()
+    } else {
+        error
+    };
     match (code, error.trim()) {
         (0, _) => Ok(()),
         (_, "") => Err(trf(
@@ -457,17 +532,29 @@ fn after_install(opts: &Opts, installed: bool) -> bool {
     if desktop && (!installed || restarts_tray) {
         // Not on the installer's output, which a script may be reading to its end
         use std::process::Stdio;
-        let mut command = std::process::Command::new(&tray);
-        if !installed {
-            command.arg("--show");
-        }
-        let _ = command
+        let _ = std::process::Command::new(&tray)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .spawn();
     }
     desktop
+}
+
+/// Opens the tray app's popup, as the last thing an installer does (the app
+/// opening after its installer, beside its icon). A tray app already running
+/// shows its popup and the new copy ends at once.
+fn show_tray(opts: &Opts) {
+    if !(opts.autostart && has_desktop()) {
+        return;
+    }
+    use std::process::Stdio;
+    let _ = std::process::Command::new(bin_dir(opts).join(exe("retail-tray")))
+        .arg("--show")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
 }
 
 /// Whether a desktop session can show the tray app (Linux may be a server).
@@ -514,6 +601,7 @@ fn privileged(source: &Path, m: &Manifest, o: &Opts) -> Result<(), String> {
         retail_proto::programs::make_root_only(&dir)
             .map_err(|e| format!("creating {}: {e}", dir.display()))?;
     }
+    set_stage(Stage::Copying, o);
     std::fs::create_dir_all(&dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
     let mut src = File::open(source).map_err(|e| format!("reading the installer: {e}"))?;
     #[cfg(target_os = "macos")]
@@ -560,6 +648,7 @@ fn privileged(source: &Path, m: &Manifest, o: &Opts) -> Result<(), String> {
         eprintln!("retail: could not add retail to the list of apps: {e}");
     }
     let daemon = dir.join(exe("retaild"));
+    set_stage(Stage::Service, o);
     if o.service {
         daemon_service(&daemon, "register")?;
     } else {
@@ -574,7 +663,10 @@ fn privileged(source: &Path, m: &Manifest, o: &Opts) -> Result<(), String> {
         cmd.spawn().map_err(|e| format!("starting retaild: {e}"))?;
     }
     match &o.invite {
-        Some(invite) => join(invite, o.switch),
+        Some(invite) => {
+            set_stage(Stage::Joining, o);
+            join(invite, o.switch)
+        }
         None => wait_for_daemon().map(|_| ()),
     }
 }
@@ -1119,8 +1211,21 @@ fn is_admin() -> bool {
 
 /// Runs this executable with `--install` as administrator and waits for it
 #[cfg(windows)]
-fn elevate(me: &Path, o: &Opts) -> Result<i32, String> {
-    elevate_with(me, "--install", o, || {})
+fn elevate(me: &Path, o: &Opts, tick: impl FnMut()) -> Result<i32, String> {
+    elevate_with(me, "--install", o, tick)
+}
+
+/// Waits for `child`, calling `tick` now and then
+#[cfg(unix)]
+fn wait_ticking(mut child: std::process::Child, mut tick: impl FnMut()) -> std::io::Result<i32> {
+    loop {
+        if let Some(s) = child.try_wait()? {
+            tick();
+            return Ok(s.code().unwrap_or(1));
+        }
+        tick();
+        std::thread::sleep(Duration::from_millis(250));
+    }
 }
 
 /// Runs this executable with `step` as administrator, calling `tick` now
@@ -1168,11 +1273,11 @@ fn elevate_with(me: &Path, step: &str, o: &Opts, mut tick: impl FnMut()) -> Resu
 }
 
 #[cfg(target_os = "linux")]
-fn elevate(me: &Path, o: &Opts) -> Result<i32, String> {
+fn elevate(me: &Path, o: &Opts, tick: impl FnMut()) -> Result<i32, String> {
     let mut args = vec![me.display().to_string(), "--install".to_string()];
     args.extend(o.forward());
-    match std::process::Command::new("pkexec").args(&args).status() {
-        Ok(s) => Ok(s.code().unwrap_or(1)),
+    match std::process::Command::new("pkexec").args(&args).spawn() {
+        Ok(child) => wait_ticking(child, tick).map_err(|e| format!("pkexec: {e}")),
         Err(_) => Err(format!(
             "pkexec was not found. Run as root instead:\n  sudo {}",
             args.join(" ")
@@ -1181,7 +1286,7 @@ fn elevate(me: &Path, o: &Opts) -> Result<i32, String> {
 }
 
 #[cfg(target_os = "macos")]
-fn elevate(me: &Path, o: &Opts) -> Result<i32, String> {
+fn elevate(me: &Path, o: &Opts, tick: impl FnMut()) -> Result<i32, String> {
     // SAFETY: geteuid has no preconditions.
     let uid = unsafe { libc::geteuid() };
     let mut cmd = format!(
@@ -1195,13 +1300,11 @@ fn elevate(me: &Path, o: &Opts) -> Result<i32, String> {
         "do shell script \"{}\" with administrator privileges",
         cmd.replace('\\', "\\\\").replace('"', "\\\"")
     );
-    match std::process::Command::new("osascript")
+    std::process::Command::new("osascript")
         .args(["-e", &script])
-        .status()
-    {
-        Ok(s) => Ok(s.code().unwrap_or(1)),
-        Err(e) => Err(format!("osascript: {e}")),
-    }
+        .spawn()
+        .and_then(|child| wait_ticking(child, tick))
+        .map_err(|e| format!("osascript: {e}"))
 }
 
 #[cfg(windows)]
@@ -1323,6 +1426,22 @@ mod tests {
         let status = remove_dir_later(&dir, 1).unwrap().wait().unwrap();
         assert!(status.success());
         assert!(!dir.exists());
+    }
+
+    #[test]
+    fn a_raised_step_reports_its_stage_through_the_result_file() {
+        let f = std::env::temp_dir().join(format!("retail-stage-test-{}", std::process::id()));
+        std::fs::write(&f, "").unwrap();
+        let o = Opts::parse(&["--result".into(), f.display().to_string()]);
+        set_stage(Stage::Service, &o);
+        STAGE.store(0, std::sync::atomic::Ordering::Relaxed);
+        read_stage(&f);
+        assert_eq!(stage(), Stage::Service);
+        // The final answer replaces it and is not read as a stage
+        write_result(&f, "retaild did not start");
+        read_stage(&f);
+        assert_eq!(stage(), Stage::Service);
+        let _ = std::fs::remove_file(&f);
     }
 
     #[test]

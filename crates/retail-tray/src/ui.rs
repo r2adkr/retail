@@ -10,6 +10,7 @@ use tiny_skia::{Color, Pixmap, Rect};
 use crate::draw::{Canvas, Theme, contains, mix, shade, with_alpha};
 use crate::i18n::{tr, trf};
 use crate::text::{Fonts, Weight};
+use retail_proto::quality::{self, Grade};
 
 pub const WIDTH: f32 = 340.0;
 const PAD: f32 = 16.0;
@@ -799,17 +800,22 @@ impl Ui {
                 (_, Some(_)) => (t.accent, tr("Direct").to_string()),
                 (_, None) if relayed && p.relay_via.is_some() => {
                     let via = p.relay_via.as_deref().unwrap_or_default();
-                    (t.accent, trf("Via {name}", &[("name", &via)]))
+                    (t.amber, trf("Via {name}", &[("name", &via)]))
                 }
                 // The relay is the server: down with it
                 (_, None) if relayed && !s.control_connected => {
                     (t.amber, tr("Relay unavailable").to_string())
                 }
-                (_, None) if relayed => (t.accent, tr("Relay").to_string()),
+                (_, None) if relayed => (t.amber, tr("Relay").to_string()),
                 (true, None) => (t.amber, tr("Connecting…").to_string()),
                 (false, None) => (t.gray, tr("Offline").to_string()),
             };
-            c.circle(PAD + 5.0, y + ROW_H / 2.0, 4.5, dot);
+            // Still looking for a way: a ring, not a dot
+            if p.online && p.endpoint.is_none() && !relayed {
+                c.stroke_rrect_w(PAD + 0.5, y + ROW_H / 2.0 - 4.5, 9.0, 9.0, 4.5, 1.8, dot);
+            } else {
+                c.circle(PAD + 5.0, y + ROW_H / 2.0, 4.5, dot);
+            }
             c.text(
                 &p.hostname,
                 PAD + 20.0,
@@ -832,6 +838,7 @@ impl Ui {
                 _ => path,
             };
             let in_use = s.active_exit_node() == Some(p.node_key);
+            let plain = !in_use;
             let (detail, detail_color) = match (in_use, p.online && p.exit_node) {
                 (true, true) => (
                     trf("{detail} · used as exit node", &[("detail", &detail)]),
@@ -846,6 +853,28 @@ impl Ui {
                     t.dim,
                 ),
                 _ => (detail, t.dim),
+            };
+            // A link that would make a game stutter says so, with its numbers
+            let (detail, detail_color) = match quality::of(&p.rtt_history, quality::RECENT) {
+                Some(q) if q.grade != Grade::Good && plain => {
+                    let ms = q.jitter_ms.unwrap_or(0).to_string();
+                    let pct = format!("{:.0}", q.loss_pct);
+                    (
+                        format!(
+                            "{detail} · {}",
+                            trf(
+                                "Jitter {ms} ms · loss {pct}%",
+                                &[("ms", &ms), ("pct", &pct)]
+                            )
+                        ),
+                        if q.grade == Grade::Poor {
+                            t.red
+                        } else {
+                            t.amber
+                        },
+                    )
+                }
+                _ => (detail, detail_color),
             };
             c.text(
                 &detail,

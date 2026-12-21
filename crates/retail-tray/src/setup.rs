@@ -96,6 +96,10 @@ pub struct Setup {
     pub error: Option<String>,
     /// The network joined, for the last step
     pub network: Option<String>,
+    /// Running as administrator already, so nothing more is asked
+    pub elevated: bool,
+    /// How far installing has come (install.rs), for the checklist
+    pub stage: crate::install::Stage,
     pub cursor: Option<(f32, f32)>,
     started: Instant,
     regions: Vec<(Rect, SetupAction)>,
@@ -115,6 +119,8 @@ impl Setup {
             focus: false,
             error: None,
             network: None,
+            elevated: false,
+            stage: crate::install::Stage::Permission,
             cursor: None,
             started: Instant::now(),
             regions: Vec::new(),
@@ -128,6 +134,14 @@ impl Setup {
             Kind::Install | Kind::Update if !self.joined => Step::Network,
             _ => Step::Working,
         }
+    }
+
+    /// An installer that came with its network, or an update of a computer
+    /// already in one, has nothing to ask: it starts as it opens, as app
+    /// installers do. Switching networks still asks first.
+    pub fn starts_at_once(&self) -> bool {
+        matches!(self.kind, Kind::Join { .. } | Kind::Update)
+            && self.after_welcome() == Step::Working
     }
 
     /// Animates while installing
@@ -324,19 +338,24 @@ impl Setup {
             ),
         };
         let y = self.title(c, t, &title, &body);
-        // What gets installed
+        // What it means for the user, and what comes next
         let card_y = y + 18.0;
-        let rows = [
+        let mut rows = vec![
             (
-                tr("Background service"),
-                tr("Keeps the connection and starts with the computer"),
+                tr("Connects on its own"),
+                tr("Keeps your devices connected from startup"),
             ),
             (
-                tr("Tray app"),
-                tr("Status, devices and settings, from an icon"),
+                tr("Everything from one icon"),
+                tr("Status, devices and settings, by the clock or in the menu bar"),
             ),
-            (tr("Command line"), tr("retail, for scripts and servers")),
         ];
+        if !self.elevated {
+            rows.push((
+                tr("Asks for permission once"),
+                tr("Needed to add the network device and the service."),
+            ));
+        }
         let card_h = 22.0 + rows.len() as f32 * 46.0;
         c.fill_rrect(PAD, card_y, WIDTH - 2.0 * PAD, card_h, 12.0, t.surface);
         for (i, (name, what)) in rows.iter().enumerate() {
@@ -466,41 +485,64 @@ impl Setup {
             Kind::Switch { .. } => tr("Switching…"),
             _ => tr("Installing retail…"),
         };
-        let hint = match self.os {
-            Os::Windows => {
+        use crate::install::Stage;
+        // Once permission is given there is nothing left to do but wait
+        let granted = self.elevated || self.stage > Stage::Permission;
+        let hint = match (granted, self.os) {
+            (true, _) => tr("This takes a few seconds. Keep this window open."),
+            (false, Os::Windows) => {
                 tr("Allow retail to make changes when Windows asks, and keep this window open.")
             }
-            Os::Macos => tr("Enter your password when macOS asks, and keep this window open."),
-            Os::Linux => tr("Enter your password when asked, and keep this window open."),
+            (false, Os::Macos) => {
+                tr("Enter your password when macOS asks, and keep this window open.")
+            }
+            (false, Os::Linux) => tr("Enter your password when asked, and keep this window open."),
         };
         let y = self.title(c, t, title, hint);
-        spinner(
-            c,
-            WIDTH / 2.0,
-            y + 90.0,
-            18.0,
-            t,
-            self.started.elapsed().as_secs_f32(),
-        );
-        let note = if self.input.trimmed().is_empty()
-            && matches!(self.kind, Kind::Install | Kind::Update)
-        {
-            tr("Copying the programs and starting the service")
+        let joins = !self.input.trimmed().is_empty()
+            || matches!(self.kind, Kind::Join { .. } | Kind::Switch { .. });
+        let mut rows = vec![
+            (Stage::Permission, tr("Administrator permission")),
+            (Stage::Copying, tr("Copying the programs")),
+            (Stage::Service, tr("Starting the background service")),
+        ];
+        if joins {
+            rows.push((Stage::Joining, tr("Joining the network")));
+        }
+        // Granted before this window opened: nothing to wait for
+        let stage = if self.elevated {
+            self.stage.max(Stage::Copying)
         } else {
-            tr("Copying the programs, starting the service and joining the network")
+            self.stage
         };
-        let w = c
-            .measure(note, 12.5, Weight::Regular)
-            .min(WIDTH - 2.0 * PAD);
-        c.text(
-            note,
-            (WIDTH - w) / 2.0,
-            y + 140.0,
-            12.5,
-            Weight::Regular,
-            t.dim,
-            Some(WIDTH - 2.0 * PAD),
-        );
+        let secs = self.started.elapsed().as_secs_f32();
+        let card_y = y + 18.0;
+        let row_h = 40.0;
+        let card_h = 16.0 + rows.len() as f32 * row_h;
+        c.fill_rrect(PAD, card_y, WIDTH - 2.0 * PAD, card_h, 12.0, t.surface);
+        for (i, (s, name)) in rows.iter().enumerate() {
+            let cy = card_y + 8.0 + i as f32 * row_h + row_h / 2.0;
+            let cx = PAD + 26.0;
+            let (color, weight) = if *s < stage {
+                check(c, cx, cy, t);
+                (t.text, Weight::Regular)
+            } else if *s == stage {
+                spinner(c, cx, cy, 9.0, t, secs);
+                (t.text, Weight::Semibold)
+            } else {
+                c.stroke_rrect_w(cx - 8.0, cy - 8.0, 16.0, 16.0, 8.0, 1.5, t.border);
+                (t.dim, Weight::Regular)
+            };
+            c.text(
+                name,
+                PAD + 46.0,
+                cy + 5.0,
+                13.5,
+                weight,
+                color,
+                Some(WIDTH - 2.0 * PAD - 62.0),
+            );
+        }
     }
 
     fn done(&mut self, c: &mut Canvas, t: &Theme) {
@@ -852,6 +894,23 @@ pub fn logo(c: &mut Canvas, x: f32, y: f32, size: f32, tile: bool) {
 }
 
 /// A turning arc
+/// A finished step: a tick in a filled circle
+fn check(c: &mut Canvas, cx: f32, cy: f32, t: &Theme) {
+    c.circle(cx, cy, 8.0, t.accent);
+    c.line(
+        (cx - 3.8, cy + 0.2),
+        (cx - 1.0, cy + 3.0),
+        1.8,
+        Color::WHITE,
+    );
+    c.line(
+        (cx - 1.0, cy + 3.0),
+        (cx + 4.0, cy - 2.6),
+        1.8,
+        Color::WHITE,
+    );
+}
+
 fn spinner(c: &mut Canvas, cx: f32, cy: f32, r: f32, t: &Theme, secs: f32) {
     c.circle(cx, cy, r, with_alpha(t.accent, 0.15));
     c.circle(cx, cy, r - 3.5, t.bg);
@@ -1017,7 +1076,14 @@ pub type Work = Box<dyn Fn(Option<String>) -> Result<(), String> + Send + Sync>;
 
 /// Runs the installer window until it closes. `None` when no window could be
 /// opened (the caller falls back to dialogs).
-pub fn run_window(kind: Kind, version: &str, dir: &str, joined: bool, work: Work) -> Option<i32> {
+pub fn run_window(
+    kind: Kind,
+    version: &str,
+    dir: &str,
+    joined: bool,
+    elevated: bool,
+    work: Work,
+) -> Option<i32> {
     use winit::event_loop::EventLoop;
     let fonts = Fonts::load().ok()?;
     #[allow(unused_mut)]
@@ -1029,9 +1095,11 @@ pub fn run_window(kind: Kind, version: &str, dir: &str, joined: bool, work: Work
         builder.with_activation_policy(ActivationPolicy::Regular);
     }
     let event_loop = builder.build().ok()?;
+    let mut setup = Setup::new(kind, version, dir, joined);
+    setup.elevated = elevated;
     let mut app = window::SetupApp {
         proxy: event_loop.create_proxy(),
-        setup: Setup::new(kind, version, dir, joined),
+        setup,
         fonts,
         canvas: None,
         work: std::sync::Arc::from(work),
@@ -1077,6 +1145,7 @@ mod window {
 
     impl SetupApp {
         fn redraw(&mut self) {
+            self.setup.stage = crate::install::stage();
             let (setup, fonts) = (&mut self.setup, &self.fonts);
             if let Some(c) = &mut self.canvas {
                 c.present(WIDTH, HEIGHT, |pix, scale| setup.render(fonts, pix, scale));
@@ -1198,6 +1267,9 @@ mod window {
                     c.window.focus_window();
                     c.window.request_redraw();
                     self.canvas = Some(c);
+                    if self.setup.starts_at_once() {
+                        self.start(None);
+                    }
                 }
                 Err(_) => {
                     self.failed_to_open = true;
@@ -1323,5 +1395,29 @@ mod window {
                 el.set_control_flow(ControlFlow::Wait);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_installers_with_nothing_to_ask_start_at_once() {
+        let join = Kind::Join {
+            network: "family".into(),
+        };
+        let switch = Kind::Switch {
+            current: "a".into(),
+            network: "b".into(),
+        };
+        assert!(Setup::new(join, "1", "/x", false).starts_at_once());
+        // Updating a computer in a network: nothing to ask
+        assert!(Setup::new(Kind::Update, "1", "/x", true).starts_at_once());
+        // Not in one yet: it asks for an invite code first
+        assert!(!Setup::new(Kind::Update, "1", "/x", false).starts_at_once());
+        assert!(!Setup::new(Kind::Install, "1", "/x", false).starts_at_once());
+        // Leaving a network is the user's call
+        assert!(!Setup::new(switch, "1", "/x", false).starts_at_once());
     }
 }

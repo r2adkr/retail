@@ -86,6 +86,8 @@ enum Style {
     Primary,
     Secondary,
     Danger,
+    /// Like Secondary, with red words: a step that cannot be taken back
+    DangerOutline,
 }
 
 pub struct Dashboard {
@@ -541,7 +543,7 @@ impl Dashboard {
                 if n.online { t.accent } else { t.gray },
             );
             let name = if n.exit_node {
-                format!("{} · Exit node", n.hostname)
+                format!("{} · {}", n.hostname, tr("Exit node"))
             } else {
                 n.hostname.clone()
             };
@@ -596,7 +598,7 @@ impl Dashboard {
                 y + 27.0,
                 12.5,
                 Weight::Regular,
-                if armed { t.red } else { t.dim },
+                t.red,
                 None,
             );
             self.regions.push((r, DashAction::Remove(n.id)));
@@ -607,32 +609,34 @@ impl Dashboard {
         let (label, style) = if self.stop_armed() {
             (tr("Click again to close the server"), Style::Danger)
         } else {
-            (tr("Close server"), Style::Secondary)
+            (tr("Close server"), Style::DangerOutline)
         };
-        let lw = c.measure(label, 13.0, Weight::Semibold) + 32.0;
-        self.button(
-            c,
-            t,
-            label,
-            x,
-            y,
-            lw,
-            style,
-            !self.is_busy(),
-            DashAction::Stop,
-        );
+        // The everyday button first; closing the server, which cuts every
+        // device off, apart at the other end and in red
         let web = tr("Manage on the web");
         let ww = c.measure(web, 13.0, Weight::Semibold) + 32.0;
         self.button(
             c,
             t,
             web,
-            x + lw + 8.0,
+            x,
             y,
             ww,
             Style::Secondary,
             true,
             DashAction::OpenWeb,
+        );
+        let lw = c.measure(label, 13.0, Weight::Semibold) + 32.0;
+        self.button(
+            c,
+            t,
+            label,
+            x + w - lw,
+            y,
+            lw,
+            style,
+            !self.is_busy(),
+            DashAction::Stop,
         );
         y + BUTTON_H
     }
@@ -1178,11 +1182,12 @@ impl Dashboard {
             Style::Primary => (t.accent, Color::WHITE, None),
             Style::Danger => (t.red, Color::WHITE, None),
             Style::Secondary => (t.bg, t.text, Some(t.border)),
+            Style::DangerOutline => (t.bg, t.red, Some(t.border)),
         };
         let bg = if hover {
             shade(
                 bg,
-                if self.dark || style != Style::Secondary {
+                if self.dark || !matches!(style, Style::Secondary | Style::DangerOutline) {
                     1.1
                 } else {
                     0.96

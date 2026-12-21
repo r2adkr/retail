@@ -1220,8 +1220,8 @@ impl Settings {
             )
         } else {
             (
-                tr("Not checked yet").to_string(),
-                tr("retail looks for new versions every few hours.").to_string(),
+                tr("Updates").to_string(),
+                tr("Not checked yet. retail looks for new versions every few hours.").to_string(),
                 t.text,
             )
         };
@@ -1838,7 +1838,9 @@ pub(crate) fn reason_text(p: &PeerStatus) -> &'static str {
 }
 
 pub fn bytes(n: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    // Counted in 1024s, named as people know them (as Windows and Finder's
+    // older versions did)
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
     let mut v = n as f64;
     let mut u = 0;
     while v >= 1024.0 && u < UNITS.len() - 1 {

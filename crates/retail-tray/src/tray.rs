@@ -16,6 +16,13 @@ pub struct Anchor {
     pub h: f64,
 }
 
+impl Anchor {
+    /// Some trays do not say where they are
+    pub fn is_known(&self) -> bool {
+        self.x != 0.0 || self.y != 0.0
+    }
+}
+
 #[cfg(any(windows, target_os = "macos"))]
 pub struct Tray {
     icon: tray_icon::TrayIcon,
@@ -63,6 +70,20 @@ impl Tray {
             let _ = self.icon.set_icon(Some(icon));
         }
         let _ = self.icon.set_tooltip(Some(tooltip));
+    }
+
+    /// Where the icon is now, for a popup opened without a click on it
+    /// (retail started again from the Start menu, search or Finder). None
+    /// when the system does not say, as for an icon in Windows' overflow.
+    pub fn anchor(&self) -> Option<Anchor> {
+        let r = self.icon.rect()?;
+        let a = Anchor {
+            x: r.position.x,
+            y: r.position.y,
+            w: r.size.width as f64,
+            h: r.size.height as f64,
+        };
+        (a.is_known() && a.w > 0.0).then_some(a)
     }
 }
 
@@ -169,6 +190,11 @@ impl ksni::Tray for SniTray {
 
 #[cfg(target_os = "linux")]
 impl Tray {
+    /// StatusNotifierItem gives a position only with a click
+    pub fn anchor(&self) -> Option<Anchor> {
+        None
+    }
+
     pub fn new(proxy: EventLoopProxy<UserEvent>) -> Result<Self, String> {
         use ksni::blocking::TrayMethods;
         let handle = SniTray {

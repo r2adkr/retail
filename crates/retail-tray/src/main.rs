@@ -368,6 +368,15 @@ impl App {
     }
 
     fn show_popup(&mut self, anchor: Anchor) {
+        // Opened another way than by clicking the icon: ask the icon where it is
+        let anchor = if anchor.is_known() {
+            anchor
+        } else {
+            self.tray
+                .as_ref()
+                .and_then(|t| t.anchor())
+                .unwrap_or(anchor)
+        };
         let Some(p) = &self.popup else { return };
         self.ui.set_animations(popup_animations_enabled());
         let size =
@@ -1803,12 +1812,20 @@ fn place(window: &Window, a: Anchor, size: PhysicalSize<u32>) -> PhysicalPositio
         m.size().height as f64,
     );
     let margin = 10.0 * m.scale_factor();
-    if a.x == 0.0 && a.y == 0.0 {
-        // Position unknown (some Linux trays), so use the top-right corner
-        return PhysicalPosition::new(
-            (mx + mw - w - margin) as i32,
-            (my + 40.0 * m.scale_factor()) as i32,
+    if !a.is_known() {
+        // Position unknown: on Windows the corner by the notification area
+        // (beside the taskbar, wherever it is); elsewhere the top right,
+        // under the menu bar or panel
+        #[cfg(windows)]
+        let (x, y) = corner(
+            (mx, my, mw, mh),
+            work_area().unwrap_or((mx, my, mw, mh)),
+            (w, h),
+            margin,
         );
+        #[cfg(not(windows))]
+        let (x, y) = (mx + mw - w - margin, my + 40.0 * m.scale_factor());
+        return PhysicalPosition::new(x as i32, y as i32);
     }
     let x = (a.x + a.w / 2.0 - w / 2.0).clamp(mx + margin, (mx + mw - w - margin).max(mx + margin));
     let y = if a.y > my + mh / 2.0 {
@@ -1818,6 +1835,60 @@ fn place(window: &Window, a: Anchor, size: PhysicalSize<u32>) -> PhysicalPositio
     };
     let y = y.clamp(my, (my + mh - h).max(my));
     PhysicalPosition::new(x as i32, y as i32)
+}
+
+/// Where a popup of `size` goes in `work`, the part of `monitor` the
+/// taskbar leaves free (all of it when the taskbar hides itself): in the
+/// corner where the notification area is. The taskbar is at the bottom
+/// unless the free part starts lower (top) or further right (left); the
+/// notification area is at its right end, or its bottom end when it stands
+/// on a side. Rectangles are (x, y, width, height).
+#[cfg_attr(not(windows), allow(dead_code))]
+fn corner(
+    monitor: (f64, f64, f64, f64),
+    work: (f64, f64, f64, f64),
+    size: (f64, f64),
+    margin: f64,
+) -> (f64, f64) {
+    let (mx, my, _, _) = monitor;
+    let (wx, wy, ww, wh) = work;
+    let (w, h) = size;
+    let top = wy > my;
+    let left = wx > mx;
+    let x = if left {
+        wx + margin
+    } else {
+        wx + ww - w - margin
+    };
+    let y = if top {
+        wy + margin
+    } else {
+        wy + wh - h - margin
+    };
+    (x.max(wx), y.max(wy))
+}
+
+/// The primary monitor's area without the taskbar, in physical pixels
+#[cfg(windows)]
+fn work_area() -> Option<(f64, f64, f64, f64)> {
+    use windows_sys::Win32::Foundation::RECT;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SPI_GETWORKAREA, SystemParametersInfoW};
+    let mut r = RECT {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    // SAFETY: SPI_GETWORKAREA writes one RECT to the pointer given
+    let ok = unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, (&mut r as *mut RECT).cast(), 0) };
+    (ok != 0 && r.right > r.left && r.bottom > r.top).then(|| {
+        (
+            r.left as f64,
+            r.top as f64,
+            (r.right - r.left) as f64,
+            (r.bottom - r.top) as f64,
+        )
+    })
 }
 
 /// Windows 11 rounds and shadows borderless windows only on request
@@ -2256,6 +2327,8 @@ mod preview {
             peer("work-macbook", 4, true, false, None),
             peer("old-thinkpad", 5, false, false, None),
         ];
+        // The relayed phone on a shaky link, as a game stream would feel it
+        (peers[2].rtt_ms, peers[2].rtt_history) = rtt(45, 30, 30);
         if state == "info" {
             use retail_proto::api::PathReason as R;
             let with = |p: PeerStatus, path: Option<&str>, r: R, tx: u64, rx: u64| PeerStatus {
@@ -2326,7 +2399,7 @@ mod preview {
             for i in 6..14 {
                 peers.push(peer(
                     &format!("server-{i:02}"),
-                    i,
+                    i + 2,
                     i % 3 != 0,
                     i % 3 == 1,
                     Some(i as u64 * 7),
@@ -2692,12 +2765,12 @@ mod preview {
         let fonts = Fonts::load()?;
         let kind = match state {
             "update" => Kind::Update,
-            "join" | "done-joined" => Kind::Join {
-                network: "the retail network \"family\"".into(),
+            "join" | "joining" | "done-joined" => Kind::Join {
+                network: crate::i18n::trf("the retail network \"{name}\"", &[("name", &"family")]),
             },
             "switch" => Kind::Switch {
                 current: "vpn.example.com".into(),
-                network: "the retail network \"office\"".into(),
+                network: crate::i18n::trf("the retail network \"{name}\"", &[("name", &"office")]),
             },
             _ => Kind::Install,
         };
@@ -2716,11 +2789,15 @@ mod preview {
         };
         st.step = match state {
             "network" | "network-error" => Step::Network,
-            "working" => Step::Working,
+            "working" | "joining" => Step::Working,
             "done" | "done-joined" => Step::Done,
             "failed" => Step::Failed("retaild did not start: the local API port 127.0.0.1:41112 is taken by another program".into()),
             _ => Step::Welcome,
         };
+        // `working` mid-way: copied, starting the service
+        if state == "working" || state == "joining" {
+            st.stage = crate::install::Stage::Service;
+        }
         if state == "network" {
             st.input.set("retail1qw3er5ty7ui9op0as2df4gh6jk8l");
             st.focus = true;
@@ -2735,7 +2812,10 @@ mod preview {
             );
         }
         if state == "done-joined" {
-            st.network = Some("the retail network \"family\"".into());
+            st.network = Some(crate::i18n::trf(
+                "the retail network \"{name}\"",
+                &[("name", &"family")],
+            ));
         }
         save(out, crate::setup::WIDTH, crate::setup::HEIGHT, |pix, s| {
             st.render(&fonts, pix, s)
@@ -2886,5 +2966,43 @@ mod preview {
             );
             assert_eq!(ui.needs_timer(), Some(now + Duration::from_secs(8)));
         }
+    }
+}
+
+#[cfg(test)]
+mod placement_tests {
+    use super::corner;
+
+    const SCREEN: (f64, f64, f64, f64) = (0.0, 0.0, 1920.0, 1080.0);
+    const POPUP: (f64, f64) = (340.0, 500.0);
+
+    #[test]
+    fn an_unanchored_popup_sits_by_the_notification_area() {
+        // Taskbar at the bottom (the usual): bottom right, above it
+        assert_eq!(
+            corner(SCREEN, (0.0, 0.0, 1920.0, 1032.0), POPUP, 10.0),
+            (1570.0, 522.0)
+        );
+        // At the top: top right, under it
+        assert_eq!(
+            corner(SCREEN, (0.0, 48.0, 1920.0, 1032.0), POPUP, 10.0),
+            (1570.0, 58.0)
+        );
+        // On the left: bottom left, beside it
+        assert_eq!(
+            corner(SCREEN, (62.0, 0.0, 1858.0, 1080.0), POPUP, 10.0),
+            (72.0, 570.0)
+        );
+        // Hiding itself: bottom right of the screen
+        assert_eq!(corner(SCREEN, SCREEN, POPUP, 10.0), (1570.0, 570.0));
+    }
+
+    #[test]
+    fn a_second_monitor_to_the_left_counts_from_its_own_corner() {
+        let m = (-1920.0, 0.0, 1920.0, 1080.0);
+        assert_eq!(
+            corner(m, (-1920.0, 0.0, 1920.0, 1032.0), POPUP, 10.0),
+            (-350.0, 522.0)
+        );
     }
 }
