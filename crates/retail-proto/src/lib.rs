@@ -35,7 +35,7 @@ pub const RELEASES: &str = "https://github.com/r2adkr/retail/releases/download";
 /// signed. `scripts/release-key.sh` makes a key pair; the release workflow
 /// refuses to publish when its signing key is not listed here. Keep the old
 /// key next to a new one for a release or two when changing keys.
-pub const RELEASE_KEYS: &[&str] = &["38M3dsBHpomJ7h6qivAGeGB8p353jRp6KO0jMlxCAp8="];
+pub const RELEASE_KEYS: &[&str] = &["skTd4diBvkrK7kcYfU+W2XVkgOCovJRkZVY7qcjtzuE="];
 pub const LOCAL_API_ADDR: &str = "127.0.0.1:41112";
 /// TCP port on a device's mesh address that takes files from other devices
 pub const FILE_PORT: u16 = 41618;
