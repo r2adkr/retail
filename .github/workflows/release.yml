@@ -575,12 +575,36 @@ jobs:
           cat SHA256SUMS
           [ "$(ls | wc -l)" = 7 ] || { echo "expected 5 installers, VERSION and SHA256SUMS"; ls; exit 1; }
       # The notes: docs/releases/<tag>.md where there is one (otherwise
-      # GitHub's list of changes), and the checksums at the end
+      # GitHub's list of changes), and the checksums at the end. The release
+      # keys come along to check the signature against.
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           path: src
-          sparse-checkout: docs/releases
+          sparse-checkout: |
+            /docs/releases/
+            /crates/retail-proto/src/lib.rs
+          sparse-checkout-cone-mode: false
           persist-credentials: false
+      # SHA256SUMS.sig: daemons install only releases whose checksums a key
+      # in RELEASE_KEYS signed (scripts/release-key.sh). A key that is not
+      # listed there would publish a release no daemon takes, so that stops it.
+      - name: Sign the checksums
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+        run: |
+          [ -n "$RELEASE_SIGNING_KEY" ] || { echo "the RELEASE_SIGNING_KEY secret is not set"; exit 1; }
+          umask 077
+          key="$RUNNER_TEMP/release-signing.pem"
+          printf '%s\n' "$RELEASE_SIGNING_KEY" > "$key"
+          openssl pkeyutl -sign -inkey "$key" -rawin -in dist/SHA256SUMS -out dist/SHA256SUMS.sig
+          pub=$(openssl pkey -in "$key" -pubout -outform DER | tail -c 32 | base64)
+          openssl pkey -in "$key" -pubout -out "$RUNNER_TEMP/release-signing.pub"
+          rm -f "$key"
+          openssl pkeyutl -verify -pubin -inkey "$RUNNER_TEMP/release-signing.pub" -rawin \
+            -in dist/SHA256SUMS -sigfile dist/SHA256SUMS.sig
+          [ "$(wc -c < dist/SHA256SUMS.sig)" = 64 ] || { echo "the signature is not 64 bytes"; exit 1; }
+          grep -qF "\"$pub\"" src/crates/retail-proto/src/lib.rs || {
+            echo "the signing key ($pub) is not in RELEASE_KEYS of crates/retail-proto/src/lib.rs"; exit 1; }
       - run: |
           notes="src/docs/releases/${GITHUB_REF_NAME}.md"
           generate=--generate-notes

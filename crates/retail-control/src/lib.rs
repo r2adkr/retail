@@ -4,6 +4,7 @@
 //! in invite codes, so no domain or certificate authority is involved.
 
 pub mod acl;
+pub mod audit;
 mod db;
 pub mod helper;
 mod net;
@@ -126,6 +127,7 @@ impl Server {
         std::fs::create_dir_all(&cfg.data_dir)
             .with_context(|| format!("creating {}", cfg.data_dir.display()))?;
         let db = db::Db::open(&cfg.data_dir.join(DATA_FILE)).await?;
+        db.record(audit::entry("server_started"));
         let (tls_config, pin) = match cfg.tls {
             Tls::Off => (None, None),
             Tls::SelfSigned => {
@@ -415,6 +417,7 @@ impl Server {
             let _ = t.await;
         }
         self.state.db.close().await;
+        self.state.db.record(audit::entry("server_stopped"));
         tracing::info!("server stopped");
     }
 }

@@ -1,3 +1,4 @@
+mod doctor;
 mod tui;
 
 use anyhow::{Context, Result, bail};
@@ -7,9 +8,8 @@ use retail_proto::acl::{AclPolicy, AclRule};
 use retail_proto::api::{
     AclRequest, ApiError, BackendState, BackupRequest, BackupResponse, ExpiryRequest,
     HelperDeviceRequest, HelperStartRequest, HelperStatus, InviteRequest, InviteResponse,
-    PathReason, PortState, PrefsRequest, RemoveRequest, RenewRequest, RestoreRequest,
-    RoutesRequest, ServerSelect, ServerStartRequest, ServerStatus, StatusResponse, TagsRequest,
-    UpRequest,
+    PortState, PrefsRequest, RemoveRequest, RenewRequest, RestoreRequest, RoutesRequest,
+    ServerSelect, ServerStartRequest, ServerStatus, StatusResponse, TagsRequest, UpRequest,
 };
 
 #[derive(Parser)]
@@ -63,6 +63,9 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Check what works and what does not (the server, public address,
+    /// direct or relayed paths, link quality) and say what to do about it
+    Doctor,
     /// Print this node's mesh IP
     Ip,
     /// Change settings (only the options given are changed)
@@ -259,6 +262,16 @@ enum ServerCmd {
     Restore { file: String },
     /// Revoke an invite (a named one stops working at once)
     Revoke { id: i64 },
+    /// Show the audit log: devices joining and removed, invites, access
+    /// rules, tags, routes and key lifetimes, newest last
+    Audit {
+        /// How many of the newest entries
+        #[arg(long, short = 'n', default_value_t = 50)]
+        limit: usize,
+        /// Print raw JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Access between devices: show the rules, or change them
     Acl {
         #[command(subcommand)]
@@ -453,6 +466,16 @@ async fn main() -> Result<()> {
                 println!("{}", serde_json::to_string_pretty(&st)?);
             } else {
                 print_status(&st);
+            }
+        }
+        Cmd::Doctor => {
+            let st: StatusResponse = client.get("/status").await?;
+            // The server part only on a device that hosts one
+            let server: Option<ServerStatus> = client.get("/server").await.ok();
+            let checks = doctor::diagnose(&st, server.as_ref(), now_unix());
+            print!("{}", doctor::render(&checks));
+            if checks.iter().any(|c| c.level == doctor::Level::Fail) {
+                std::process::exit(1);
             }
         }
         Cmd::Ip => match client.get::<StatusResponse>("/status").await?.self_node {
@@ -797,6 +820,23 @@ async fn server(client: &Client, cmd: ServerCmd) -> Result<()> {
             eprintln!(
                 "If its address changed and has no domain, give each device a new invite: it keeps its address and name."
             );
+            return Ok(());
+        }
+        ServerCmd::Audit { limit, json } => {
+            let r: retail_proto::api::AuditResponse = client
+                .get(&format!("/server/audit?limit={limit}"))
+                .await
+                .map_err(|e| match e.to_string().contains("404") {
+                    true => anyhow::anyhow!(
+                        "this retaild has no audit log yet: update it (retail update)"
+                    ),
+                    false => e,
+                })?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&r.entries)?);
+            } else {
+                print_audit(&r.entries, now_unix());
+            }
             return Ok(());
         }
         ServerCmd::Revoke { id } => {
@@ -1196,6 +1236,38 @@ fn print_server(st: &ServerStatus) {
     }
 }
 
+fn print_audit(entries: &[retail_proto::api::AuditEntry], now: i64) {
+    if entries.is_empty() {
+        println!("the audit log is empty");
+        return;
+    }
+    for line in entries.iter().map(|e| audit_line(e, now)) {
+        println!("{line}");
+    }
+}
+
+/// `3h 5m ago  device_joined  #4 laptop  (invite #2)  macos`
+fn audit_line(e: &retail_proto::api::AuditEntry, now: i64) -> String {
+    let mut line = format!(
+        "{:>9} ago  {:<22}",
+        human_secs((now - e.t).max(0) as u64),
+        e.event
+    );
+    match (e.node, &e.name) {
+        (Some(id), Some(n)) => line.push_str(&format!(" #{id} {n}")),
+        (Some(id), None) => line.push_str(&format!(" #{id}")),
+        (None, Some(n)) => line.push_str(&format!(" {n}")),
+        (None, None) => {}
+    }
+    if let Some(i) = e.invite {
+        line.push_str(&format!("  (invite #{i})"));
+    }
+    if let Some(d) = &e.detail {
+        line.push_str(&format!("  {d}"));
+    }
+    line.trim_end().to_string()
+}
+
 fn human_bytes(n: u64) -> String {
     const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
     let mut v = n as f64;
@@ -1381,8 +1453,8 @@ fn print_status(st: &StatusResponse) {
     }
     println!();
     println!(
-        "{:<16} {:<20} {:<8} {:<44} {:<12} TX / RX",
-        "IP", "HOSTNAME", "CONTROL", "PATH", "HANDSHAKE"
+        "{:<16} {:<20} {:<8} {:<44} {:<12} {:<34} TX / RX",
+        "IP", "HOSTNAME", "CONTROL", "PATH", "HANDSHAKE", "QUALITY (1 min)"
     );
     for p in &st.peers {
         let path = match (&p.path, p.endpoint) {
@@ -1398,8 +1470,13 @@ fn print_status(st: &StatusResponse) {
         let hs = p
             .last_handshake_secs
             .map_or_else(|| "-".into(), |s| format!("{s}s ago"));
+        let quality = retail_proto::quality::of(&p.rtt_history, retail_proto::quality::RECENT)
+            .map_or_else(
+                || "-".into(),
+                |q| format!("{} {}", q.grade.word(), q.summary()),
+            );
         println!(
-            "{:<16} {:<20} {:<8} {:<44} {:<12} {} / {}",
+            "{:<16} {:<20} {:<8} {:<44} {:<12} {:<34} {} / {}",
             p.ip.to_string(),
             {
                 let name = if p.dns_name.is_empty() {
@@ -1426,25 +1503,14 @@ fn print_status(st: &StatusResponse) {
             if p.online { "online" } else { "offline" },
             path,
             hs,
+            quality,
             human_bytes(p.tx_bytes),
             human_bytes(p.rx_bytes),
         );
     }
 }
 
-fn reason_text(r: PathReason) -> &'static str {
-    match r {
-        PathReason::Lan => "same local network",
-        PathReason::Internet => "across the internet",
-        PathReason::PeerOffline => "peer offline",
-        PathReason::Connecting => "trying paths",
-        PathReason::DirectLost => "direct went quiet",
-        PathReason::OneWay => "replies do not come back over UDP",
-        PathReason::UdpBlockedHere => "UDP blocked on this network",
-        PathReason::PeerNoAddress => "peer has no public address",
-        PathReason::PunchFailed => "hole punching got no answer",
-    }
-}
+use doctor::reason_text;
 
 fn now_unix() -> i64 {
     std::time::SystemTime::now()
@@ -1471,4 +1537,32 @@ fn open_browser(url: &str) -> bool {
         .stderr(std::process::Stdio::null())
         .spawn()
         .is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use retail_proto::api::AuditEntry;
+
+    #[test]
+    fn audit_lines_read_well() {
+        let e = AuditEntry {
+            t: 1000,
+            event: "device_joined".into(),
+            node: Some(4),
+            name: Some("laptop".into()),
+            invite: Some(2),
+            detail: Some("macos".into()),
+        };
+        assert_eq!(
+            audit_line(&e, 1000 + 3 * 3600 + 5 * 60),
+            "    3h 5m ago  device_joined          #4 laptop  (invite #2)  macos"
+        );
+        let bare = AuditEntry {
+            t: 10,
+            event: "server_started".into(),
+            ..Default::default()
+        };
+        assert_eq!(audit_line(&bare, 40), "      30s ago  server_started");
+    }
 }

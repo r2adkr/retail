@@ -106,6 +106,7 @@ pub fn router(
         .route("/server/expiry", post(server_expiry))
         .route("/server/backup", post(server_backup))
         .route("/server/restore", post(server_restore))
+        .route("/server/audit", get(server_audit))
         .route("/server/acl", post(server_acl))
         .route("/server/helper-device", post(server_helper_device))
         .route("/server/tunnel", post(server_tunnel))
@@ -490,6 +491,24 @@ async fn server_delete_node(
     match b.host.delete_node(id, req.revoke_invite).await {
         Ok(true) => Json(b.server_status().await).into_response(),
         Ok(false) => error(StatusCode::NOT_FOUND, "no such device"),
+        Err(e) => failed(e),
+    }
+}
+
+/// `limit=N` of a query string (without axum's query feature, which would
+/// pull in a URL-encoding crate for one number)
+fn query_limit(uri: &axum::http::Uri) -> Option<usize> {
+    uri.query()?
+        .split('&')
+        .find_map(|kv| kv.strip_prefix("limit="))
+        .and_then(|v| v.parse().ok())
+}
+
+/// The audit log, like the device list in `/server` readable without the
+/// token: it holds names and changes, no secrets. `?limit=N` (default 100).
+async fn server_audit(State(b): State<Arc<Backend>>, uri: axum::http::Uri) -> Response {
+    match b.host.audit(query_limit(&uri).unwrap_or(100)).await {
+        Ok(entries) => Json(retail_proto::api::AuditResponse { entries }).into_response(),
         Err(e) => failed(e),
     }
 }

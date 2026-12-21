@@ -25,6 +25,7 @@ mod icon;
 mod input;
 mod install;
 mod notice;
+mod pathwatch;
 mod settings;
 mod setup;
 mod sysproxy;
@@ -147,6 +148,8 @@ struct App {
     dashboard: Dashboard,
     dashboard_win: Option<Canvas>,
     notices: Vec<NoticeWin>,
+    /// Devices dropping to the relay and coming back, for notices
+    path_watch: pathwatch::PathWatch,
     tray: Option<Tray>,
     commands: mpsc::Sender<Command>,
     api: SocketAddr,
@@ -1098,6 +1101,10 @@ impl App {
         self.settings.view = self.ui.view.clone();
         if let View::Status(s) = &self.ui.view {
             files::on_offers(&s.file_offers);
+            for e in self.path_watch.update(&s.peers, Instant::now()) {
+                let (key, body) = path_notice(&s.peers, e);
+                let _ = self.proxy.send_event(UserEvent::Notice(key, body));
+            }
             let update = s.update.clone();
             let auto = s.prefs.auto_update;
             self.after_update();
@@ -2003,6 +2010,7 @@ fn main() {
         dashboard: Dashboard::new(false),
         dashboard_win: None,
         notices: Vec::new(),
+        path_watch: Default::default(),
         tray: None,
         commands,
         api,
@@ -2138,6 +2146,43 @@ mod single {
                 }
             }
         });
+    }
+}
+
+/// The notice for a path event, keyed per device so a later one replaces it
+fn path_notice(
+    peers: &[retail_proto::api::PeerStatus],
+    e: pathwatch::Event,
+) -> (String, notice::Body) {
+    match e {
+        pathwatch::Event::Relayed { key, name, .. } => {
+            let reason = peers
+                .iter()
+                .find(|p| p.node_key == key)
+                .map(settings::reason_text)
+                .unwrap_or("");
+            (
+                format!("path-{key:?}"),
+                notice::Body::Path {
+                    device: name,
+                    text: trf(
+                        "Now going through the relay, which is slower. {reason}",
+                        &[("reason", &reason)],
+                    )
+                    .trim_end()
+                    .to_string(),
+                    slow: true,
+                },
+            )
+        }
+        pathwatch::Event::Direct { key, name } => (
+            format!("path-{key:?}"),
+            notice::Body::Path {
+                device: name,
+                text: tr("Direct again.").to_string(),
+                slow: false,
+            },
+        ),
     }
 }
 
@@ -2697,7 +2742,8 @@ mod preview {
         })
     }
 
-    /// `--state offer`, `waiting`, `sending`, `saved` or `failed`
+    /// `--state offer`, `waiting`, `sending`, `saved`, `failed`, `relayed`
+    /// or `direct`
     pub fn render_notice(out: &str, state: &str, dark: bool) -> Result<(), String> {
         use crate::notice::{Body, Notice, WIDTH};
         let fonts = crate::text::Fonts::load()?;
@@ -2716,6 +2762,16 @@ mod preview {
                 text: "Saved holiday-photos.zip in Downloads.".into(),
                 error: false,
                 file: Some("holiday-photos.zip".into()),
+            },
+            "relayed" => Body::Path {
+                device: "gaming-pc".into(),
+                text: "Now going through the relay, which is slower. A router or firewall blocked direct UDP".into(),
+                slow: true,
+            },
+            "direct" => Body::Path {
+                device: "gaming-pc".into(),
+                text: "Direct again.".into(),
+                slow: false,
             },
             "failed" => Body::Done {
                 text: "Could not send holiday-photos.zip: the device does not answer (it may need a newer retail)".into(),

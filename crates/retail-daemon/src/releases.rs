@@ -26,6 +26,94 @@ pub fn base() -> Option<String> {
     }
 }
 
+/// Who must have signed a release's `SHA256SUMS`
+#[derive(Debug, Clone, PartialEq)]
+pub enum Trust {
+    /// One of these Ed25519 keys (32 raw bytes each)
+    Keys(Vec<[u8; 32]>),
+    /// Nobody: a mirror given with `RETAIL_RELEASES` and no
+    /// `RETAIL_RELEASE_KEYS` (tests, and mirrors of unsigned builds)
+    Unchecked,
+}
+
+/// Official releases need one of [`retail_proto::RELEASE_KEYS`]. A mirror
+/// (`RETAIL_RELEASES`) is trusted with the keys in `RETAIL_RELEASE_KEYS`
+/// (base64, separated by commas or spaces), or unchecked without them:
+/// whoever sets the daemon's environment controls the daemon anyway.
+pub fn trust() -> Result<Trust> {
+    let mirror = std::env::var("RETAIL_RELEASES").is_ok_and(|v| !v.trim().is_empty());
+    let extra = std::env::var("RETAIL_RELEASE_KEYS").unwrap_or_default();
+    trust_from(mirror, &extra, retail_proto::RELEASE_KEYS)
+}
+
+fn trust_from(mirror: bool, extra: &str, builtin: &[&str]) -> Result<Trust> {
+    let listed: Vec<&str> = if mirror {
+        extra
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|s| !s.is_empty())
+            .collect()
+    } else {
+        builtin.to_vec()
+    };
+    if listed.is_empty() {
+        if mirror {
+            return Ok(Trust::Unchecked);
+        }
+        bail!("this build has no release signing key, so it installs no official release");
+    }
+    listed
+        .iter()
+        .map(|k| parse_key(k).with_context(|| format!("release key {k:?}")))
+        .collect::<Result<_>>()
+        .map(Trust::Keys)
+}
+
+fn parse_key(b64: &str) -> Result<[u8; 32]> {
+    use base64::Engine as _;
+    let raw = base64::engine::general_purpose::STANDARD.decode(b64.trim())?;
+    raw.try_into()
+        .map_err(|_| anyhow::anyhow!("an Ed25519 public key is 32 bytes"))
+}
+
+/// Checks that `sig` (64 raw bytes, `openssl pkeyutl -sign -rawin`) is a
+/// signature of `sums` by a trusted key, and that `sums` belongs to release
+/// `version`: it must list `VERSION` with the hash of `"<version>\n"`, so
+/// the checksums of an older release cannot be passed off as a newer one's.
+pub fn verify_sums(trust: &Trust, sums: &[u8], sig: Option<&[u8]>, version: &str) -> Result<()> {
+    let Trust::Keys(keys) = trust else {
+        return Ok(());
+    };
+    let sig = sig.context("the release is not signed (no SHA256SUMS.sig)")?;
+    let signed = keys.iter().any(|k| {
+        ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, k)
+            .verify(sums, sig)
+            .is_ok()
+    });
+    if !signed {
+        bail!("the release's signature does not match any trusted release key");
+    }
+    let want = hex(
+        ring::digest::digest(&ring::digest::SHA256, format!("{version}\n").as_bytes()).as_ref(),
+    );
+    match sum_of(&String::from_utf8_lossy(sums), "VERSION") {
+        Some(h) if h == want => Ok(()),
+        Some(_) => bail!("the signed checksums belong to another version than v{version}"),
+        None => bail!("the signed checksums name no VERSION"),
+    }
+}
+
+/// The hash `SHA256SUMS` lists for `name` (lower case)
+fn sum_of(sums: &str, name: &str) -> Option<String> {
+    sums.lines().find_map(|l| {
+        let (hash, n) = l.split_once(char::is_whitespace)?;
+        (n.trim().trim_start_matches('*') == name).then(|| hash.to_ascii_lowercase())
+    })
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
 /// The release's installer for `<os>-<arch>`. macOS has one for both
 /// processors, a disk image; Linux a Debian package per processor.
 pub fn installer_asset(variant: &str) -> String {
@@ -106,18 +194,30 @@ pub async fn fetch_version_with(
     let base = base().context("fetching official releases is turned off (RETAIL_RELEASES)")?;
     let release = format!("{base}/v{version}");
     let name = installer_asset(variant);
+    let trust = trust()?;
     tokio::time::timeout(TIMEOUT, async {
         let sums = get(&format!("{release}/SHA256SUMS"), None)
             .await
-            .context("reading the release's checksums")?;
-        let sums = String::from_utf8_lossy(&sums.1);
-        let want = sums
-            .lines()
-            .find_map(|l| {
-                let (hash, n) = l.split_once(char::is_whitespace)?;
-                (n.trim().trim_start_matches('*') == name).then(|| hash.to_ascii_lowercase())
-            })
-            .with_context(|| format!("release v{version} has no {name}"))?;
+            .context("reading the release's checksums")?
+            .1;
+        let sig = match &trust {
+            Trust::Keys(_) => Some(
+                get(&format!("{release}/SHA256SUMS.sig"), None)
+                    .await
+                    .context("reading the release's signature")?
+                    .1,
+            ),
+            Trust::Unchecked => {
+                tracing::warn!(
+                    "release signatures are not checked for this mirror (no RETAIL_RELEASE_KEYS)"
+                );
+                None
+            }
+        };
+        verify_sums(&trust, &sums, sig.as_deref(), version)?;
+        let sums = String::from_utf8_lossy(&sums);
+        let want =
+            sum_of(&sums, &name).with_context(|| format!("release v{version} has no {name}"))?;
         tokio::fs::create_dir_all(dir).await?;
         let download = dir.join(format!("{name}.download"));
         let got = get_with(&format!("{release}/{name}"), Some(&download), progress)
@@ -332,6 +432,91 @@ mod tests {
         );
         assert_eq!(installer_asset("macos-aarch64"), "retail-macos.dmg");
         assert_eq!(installer_asset("macos-x86_64"), "retail-macos.dmg");
+    }
+
+    fn key_pair() -> (ring::signature::Ed25519KeyPair, [u8; 32]) {
+        use ring::signature::KeyPair as _;
+        let rng = ring::rand::SystemRandom::new();
+        let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+        let kp = ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let public = kp.public_key().as_ref().try_into().unwrap();
+        (kp, public)
+    }
+
+    fn sums_for(version: &str) -> Vec<u8> {
+        let v = hex(
+            ring::digest::digest(&ring::digest::SHA256, format!("{version}\n").as_bytes()).as_ref(),
+        );
+        format!(
+            "{}  retail-linux-x86_64.deb\n{v}  VERSION\n",
+            "ab".repeat(32)
+        )
+        .into_bytes()
+    }
+
+    #[test]
+    fn signed_sums_are_accepted() {
+        let (kp, public) = key_pair();
+        let sums = sums_for("1.2.0");
+        let sig = kp.sign(&sums);
+        let trust = Trust::Keys(vec![public]);
+        verify_sums(&trust, &sums, Some(sig.as_ref()), "1.2.0").unwrap();
+        // any one of several keys will do
+        let (_, other) = key_pair();
+        let trust = Trust::Keys(vec![other, public]);
+        verify_sums(&trust, &sums, Some(sig.as_ref()), "1.2.0").unwrap();
+    }
+
+    #[test]
+    fn unsigned_or_wrongly_signed_sums_are_refused() {
+        let (kp, public) = key_pair();
+        let (other_kp, _) = key_pair();
+        let sums = sums_for("1.2.0");
+        let trust = Trust::Keys(vec![public]);
+        assert!(verify_sums(&trust, &sums, None, "1.2.0").is_err());
+        let sig = other_kp.sign(&sums);
+        assert!(verify_sums(&trust, &sums, Some(sig.as_ref()), "1.2.0").is_err());
+        // a changed byte breaks the signature
+        let sig = kp.sign(&sums);
+        let mut changed = sums.clone();
+        changed[0] = b'c';
+        assert!(verify_sums(&trust, &changed, Some(sig.as_ref()), "1.2.0").is_err());
+    }
+
+    #[test]
+    fn an_older_release_cannot_pose_as_a_newer_one() {
+        let (kp, public) = key_pair();
+        let old = sums_for("1.1.0");
+        let sig = kp.sign(&old);
+        let trust = Trust::Keys(vec![public]);
+        let err = verify_sums(&trust, &old, Some(sig.as_ref()), "1.2.0").unwrap_err();
+        assert!(err.to_string().contains("another version"), "{err}");
+        let no_version = b"ab  retail-linux-x86_64.deb\n".to_vec();
+        let sig = kp.sign(&no_version);
+        assert!(verify_sums(&trust, &no_version, Some(sig.as_ref()), "1.2.0").is_err());
+    }
+
+    #[test]
+    fn trust_follows_the_source() {
+        use base64::Engine as _;
+        let (_, public) = key_pair();
+        let b64 = base64::engine::general_purpose::STANDARD.encode(public);
+        // official releases: the built-in keys, and none means no updates
+        assert_eq!(
+            trust_from(false, "", &[&b64]).unwrap(),
+            Trust::Keys(vec![public])
+        );
+        assert!(trust_from(false, "", &[]).is_err());
+        // the environment's keys do not apply to official releases
+        assert!(trust_from(false, &b64, &[]).is_err());
+        // a mirror: its own keys, or unchecked without any
+        assert_eq!(trust_from(true, "", &[&b64]).unwrap(), Trust::Unchecked);
+        assert_eq!(
+            trust_from(true, &format!(" {b64},{b64}"), &[]).unwrap(),
+            Trust::Keys(vec![public, public])
+        );
+        assert!(trust_from(true, "bm90IGEga2V5", &[]).is_err());
+        assert!(trust_from(false, "", &["%%%"]).is_err());
     }
 
     #[test]

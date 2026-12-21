@@ -509,6 +509,16 @@ impl Host {
         Ok(())
     }
 
+    /// The newest `limit` lines of the audit log, oldest first. Readable
+    /// while the server is stopped too.
+    pub async fn audit(&self, limit: usize) -> Result<Vec<retail_proto::api::AuditEntry>> {
+        let path = self.dir.join(retail_control::audit::AUDIT_FILE);
+        Ok(
+            tokio::task::spawn_blocking(move || retail_control::audit::read(&path, limit))
+                .await??,
+        )
+    }
+
     /// A member device becomes the helper node (`None`: none)
     pub async fn set_helper_device(&self, id: Option<i64>) -> Result<()> {
         self.with_server(|s| s.set_helper_device(id)).await

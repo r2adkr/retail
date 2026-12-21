@@ -11,6 +11,7 @@ pub mod local;
 pub mod mesh;
 pub mod package;
 pub mod programs;
+pub mod quality;
 pub mod relay;
 pub mod route;
 pub mod stun;
@@ -28,6 +29,13 @@ pub const DEFAULT_WG_PORT: u16 = 41641;
 pub const WEB_ADMIN_PORT: u16 = 41180;
 /// Official client builds, under `v<version>/`
 pub const RELEASES: &str = "https://github.com/r2adkr/retail/releases/download";
+/// Ed25519 public keys (base64 of the 32 raw bytes) that sign official
+/// releases: each release's `SHA256SUMS` comes with `SHA256SUMS.sig`, and
+/// daemons install nothing from [`RELEASES`] whose checksums no key here
+/// signed. `scripts/release-key.sh` makes a key pair; the release workflow
+/// refuses to publish when its signing key is not listed here. Keep the old
+/// key next to a new one for a release or two when changing keys.
+pub const RELEASE_KEYS: &[&str] = &[];
 pub const LOCAL_API_ADDR: &str = "127.0.0.1:41112";
 /// TCP port on a device's mesh address that takes files from other devices
 pub const FILE_PORT: u16 = 41618;

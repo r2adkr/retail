@@ -1,7 +1,8 @@
-//! retail's own notices about files, in a small window at the edge of the
-//! screen instead of the system's notifications: an offer to accept or
-//! decline, a transfer under way, and how it ended. One window per notice,
-//! stacked; `files.rs` posts them through the event loop.
+//! retail's own notices, in a small window at the edge of the screen
+//! instead of the system's notifications: about files (an offer to accept
+//! or decline, a transfer under way, and how it ended; `files.rs` posts
+//! them through the event loop) and about a device's path dropping to the
+//! relay and coming back (`pathwatch.rs`). One window per notice, stacked.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -22,6 +23,8 @@ const LINE_H: f32 = 18.0;
 const BUTTON_H: f32 = 32.0;
 /// How long a finished transfer's notice stays
 const DONE_FOR: Duration = Duration::from_secs(8);
+/// How long a path notice stays
+const PATH_FOR: Duration = Duration::from_secs(12);
 
 #[derive(Clone, Debug)]
 pub enum Body {
@@ -43,6 +46,12 @@ pub enum Body {
         text: String,
         error: bool,
         file: Option<PathBuf>,
+    },
+    /// The way to a device changed: to the relay (`slow`) or back to direct
+    Path {
+        device: String,
+        text: String,
+        slow: bool,
     },
 }
 
@@ -110,7 +119,11 @@ impl Notice {
                 self.recent = Some((now, done));
             }
         }
-        self.expires = matches!(body, Body::Done { .. }).then(|| Instant::now() + DONE_FOR);
+        self.expires = match body {
+            Body::Done { .. } => Some(Instant::now() + DONE_FOR),
+            Body::Path { .. } => Some(Instant::now() + PATH_FOR),
+            _ => None,
+        };
         self.body = body;
     }
 
@@ -124,6 +137,7 @@ impl Notice {
     fn title(&self) -> String {
         match &self.body {
             Body::Offer { from, .. } => trf("File from {device}", &[("device", from)]),
+            Body::Path { device, .. } => trf("Connection to {device}", &[("device", device)]),
             _ => "retail".into(),
         }
     }
@@ -131,7 +145,9 @@ impl Notice {
     fn text(&self) -> String {
         match &self.body {
             Body::Offer { name, size, .. } => format!("{name} · {}", bytes(*size)),
-            Body::Busy { text, .. } | Body::Done { text, .. } => text.clone(),
+            Body::Busy { text, .. } | Body::Done { text, .. } | Body::Path { text, .. } => {
+                text.clone()
+            }
         }
     }
 
@@ -206,6 +222,7 @@ impl Notice {
         );
         let color = match self.body {
             Body::Done { error: true, .. } => t.red,
+            Body::Path { slow: true, .. } => t.amber,
             _ => t.dim,
         };
         let mut y = PAD + 20.0;
@@ -291,7 +308,7 @@ impl Notice {
                     Action::Show(file),
                 );
             }
-            Body::Done { .. } => {}
+            Body::Done { .. } | Body::Path { .. } => {}
         }
     }
 

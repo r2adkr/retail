@@ -857,13 +857,44 @@ impl Settings {
                 color,
                 None,
             );
+            // The last minute's loss and jitter, in amber or red when they
+            // would show in a stream or a game
+            let (detail, detail_color) =
+                match retail_proto::quality::of(&p.rtt_history, retail_proto::quality::RECENT) {
+                    Some(q) => {
+                        let quality = trf(
+                            "Jitter {ms} ms · loss {pct}%",
+                            &[
+                                ("ms", &q.jitter_ms.unwrap_or(0).to_string()),
+                                ("pct", &format!("{:.0}", q.loss_pct)),
+                            ],
+                        );
+                        let color = match q.grade {
+                            retail_proto::quality::Grade::Good => t.dim,
+                            retail_proto::quality::Grade::Fair => t.amber,
+                            retail_proto::quality::Grade::Poor => t.red,
+                        };
+                        // A bad line leads with the numbers, which a
+                        // narrow row must not cut off
+                        let reason = reason_text(p);
+                        let text = match (reason.is_empty(), q.grade) {
+                            (true, _) => quality,
+                            (false, retail_proto::quality::Grade::Good) => {
+                                format!("{reason} · {quality}")
+                            }
+                            (false, _) => format!("{quality} · {reason}"),
+                        };
+                        (text, color)
+                    }
+                    None => (reason_text(p).to_string(), t.dim),
+                };
             c.text(
-                reason_text(p),
+                &detail,
                 ix,
                 y + 38.0,
                 11.5,
                 Weight::Regular,
-                t.dim,
+                detail_color,
                 Some(iw - tw - 12.0),
             );
             c.text(
@@ -1790,7 +1821,7 @@ pub fn server_label(url: &str) -> String {
     s.strip_suffix(":443").unwrap_or(s).to_string()
 }
 
-fn reason_text(p: &PeerStatus) -> &'static str {
+pub(crate) fn reason_text(p: &PeerStatus) -> &'static str {
     match p.path_reason {
         Some(PathReason::Lan) => tr("Same local network"),
         Some(PathReason::Internet) => tr("Directly across the internet"),

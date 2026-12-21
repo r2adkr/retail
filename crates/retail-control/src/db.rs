@@ -22,6 +22,8 @@ use retail_proto::route::Ipv4Net;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::audit::{self, AuditLog};
+
 const AUTH_KEY_PREFIX: &str = "rtl-auth-";
 
 #[derive(Clone)]
@@ -35,6 +37,7 @@ struct Store {
     /// When this server started: devices count as seen then at the latest,
     /// so downtime or an old backup never makes them all look inactive
     started_at: i64,
+    audit: AuditLog,
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -236,6 +239,18 @@ fn random_secret() -> String {
 }
 
 impl Store {
+    fn audit(&self, e: retail_proto::api::AuditEntry) {
+        self.audit.record(&e);
+    }
+
+    fn node_name(&self, id: i64) -> Option<String> {
+        self.data
+            .nodes
+            .iter()
+            .find(|n| n.id == id)
+            .map(|n| n.hostname.clone())
+    }
+
     fn next_id(&mut self) -> i64 {
         self.data.next_id += 1;
         self.data.next_id
@@ -299,8 +314,15 @@ impl Db {
                 path: path.to_path_buf(),
                 data,
                 started_at: now_unix(),
+                // retail.json -> retail.audit.log (AUDIT_FILE)
+                audit: AuditLog::new(path.with_extension("audit.log")),
             })),
         })
+    }
+
+    /// Adds a line to the audit log
+    pub fn record(&self, e: retail_proto::api::AuditEntry) {
+        self.inner.lock().unwrap().audit(e);
     }
 
     pub fn mesh_cidr(&self) -> Ipv4Net {
@@ -344,8 +366,13 @@ impl Db {
                 );
             }
         }
+        let old = s.data.mesh_cidr();
         s.save_data(&next)?;
         s.data = next;
+        s.audit(retail_proto::api::AuditEntry {
+            detail: Some(format!("{old} -> {cidr}")),
+            ..audit::entry("mesh_range_changed")
+        });
         Ok(true)
     }
 
@@ -381,6 +408,16 @@ impl Db {
             host,
         });
         s.save()?;
+        let kind = match (host, reusable) {
+            (true, _) => "for this device",
+            (false, true) => "multi-device",
+            (false, false) => "one-time",
+        };
+        s.audit(retail_proto::api::AuditEntry {
+            invite: Some(id),
+            detail: Some(format!("{kind}, valid {} h", ttl.as_secs() / 3600)),
+            ..audit::entry("invite_created")
+        });
         Ok(key)
     }
 
@@ -405,6 +442,11 @@ impl Db {
             host: false,
         });
         s.save()?;
+        s.audit(retail_proto::api::AuditEntry {
+            invite: Some(id),
+            detail: Some(format!("named {name:?}, a new code voids the old one")),
+            ..audit::entry("invite_created")
+        });
         Ok((id, key))
     }
 
@@ -433,6 +475,11 @@ impl Db {
             .iter()
             .any(|k| k.key_hash == key_hash && k.expires_at > now && (k.reusable || !k.used))
         {
+            s.audit(retail_proto::api::AuditEntry {
+                name: Some(sanitize_hostname(&req.hostname)),
+                detail: Some("unknown, expired or used invite".into()),
+                ..audit::entry("join_refused")
+            });
             return Err(RegisterError::InvalidAuthKey);
         }
         // A key everyone can read in their netmap is no proof: re-registering
@@ -440,6 +487,13 @@ impl Db {
         if let Some(n) = s.data.nodes.iter().find(|n| n.node_key == req.node_key)
             && req.token.as_deref().map(hash_secret).as_deref() != Some(n.token_hash.as_str())
         {
+            let e = retail_proto::api::AuditEntry {
+                node: Some(n.id),
+                name: Some(n.hostname.clone()),
+                detail: Some("its key came without its token".into()),
+                ..audit::entry("join_refused")
+            };
+            s.audit(e);
             return Err(RegisterError::KeyInUse);
         }
         let existing = s.data.nodes.iter().position(|n| n.node_key == req.node_key);
@@ -508,6 +562,18 @@ impl Db {
             }
         };
         s.save().map_err(RegisterError::Internal)?;
+        let e = retail_proto::api::AuditEntry {
+            node: Some(node_id),
+            name: s.node_name(node_id),
+            invite: Some(key_id),
+            detail: Some(sanitize_os(&req.os)).filter(|o| !o.is_empty()),
+            ..audit::entry(if existing.is_some() {
+                "device_rejoined"
+            } else {
+                "device_joined"
+            })
+        };
+        s.audit(e);
         Ok(RegisterResponse {
             node_id,
             ip,
@@ -543,6 +609,10 @@ impl Db {
         let deleted = s.data.keys.len() != before;
         if deleted {
             s.save()?;
+            s.audit(retail_proto::api::AuditEntry {
+                invite: Some(id),
+                ..audit::entry("invite_revoked")
+            });
         }
         Ok(deleted)
     }
@@ -653,7 +723,17 @@ impl Db {
             }
         }
         s.data.remove_inactive_days = inactive_days;
-        s.save()
+        s.save()?;
+        let days = |d: Option<u32>| d.map_or("never".to_string(), |d| format!("{d} days"));
+        s.audit(retail_proto::api::AuditEntry {
+            detail: Some(format!(
+                "keys expire: {}, inactive devices removed: {}",
+                days(key_days),
+                days(inactive_days)
+            )),
+            ..audit::entry("expiry_changed")
+        });
+        Ok(())
     }
 
     /// A new key lifetime from now, or none at all with `never`. `false` if
@@ -668,6 +748,12 @@ impl Db {
         n.no_expiry = never;
         n.expires_at = expiry(policy, n.exempt(), now);
         s.save()?;
+        s.audit(retail_proto::api::AuditEntry {
+            node: Some(id),
+            name: s.node_name(id),
+            detail: never.then(|| "never expires".to_string()),
+            ..audit::entry("key_renewed")
+        });
         Ok(true)
     }
 
@@ -727,8 +813,23 @@ impl Db {
         let Some(n) = s.data.nodes.iter_mut().find(|n| n.id == id) else {
             return Ok(false);
         };
+        let detail = if routes.is_empty() {
+            "none".to_string()
+        } else {
+            routes
+                .iter()
+                .map(|r| r.to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
         n.routes = routes;
         s.save()?;
+        s.audit(retail_proto::api::AuditEntry {
+            node: Some(id),
+            name: s.node_name(id),
+            detail: Some(detail),
+            ..audit::entry("routes_approved")
+        });
         Ok(true)
     }
 
@@ -753,11 +854,20 @@ impl Db {
             .map(|n| n.id)
             .collect();
         if !stale.is_empty() {
+            let names: Vec<_> = stale.iter().map(|id| (*id, s.node_name(*id))).collect();
             s.data.nodes.retain(|n| !stale.contains(&n.id));
             if s.data.helper_device.is_some_and(|h| stale.contains(&h)) {
                 s.data.helper_device = None;
             }
             s.save()?;
+            for (id, name) in names {
+                s.audit(retail_proto::api::AuditEntry {
+                    node: Some(id),
+                    name,
+                    detail: Some(format!("not seen for {days} days")),
+                    ..audit::entry("device_removed")
+                });
+            }
         }
         Ok(stale)
     }
@@ -779,8 +889,17 @@ impl Db {
             a.check().map_err(anyhow::Error::msg)?;
         }
         let mut s = self.inner.lock().unwrap();
+        let detail = match &acl {
+            None => "none: every device reaches every other".to_string(),
+            Some(a) => format!("{} rules", a.rules.len()),
+        };
         s.data.acl = acl;
-        s.save()
+        s.save()?;
+        s.audit(retail_proto::api::AuditEntry {
+            detail: Some(detail),
+            ..audit::entry("acl_changed")
+        });
+        Ok(())
     }
 
     /// `false` if there is no such device
@@ -799,8 +918,19 @@ impl Db {
         let Some(n) = s.data.nodes.iter_mut().find(|n| n.id == id) else {
             return Ok(false);
         };
+        let detail = tags.join(", ");
         n.tags = tags;
         s.save()?;
+        s.audit(retail_proto::api::AuditEntry {
+            node: Some(id),
+            name: s.node_name(id),
+            detail: Some(if detail.is_empty() {
+                "none".into()
+            } else {
+                detail
+            }),
+            ..audit::entry("tags_changed")
+        });
         Ok(true)
     }
 
@@ -831,7 +961,14 @@ impl Db {
             }
         }
         s.data.helper_device = id;
-        s.save()
+        s.save()?;
+        s.audit(retail_proto::api::AuditEntry {
+            node: id,
+            name: id.and_then(|id| s.node_name(id)),
+            detail: id.is_none().then(|| "none".to_string()),
+            ..audit::entry("helper_device_changed")
+        });
+        Ok(())
     }
 
     /// With `revoke_invite`, the invite it joined with goes too
@@ -846,6 +983,7 @@ impl Db {
         if revoke_invite && let Some(k) = invite {
             s.data.keys.retain(|x| x.id != k);
         }
+        let name = s.node_name(id);
         let before = s.data.nodes.len();
         s.data.nodes.retain(|n| n.id != id);
         let deleted = s.data.nodes.len() != before;
@@ -854,6 +992,14 @@ impl Db {
         }
         if deleted {
             s.save()?;
+            s.audit(retail_proto::api::AuditEntry {
+                node: Some(id),
+                name,
+                invite: invite.filter(|_| revoke_invite),
+                detail: (revoke_invite && invite.is_some())
+                    .then(|| "its invite revoked too".to_string()),
+                ..audit::entry("device_removed")
+            });
         }
         Ok(deleted)
     }
@@ -925,6 +1071,58 @@ fn sanitize_hostname(name: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn changes_are_audited() {
+        let (db, path) = temp_db().await;
+        let log = path.with_extension("audit.log");
+        let key = db
+            .create_preauth(false, Duration::from_secs(3600))
+            .await
+            .unwrap();
+        let joined = db.register(&req(&key, 1)).await.unwrap();
+        // a used one-time invite is refused, and that is recorded too
+        assert!(db.register(&req(&key, 2)).await.is_err());
+        db.set_tags(joined.node_id, &["Dev".into()]).unwrap();
+        db.delete_node(joined.node_id, true).await.unwrap();
+        let events: Vec<_> = crate::audit::read(&log, 100)
+            .unwrap()
+            .into_iter()
+            .map(|e| (e.event, e.node, e.name, e.detail))
+            .collect();
+        let id = Some(joined.node_id);
+        let name = Some("my-laptop".to_string());
+        assert_eq!(events[0].0, "invite_created");
+        assert_eq!(
+            events[1],
+            (
+                "device_joined".into(),
+                id,
+                name.clone(),
+                Some("linux".into())
+            )
+        );
+        assert_eq!(events[2].0, "join_refused");
+        assert_eq!(
+            events[3],
+            ("tags_changed".into(), id, name.clone(), Some("dev".into()))
+        );
+        assert_eq!(
+            events[4],
+            (
+                "device_removed".into(),
+                id,
+                name,
+                Some("its invite revoked too".into())
+            )
+        );
+        assert_eq!(events.len(), 5);
+        // no secret ever reaches the log
+        let text = std::fs::read_to_string(&log).unwrap();
+        assert!(!text.contains(&key) && !text.contains(&joined.token));
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&log);
+    }
 
     async fn temp_db() -> (Db, std::path::PathBuf) {
         let path = std::env::temp_dir().join(format!("retail-test-{}.json", random_secret()));

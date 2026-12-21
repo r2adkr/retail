@@ -595,6 +595,32 @@ pub struct AclRequest {
     pub acl: Option<crate::acl::AclPolicy>,
 }
 
+/// One line of the server's audit log (`GET /server/audit`, newest last):
+/// a change to who may join or reach what
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AuditEntry {
+    /// Unix seconds
+    pub t: i64,
+    /// What happened, such as `device_joined` or `acl_changed`
+    pub event: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node: Option<i64>,
+    /// The device's name when it happened
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invite: Option<i64>,
+    /// Anything else worth keeping, in words
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// `GET /server/audit`
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AuditResponse {
+    pub entries: Vec<AuditEntry>,
+}
+
 /// `POST /server/nodes/{id}/tags`
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TagsRequest {
