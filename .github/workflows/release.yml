@@ -42,8 +42,12 @@ jobs:
           - os: windows-latest
             variant: windows-x86_64
             ext: ".exe"
-          - os: macos-15
+          # Built on Intel too: GitHub often has no Apple silicon runner free,
+          # and a job that gets none in 15 minutes fails the release. The
+          # macos job runs them on Apple silicon.
+          - os: macos-15-intel
             variant: macos-aarch64
+            target: aarch64-apple-darwin
             ext: ""
           - os: macos-15-intel
             variant: macos-x86_64
@@ -68,7 +72,7 @@ jobs:
           [ "$version" = "$app" ] || { echo "Cargo.toml $version, crates/retail-app/Cargo.toml $app"; exit 1; }
       - run: rustup show active-toolchain || rustup toolchain install
       - name: Cross toolchain
-        if: matrix.target
+        if: matrix.variant == 'linux-arm'
         run: |
           sudo apt-get update -qq && sudo apt-get install -y -qq gcc-arm-linux-gnueabihf
           rustup target add ${{ matrix.target }}
@@ -81,11 +85,12 @@ jobs:
         shell: bash
         run: |
           target="${{ matrix.target }}"
+          if [ -n "$target" ]; then rustup target add "$target"; fi
           cargo build --release --locked -p retail-tray -p retail-daemon -p retail-cli ${target:+--target $target}
       # The main app (gpui), with its own compiler and lock file. Not for
       # 32-bit ARM: those machines are routers and small boards
       - name: Main app
-        if: "!matrix.target"
+        if: matrix.variant != 'linux-arm'
         shell: bash
         run: |
           if [ "$RUNNER_OS" = Linux ]; then
@@ -94,13 +99,15 @@ jobs:
           fi
           cd crates/retail-app
           rustup show active-toolchain || rustup toolchain install
-          cargo build --release --locked
+          target="${{ matrix.target }}"
+          if [ -n "$target" ]; then rustup target add "$target"; fi
+          cargo build --release --locked ${target:+--target $target}
       - name: Collect
         shell: bash
         run: |
           mkdir dist
-          if [ -z "${{ matrix.target }}" ]; then
-            cp "crates/retail-app/target/release/retail-app${{ matrix.ext }}" "dist/retail-app-${{ matrix.variant }}${{ matrix.ext }}"
+          if [ "${{ matrix.variant }}" != linux-arm ]; then
+            cp "crates/retail-app/target/${{ matrix.target || '' }}/release/retail-app${{ matrix.ext }}" "dist/retail-app-${{ matrix.variant }}${{ matrix.ext }}"
           fi
           out=target/${{ matrix.target || '' }}/release
           for b in retail-tray retaild retail; do
