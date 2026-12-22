@@ -14,11 +14,14 @@ fn socket(addr: SocketAddr, ty: Type, proto: Protocol) -> io::Result<Socket> {
     Ok(sock)
 }
 
-/// macOS lets a socket on `[::]` share a port that a program holds for IPv4
+/// macOS and Windows let a socket on `[::]` share a port that a program holds for IPv4
 /// (Tailscale, a web server), and that program then gets the IPv4 traffic.
 /// An IPv4 bind of our own finds the holder.
 fn ipv4_twin(addr: SocketAddr) -> Option<SocketAddr> {
-    (cfg!(target_os = "macos") && addr.is_ipv6() && addr.ip().is_unspecified() && addr.port() != 0)
+    (cfg!(any(target_os = "macos", windows))
+        && addr.is_ipv6()
+        && addr.ip().is_unspecified()
+        && addr.port() != 0)
         .then(|| SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, addr.port())))
 }
 
