@@ -68,7 +68,8 @@ pub enum Action {
     StartDaemon,
     /// Turn on a device that is off (hostname)
     Wake(String),
-    SendFile(std::net::Ipv4Addr, String),
+    /// Choose a file or a folder and send it to this device
+    Send(std::net::Ipv4Addr, String),
 }
 
 /// The daemon going away during an update, and coming back
@@ -970,8 +971,8 @@ impl Ui {
         }
         if p.online {
             items.push(MenuItem {
-                label: tr("Send a file…").into(),
-                action: Action::SendFile(p.ip, p.hostname.clone()),
+                label: tr("Send a file or folder…").into(),
+                action: Action::Send(p.ip, p.hostname.clone()),
             });
         }
         if !p.online && p.can_wake {

@@ -25,7 +25,11 @@ mod i18n;
 mod icon;
 mod input;
 mod install;
+#[cfg(target_os = "macos")]
+mod mac;
 mod notice;
+#[cfg(any(not(target_os = "macos"), test))]
+mod pack;
 mod pathwatch;
 mod settings;
 mod setup;
@@ -240,6 +244,8 @@ impl App {
                 Ok(c) => {
                     #[cfg(windows)]
                     round_corners(&c.window);
+                    #[cfg(target_os = "macos")]
+                    mac::show_everywhere(&c.window);
                     self.notices.push(NoticeWin { n, c });
                 }
                 Err(e) => return eprintln!("retail-tray: cannot show a notice: {e}"),
@@ -455,10 +461,10 @@ impl App {
                 self.ui.menu = None;
                 let _ = self.commands.send(Command::Wake(name));
             }
-            Action::SendFile(ip, name) => {
+            Action::Send(ip, name) => {
                 self.ui.menu = None;
                 self.hide_popup();
-                std::thread::spawn(move || files::send_to(ip, name));
+                files::choose_and_send(ip, name);
             }
             Action::OpenSettings => {
                 self.ui.gear = false;
@@ -1333,6 +1339,11 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             UserEvent::Activated => {
+                // A click on a notice, or the open panel, makes it active too
+                #[cfg(target_os = "macos")]
+                if mac::choosing() || self.notices.iter().any(|w| w.n.cursor.is_some()) {
+                    return;
+                }
                 if !self.popup_visible()
                     && self.settings_win.is_none()
                     && self.dashboard_win.is_none()

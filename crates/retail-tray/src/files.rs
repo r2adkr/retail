@@ -156,20 +156,120 @@ pub fn decline(api: SocketAddr, id: u64) {
     let _ = crate::api::post_blocking(api, &format!("/files/{id}/decline"), "{}");
 }
 
-/// Chooses a file and sends it, showing how it goes in a notice
-pub fn send_to(ip: Ipv4Addr, device: String) {
-    static NEXT: AtomicU64 = AtomicU64::new(1);
-    let Some(path) = pick_file(&trf(
-        "Choose a file to send to {device}",
+/// Lets the user choose a file or a folder and sends it. Returns at once.
+pub fn choose_and_send(ip: Ipv4Addr, device: String) {
+    let prompt = trf(
+        "Choose a file or folder to send to {device}",
         &[("device", &device)],
-    )) else {
-        return;
-    };
-    let name = path
-        .file_name()
+    );
+    #[cfg(target_os = "macos")]
+    crate::mac::choose(&prompt, move |path| {
+        std::thread::spawn(move || send_to(ip, device, path));
+    });
+    #[cfg(not(target_os = "macos"))]
+    std::thread::spawn(move || {
+        if let Some(path) = pick(&prompt) {
+            send_to(ip, device, path);
+        }
+    });
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name()
         .map(|f| f.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let key = format!("send-{}", NEXT.fetch_add(1, Ordering::Relaxed));
+        .unwrap_or_default()
+}
+
+/// An archive of a folder (a macOS app is one too), in a private temporary
+/// folder that goes with it
+struct Zip {
+    dir: PathBuf,
+    file: PathBuf,
+}
+
+impl Zip {
+    fn new(path: &Path, n: u64) -> Result<Self, String> {
+        // A whole drive has no name
+        let name = Some(file_name(path)).filter(|n| !n.is_empty());
+        let name = name.unwrap_or_else(|| "files".into());
+        let dir = std::env::temp_dir().join(format!("retail-send-{}-{n}", std::process::id()));
+        #[cfg(unix)]
+        let private = {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut b = std::fs::DirBuilder::new();
+            b.mode(0o700);
+            b
+        };
+        #[cfg(not(unix))]
+        let private = std::fs::DirBuilder::new();
+        private.create(&dir).map_err(|e| e.to_string())?;
+        let file = dir.join(format!("{name}.zip"));
+        let zip = Zip { dir, file };
+        #[cfg(not(target_os = "macos"))]
+        crate::pack::folder(path, &name, &zip.file)?;
+        // What Finder's Compress does: links, permissions and signatures stay
+        #[cfg(target_os = "macos")]
+        {
+            let out = std::process::Command::new("/usr/bin/ditto")
+                .args(["-c", "-k", "--sequesterRsrc", "--keepParent"])
+                .arg(path)
+                .arg(&zip.file)
+                .output()
+                .map_err(|e| e.to_string())?;
+            if !out.status.success() {
+                let said = String::from_utf8_lossy(&out.stderr);
+                return Err(said.lines().next().unwrap_or("ditto").to_string());
+            }
+        }
+        Ok(zip)
+    }
+}
+
+impl Drop for Zip {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Sends a file, showing how it goes in a notice
+fn send_to(ip: Ipv4Addr, device: String, path: PathBuf) {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    let mut name = file_name(&path);
+    let n = NEXT.fetch_add(1, Ordering::Relaxed);
+    let key = format!("send-{n}");
+    // Kept until it is sent
+    let mut zip = None;
+    if path.is_dir() {
+        show(
+            &key,
+            Body::Busy {
+                text: trf("Compressing {name}…", &[("name", &name)]),
+                done: 0,
+                total: None,
+            },
+        );
+        match Zip::new(&path, n) {
+            Ok(z) => {
+                name = file_name(&z.file);
+                zip = Some(z);
+            }
+            Err(e) => {
+                let text = trf(
+                    "Could not send {name}: {error}",
+                    &[("name", &name), ("error", &e)],
+                );
+                return show(
+                    &key,
+                    Body::Done {
+                        text,
+                        error: true,
+                        file: None,
+                    },
+                );
+            }
+        }
+    }
+    let path = zip.as_ref().map_or(path.as_path(), |z| z.file.as_path());
     show(
         &key,
         Body::Busy {
@@ -185,7 +285,7 @@ pub fn send_to(ip: Ipv4Addr, device: String) {
         "Sending {name} to {device}…",
         &[("name", &name), ("device", &device)],
     );
-    let (text, error) = match send(ip, &path, &key, sending) {
+    let (text, error) = match send(ip, path, &key, sending) {
         Ok(true) => (
             trf(
                 "{name} was sent to {device}.",
@@ -222,10 +322,7 @@ pub fn send_to(ip: Ipv4Addr, device: String) {
 fn send(ip: Ipv4Addr, path: &Path, key: &str, text: String) -> Result<bool, String> {
     let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let size = file.metadata().map_err(|e| e.to_string())?.len();
-    let name = path
-        .file_name()
-        .map(|f| f.to_string_lossy().into_owned())
-        .unwrap_or_default();
+    let name = file_name(path);
     let addr = SocketAddr::from((ip, retail_proto::FILE_PORT));
     let mut conn = TcpStream::connect_timeout(&addr, Duration::from_secs(8))
         .map_err(|_| tr("the device does not answer (it may need a newer retail)").to_string())?;
@@ -364,56 +461,56 @@ fn downloads() -> PathBuf {
     home.join("Downloads")
 }
 
-// --- Choosing a file, per system ---
+// --- Choosing a file or a folder, per system (macOS: mac.rs) ---
 
-#[cfg(target_os = "macos")]
-fn osa(s: &str) -> String {
-    s.replace('\\', "\\\\").replace('"', "\\\"")
-}
-
-#[cfg(target_os = "macos")]
-fn pick_file(prompt: &str) -> Option<PathBuf> {
-    let script = format!(
-        "POSIX path of (choose file with prompt \"{}\")",
-        osa(prompt)
-    );
-    let out = std::process::Command::new("osascript")
-        .args(["-e", &script])
-        .output()
-        .ok()?;
-    let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    (out.status.success() && !path.is_empty()).then(|| PathBuf::from(path))
-}
-
+/// Neither program has a dialog that takes both, so it asks which first
 #[cfg(all(unix, not(target_os = "macos")))]
-fn pick_file(prompt: &str) -> Option<PathBuf> {
-    let tries: [(&str, Vec<String>); 2] = [
-        (
-            "zenity",
-            vec!["--file-selection".into(), format!("--title={prompt}")],
-        ),
-        (
-            "kdialog",
-            vec![
-                "--getopenfilename".into(),
-                ".".into(),
-                "--title".into(),
-                prompt.into(),
-            ],
-        ),
-    ];
-    for (program, args) in tries {
-        if let Ok(out) = std::process::Command::new(program).args(&args).output() {
-            let path = String::from_utf8_lossy(&out.stdout).trim().to_string();
-            return (out.status.success() && !path.is_empty()).then(|| PathBuf::from(path));
+fn pick(prompt: &str) -> Option<PathBuf> {
+    let run = |program: &str, args: &[&str]| {
+        let out = std::process::Command::new(program)
+            .args(args)
+            .output()
+            .ok()?;
+        let said = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        Some((out.status.code(), said))
+    };
+    let (file, folder, cancel) = (tr("File"), tr("Folder"), tr("Cancel"));
+    let title = format!("--title={prompt}");
+    let ok = format!("--ok-label={file}");
+    let extra = format!("--extra-button={folder}");
+    let no = format!("--cancel-label={cancel}");
+    let text = format!("--text={prompt}");
+    let ask = ["--question", "--title=retail", &text, &ok, &extra, &no];
+    let (code, path) = if let Some((code, said)) = run("zenity", &ask) {
+        let mut args = vec!["--file-selection", title.as_str()];
+        if said == folder {
+            args.push("--directory");
+        } else if code != Some(0) {
+            return None;
         }
-    }
-    None
+        run("zenity", &args)?
+    } else {
+        let ask = [
+            "--yesnocancel",
+            prompt,
+            "--yes-label",
+            file,
+            "--no-label",
+            folder,
+        ];
+        let kind = match run("kdialog", &ask)?.0 {
+            Some(0) => "--getopenfilename",
+            Some(1) => "--getexistingdirectory",
+            _ => return None,
+        };
+        run("kdialog", &[kind, ".", "--title", prompt])?
+    };
+    (code == Some(0) && !path.is_empty()).then(|| PathBuf::from(path))
 }
 
 #[cfg(windows)]
-fn pick_file(prompt: &str) -> Option<PathBuf> {
-    win::open_dialog(prompt)
+fn pick(prompt: &str) -> Option<PathBuf> {
+    win::choose(prompt)
 }
 
 #[cfg(windows)]
@@ -424,31 +521,112 @@ mod win {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
 
-    pub fn open_dialog(prompt: &str) -> Option<PathBuf> {
-        use windows_sys::Win32::UI::Controls::Dialogs::{
-            GetOpenFileNameW, OFN_FILEMUSTEXIST, OFN_PATHMUSTEXIST, OPENFILENAMEW,
+    /// The folder tree with the files in it: the file dialog cannot choose a
+    /// folder. On a thread of its own, which COM is set up for here.
+    pub fn choose(prompt: &str) -> Option<PathBuf> {
+        use windows_sys::Win32::System::Com::CoTaskMemFree;
+        use windows_sys::Win32::System::Ole::{OleInitialize, OleUninitialize};
+        use windows_sys::Win32::UI::Shell::{
+            BIF_BROWSEINCLUDEFILES, BIF_EDITBOX, BIF_NEWDIALOGSTYLE, BIF_NONEWFOLDERBUTTON,
+            BROWSEINFOW, SHBrowseForFolderW, SHGetPathFromIDListEx,
         };
-        let mut buf = vec![0u16; 4096];
         let title = wide(prompt);
-        // SAFETY: zero is a valid OPENFILENAMEW to fill in
-        let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
-        ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
-        ofn.lpstrFile = buf.as_mut_ptr();
-        ofn.nMaxFile = buf.len() as u32;
-        ofn.lpstrTitle = title.as_ptr();
-        ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
-        // SAFETY: the buffers outlive the call
-        if unsafe { GetOpenFileNameW(&mut ofn) } == 0 {
-            return None;
-        }
+        let mut buf = vec![0u16; 4096];
+        // SAFETY: zero is a valid BROWSEINFOW to fill in; the buffers outlive
+        // the calls, and the list is freed once
+        let ok = unsafe {
+            if OleInitialize(std::ptr::null()) < 0 {
+                return None;
+            }
+            let mut info: BROWSEINFOW = std::mem::zeroed();
+            info.lpszTitle = title.as_ptr();
+            info.ulFlags =
+                BIF_NEWDIALOGSTYLE | BIF_EDITBOX | BIF_BROWSEINCLUDEFILES | BIF_NONEWFOLDERBUTTON;
+            let list = SHBrowseForFolderW(&info);
+            let ok = !list.is_null()
+                && SHGetPathFromIDListEx(list, buf.as_mut_ptr(), buf.len() as u32, 0) != 0;
+            CoTaskMemFree(list.cast());
+            OleUninitialize();
+            ok
+        };
         let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-        Some(PathBuf::from(String::from_utf16_lossy(&buf[..len])))
+        (ok && len > 0).then(|| PathBuf::from(String::from_utf16_lossy(&buf[..len])))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The other end as its daemon plays it: header, answer, then the bytes
+    #[test]
+    fn a_file_is_sent_after_a_yes_only() {
+        let l = std::net::TcpListener::bind(("127.0.0.1", retail_proto::FILE_PORT)).unwrap();
+        let path = std::env::temp_dir().join(format!("retail-보내기-{}.bin", std::process::id()));
+        let data: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &data).unwrap();
+        for word in ["ok\n", "no\n"] {
+            let (mut got, sent) = std::thread::scope(|s| {
+                let far = s.spawn(|| {
+                    let mut r = BufReader::new(l.accept().unwrap().0);
+                    let mut header = String::new();
+                    r.read_line(&mut header).unwrap();
+                    let h: serde_json::Value = serde_json::from_str(&header).unwrap();
+                    assert_eq!(h["size"], 3_000_000);
+                    assert_eq!(h["name"], path.file_name().unwrap().to_str().unwrap());
+                    r.get_mut().write_all(word.as_bytes()).unwrap();
+                    let mut got = Vec::new();
+                    r.read_to_end(&mut got).unwrap();
+                    got
+                });
+                let sent = send(Ipv4Addr::LOCALHOST, &path, "k", String::new());
+                (far.join().unwrap(), sent)
+            });
+            assert_eq!(sent, Ok(word == "ok\n"));
+            if word == "no\n" {
+                assert!(got.is_empty());
+                got = data.clone();
+            }
+            assert!(got == data);
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    /// An app is a folder: it goes as a zip that gives back the same app
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn an_app_goes_as_a_zip() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("retail-app-{}", std::process::id()));
+        let app = dir.join("앱 1.app");
+        let program = app.join("Contents/MacOS/run");
+        std::fs::create_dir_all(program.parent().unwrap()).unwrap();
+        std::fs::write(&program, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::os::unix::fs::symlink("MacOS/run", app.join("Contents/link")).unwrap();
+
+        let zip = Zip::new(&app, u64::MAX).unwrap();
+        assert_eq!(file_name(&zip.file), "앱 1.app.zip");
+        assert!(zip.file.is_file());
+        let out = dir.join("out");
+        let ok = std::process::Command::new("/usr/bin/ditto")
+            .args(["-x", "-k"])
+            .args([&zip.file, &out])
+            .status()
+            .unwrap();
+        assert!(ok.success());
+        let back = out.join("앱 1.app/Contents");
+        let mode = std::fs::metadata(back.join("MacOS/run")).unwrap();
+        assert_eq!(mode.permissions().mode() & 0o777, 0o755);
+        assert_eq!(
+            std::fs::read_link(back.join("link")).unwrap(),
+            Path::new("MacOS/run")
+        );
+        let made = zip.dir.clone();
+        drop(zip);
+        assert!(!made.exists(), "the archive stayed behind");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn names_never_overwrite() {
