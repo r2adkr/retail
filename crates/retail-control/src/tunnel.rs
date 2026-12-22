@@ -40,7 +40,7 @@ pub struct PollSession {
     ip: std::net::IpAddr,
     reader: tokio::sync::Mutex<ReadHalf<DuplexStream>>,
     writer: tokio::sync::Mutex<WriteHalf<DuplexStream>>,
-    touched: Mutex<Instant>,
+    idle_at: Mutex<Instant>,
 }
 
 /// The server's half of a new tunnel, already handed to the listener
@@ -226,7 +226,7 @@ type Polls = std::collections::HashMap<String, Arc<PollSession>>;
 
 /// Closes sessions whose device stopped asking
 pub(crate) fn drop_idle_polls(polls: &mut Polls) {
-    polls.retain(|_, s| s.touched.lock().unwrap().elapsed() < POLL_IDLE);
+    polls.retain(|_, s| *s.idle_at.lock().unwrap() > Instant::now());
 }
 
 pub async fn poll_open(
@@ -260,7 +260,7 @@ pub async fn poll_open(
         ip: from,
         reader: tokio::sync::Mutex::new(reader),
         writer: tokio::sync::Mutex::new(writer),
-        touched: Mutex::new(Instant::now()),
+        idle_at: Mutex::new(Instant::now() + POLL_IDLE),
     };
     // Checked again: other opens may have filled it while this one waited
     let mut polls = state.polls().lock().unwrap();
@@ -273,7 +273,7 @@ pub async fn poll_open(
 
 fn session(state: &AppState, id: &str) -> Option<Arc<PollSession>> {
     let s = state.polls().lock().unwrap().get(id).cloned()?;
-    *s.touched.lock().unwrap() = Instant::now();
+    *s.idle_at.lock().unwrap() = Instant::now() + POLL_IDLE;
     Some(s)
 }
 
@@ -335,19 +335,19 @@ mod tests {
 
     #[test]
     fn a_poll_session_nobody_asks_for_is_closed() {
-        let session = |age: Duration| {
+        let session = |left: Duration| {
             let (ours, theirs) = tokio::io::duplex(PIPE);
             let (reader, writer) = tokio::io::split(ours);
             let s = PollSession {
                 ip: std::net::Ipv4Addr::LOCALHOST.into(),
                 reader: tokio::sync::Mutex::new(reader),
                 writer: tokio::sync::Mutex::new(writer),
-                touched: Mutex::new(Instant::now().checked_sub(age).unwrap()),
+                idle_at: Mutex::new(Instant::now() + left),
             };
             (Arc::new(s), theirs)
         };
-        let (old, _a) = session(POLL_IDLE * 2);
-        let (live, _b) = session(Duration::ZERO);
+        let (old, _a) = session(Duration::ZERO);
+        let (live, _b) = session(POLL_IDLE);
         let gone = Arc::downgrade(&old);
         let mut polls = Polls::from([("old".into(), old), ("live".into(), live)]);
         drop_idle_polls(&mut polls);

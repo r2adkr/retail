@@ -40,14 +40,16 @@ pub struct Files {
 struct Pending {
     offer: FileOffer,
     conn: TcpStream,
-    at: Instant,
+    /// When the sender stops waiting
+    until: Instant,
 }
 
 impl Files {
     /// Offers waiting for an answer; ones left too long are declined
     pub fn offers(&self) -> Vec<FileOffer> {
         let mut pending = self.pending.lock().unwrap();
-        let (old, keep): (Vec<_>, Vec<_>) = pending.drain(..).partition(|p| p.at.elapsed() > WAIT);
+        let (old, keep): (Vec<_>, Vec<_>) =
+            pending.drain(..).partition(|p| p.until <= Instant::now());
         *pending = keep;
         for p in old {
             answer(p.conn, b"no\n");
@@ -160,7 +162,7 @@ async fn offer(
     pending.push(Pending {
         offer,
         conn,
-        at: Instant::now(),
+        until: Instant::now() + WAIT,
     });
     Ok(())
 }
@@ -227,7 +229,7 @@ mod tests {
                 size: 1,
             },
             conn,
-            at: Instant::now().checked_sub(WAIT * 2).unwrap(),
+            until: Instant::now(),
         });
         assert!(files.offers().is_empty());
         let mut got = String::new();
