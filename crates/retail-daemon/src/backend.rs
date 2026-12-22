@@ -753,6 +753,30 @@ impl Backend {
         self.host.stop().await
     }
 
+    /// A phone's configuration for the WireGuard app. Its tunnel ends here,
+    /// so this device must be in the network it hosts.
+    pub async fn server_wireguard(
+        &self,
+        req: retail_proto::api::WireguardRequest,
+    ) -> Result<retail_proto::api::WireguardResponse> {
+        anyhow::ensure!(
+            self.own_mesh_ip().await.is_some(),
+            "connect this device to its own network first: phones connect through it"
+        );
+        let hub = self.persisted.lock().await.public_key();
+        let hub = hub.context("this device has no key yet")?;
+        self.host.wireguard(&req, hub).await
+    }
+
+    /// Tells the server hosted here which phones are connected
+    pub async fn report_wireguard(&self) {
+        let keys = match self.session.lock().await.as_ref() {
+            Some(s) => s.engine.plain_online(),
+            None => Vec::new(),
+        };
+        self.host.set_wireguard_online(&keys).await;
+    }
+
     pub async fn server_invite(&self, req: InviteRequest) -> Result<InviteResponse> {
         self.host.invite(&req).await
     }

@@ -2195,6 +2195,7 @@ mod preview {
 
     fn peer(name: &str, last: u8, online: bool, direct: bool, hs: Option<u64>) -> PeerStatus {
         PeerStatus {
+            wireguard: false,
             hostname: name.into(),
             ip: std::net::Ipv4Addr::new(100, 64, 0, last),
             node_key: Key([last; 32]),
@@ -2550,6 +2551,7 @@ mod preview {
         let fonts = Fonts::load()?;
         let mut d = crate::dashboard::Dashboard::new(dark);
         let node = |id: i64, name: &str, last: u8, online: bool, exit: bool| ServerNode {
+            wireguard: false,
             id,
             hostname: name.into(),
             os: if id == 1 {

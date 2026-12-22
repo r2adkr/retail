@@ -23,7 +23,7 @@ use retail_client::server;
 use retail_client::words::Tone;
 use retail_proto::api::{
     InviteRequest, InviteResponse, ServerInvite, ServerNode, ServerStartRequest, ServerStatus,
-    TunnelRequest,
+    TunnelRequest, WireguardReach, WireguardRequest, WireguardResponse,
 };
 
 use crate::sends::{Installer, Sends};
@@ -54,6 +54,8 @@ enum Step {
     Remove(i64),
     Revoke(i64),
     NewCode(i64),
+    /// New settings for a phone, which void its old ones
+    NewPhone(i64),
 }
 
 /// A code on screen
@@ -62,6 +64,8 @@ struct Shown {
     code: String,
     /// One-time invites expire; named ones say so in the list
     expires_at: Option<i64>,
+    /// Settings for a phone's WireGuard app instead of an invite
+    phone: Option<WireguardReach>,
 }
 
 /// The form for a new invite
@@ -83,6 +87,9 @@ pub struct Server {
     part: Part,
     draft: Option<Draft>,
     name: Entity<InputState>,
+    /// The form for a new phone is open
+    adding_phone: bool,
+    phone: Entity<InputState>,
     shown: Option<Shown>,
     /// Goes up when the page is left: a code that arrives later is not shown
     visit: usize,
@@ -95,7 +102,13 @@ impl EventEmitter<Back> for Server {}
 impl Server {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let name = cx.new(|cx| InputState::new(window, cx).placeholder(tr("e.g. Family")));
+        let phone = cx.new(|cx| InputState::new(window, cx).placeholder(tr("e.g. my-iphone")));
         let subscriptions = vec![
+            cx.subscribe(&phone, |this, _, e: &InputEvent, cx| match e {
+                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter { .. } => this.add_phone(cx),
+                _ => {}
+            }),
             cx.subscribe(&name, |this, _, e: &InputEvent, cx| match e {
                 InputEvent::Change => cx.notify(),
                 InputEvent::PressEnter { .. } => this.create(cx),
@@ -116,6 +129,8 @@ impl Server {
             part: Part::Devices,
             draft: None,
             name,
+            adding_phone: false,
+            phone,
             shown: None,
             visit: 0,
             _subscriptions: subscriptions,
@@ -127,6 +142,7 @@ impl Server {
         self.part = Part::Devices;
         self.shown = None;
         self.draft = None;
+        self.adding_phone = false;
         self.armed = None;
         self.visit += 1;
     }
@@ -154,6 +170,7 @@ impl Server {
         if !matches!(&self.status, Some(Ok(s)) if s.running) {
             self.shown = None;
             self.draft = None;
+            self.adding_phone = false;
         }
         cx.notify();
     }
@@ -243,7 +260,71 @@ impl Server {
                 );
                 self.invite(req, title, Some(said), cx);
             }
+            Step::NewPhone(id) => {
+                let req = WireguardRequest {
+                    id: Some(id),
+                    ..Default::default()
+                };
+                let said = tr("New QR made. The phone's old settings no longer work.");
+                self.phone_settings(req, Some(said), cx);
+            }
         }
+    }
+
+    fn open_phone(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_over(cx);
+        self.adding_phone = true;
+        self.phone.update(cx, |n, cx| {
+            n.set_value("", window, cx);
+            n.focus(window, cx);
+        });
+    }
+
+    /// The name in the form, if a device can be named so
+    fn phone_name(&self, cx: &Context<Self>) -> Option<String> {
+        let name = self.phone.read(cx).value().trim().to_string();
+        name.contains(|c: char| c.is_ascii_alphanumeric())
+            .then_some(name)
+    }
+
+    /// Adds the phone in the form
+    fn add_phone(&mut self, cx: &mut Context<Self>) {
+        if self.adding_phone
+            && let Some(name) = self.phone_name(cx)
+        {
+            self.phone_settings(WireguardRequest { name, id: None }, None, cx);
+        }
+    }
+
+    /// Makes a phone's settings and shows them. They cannot be shown again:
+    /// its private key is kept nowhere.
+    fn phone_settings(
+        &mut self,
+        req: WireguardRequest,
+        said: Option<&'static str>,
+        cx: &mut Context<Self>,
+    ) {
+        let visit = self.visit;
+        self.ask(
+            "/server/wireguard".into(),
+            req,
+            cx,
+            move |this, r: WireguardResponse, cx| {
+                if this.visit == visit {
+                    this.adding_phone = false;
+                    this.draft = None;
+                    this.shown = Some(Shown {
+                        title: r.name,
+                        code: r.config,
+                        expires_at: None,
+                        phone: Some(r.reach),
+                    });
+                }
+                if let Some(text) = said {
+                    cx.emit(Said(text.into(), false));
+                }
+            },
+        );
     }
 
     fn invite_name(&self, id: i64) -> Option<String> {
@@ -273,6 +354,7 @@ impl Server {
                         title,
                         code: r.code,
                         expires_at: one_time.then_some(r.expires_at),
+                        phone: None,
                     });
                 }
                 if let Some(text) = said {
@@ -283,7 +365,7 @@ impl Server {
     }
 
     fn open_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.shown = None;
+        self.close_over(cx);
         self.draft = Some(Draft {
             multi: true,
             ttl: None,
@@ -344,6 +426,7 @@ impl Server {
                 title: trf("Invite '{name}'", &[("name", &name)]),
                 code: r.code,
                 expires_at: None,
+                phone: None,
             });
         });
     }
@@ -369,6 +452,7 @@ impl Server {
     /// Closes the form or the code over the window
     fn close_over(&mut self, cx: &mut Context<Self>) {
         self.draft = None;
+        self.adding_phone = false;
         self.shown = None;
         cx.notify();
     }
@@ -379,6 +463,7 @@ impl Server {
     pub fn over(&self, c: Colors, cx: &mut Context<Self>) -> Option<AnyElement> {
         let content = match (&self.draft, &self.shown) {
             (Some(d), _) => self.form(d, c, cx),
+            (None, _) if self.adding_phone => self.phone_form(c, cx),
             (None, Some(s)) => self.on_screen(s, c, cx),
             (None, None) => return None,
         };
@@ -497,12 +582,68 @@ impl Server {
             .into_any_element()
     }
 
+    fn phone_form(&self, c: Colors, cx: &mut Context<Self>) -> AnyElement {
+        let ready = !self.busy && self.phone_name(cx).is_some();
+        let label = |text| div().text_sm().text_color(c.dim).child(text);
+        div()
+            .w(px(400.))
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(
+                div()
+                    .text_lg()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(tr("Add phone")),
+            )
+            .child(label(tr(
+                "iPhone and Android phones join with the free WireGuard app, through this device. They connect while it is on.",
+            )))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(label(tr("Name (English letters and digits)")))
+                    .child(Input::new(&self.phone)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        Button::new("cancel")
+                            .outline()
+                            .label(tr("Cancel"))
+                            .on_click(cx.listener(|this, _, _, cx| this.close_over(cx))),
+                    )
+                    .child(
+                        Button::new("add-phone")
+                            .primary()
+                            .label(tr("Create"))
+                            .disabled(!ready)
+                            .on_click(cx.listener(|this, _, _, cx| this.add_phone(cx))),
+                    ),
+            )
+            .into_any_element()
+    }
+
     /// A code with its QR code
     fn on_screen(&self, s: &Shown, c: Colors, cx: &mut Context<Self>) -> AnyElement {
         let code = s.code.clone();
+        let phone = s.phone.is_some();
+        let hint = if phone {
+            tr("Install WireGuard on the phone, tap + and scan this QR code.")
+        } else {
+            tr("Paste it into retail settings on the other device to join.")
+        };
+        let once = tr(
+            "It is shown only now, and is for one phone. A new one can be made in the device list.",
+        );
         div()
             .debug_selector(|| "code".into())
-            .w(px(320.))
+            .w(px(340.))
             .flex()
             .flex_col()
             .items_center()
@@ -521,10 +662,17 @@ impl Server {
                 div()
                     .text_sm()
                     .text_color(c.dim)
-                    .child(tr(
-                        "Paste it into retail settings on the other device to join.",
-                    ))
-                    .children(s.expires_at.map(server::one_time_left)),
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(hint)
+                    .children(s.expires_at.map(server::one_time_left))
+                    .when(phone, |d| d.child(once)),
+            )
+            .children(
+                s.phone
+                    .and_then(server::phone_reach)
+                    .map(|t| notice(t, c.amber)),
             )
             .child(
                 div()
@@ -540,9 +688,19 @@ impl Server {
                         Button::new("copy-code")
                             .primary()
                             .icon(IconName::Copy)
-                            .label(tr("Copy code"))
+                            .label(if phone {
+                                tr("Copy settings")
+                            } else {
+                                tr("Copy code")
+                            })
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                this.copy_code(code.clone(), cx);
+                                if phone {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(code.clone()));
+                                    let said = tr("Settings copied. They let a device into your network, so keep them private.");
+                                    cx.emit(Said(said.into(), false));
+                                } else {
+                                    this.copy_code(code.clone(), cx);
+                                }
                             })),
                     ),
             )
@@ -737,7 +895,20 @@ impl Server {
             .flex()
             .flex_col()
             .gap_4()
-            .child(title(tr("Devices"), Some(count), c).child(self.new_invite(cx)))
+            .child(
+                title(tr("Devices"), Some(count), c)
+                    .child(
+                        Button::new("new-phone")
+                            .debug_selector(|| "new-phone".into())
+                            .outline()
+                            .label(tr("Add phone"))
+                            .disabled(self.busy)
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.open_phone(window, cx)),
+                            ),
+                    )
+                    .child(self.new_invite(cx)),
+            )
             .child(if rows.is_empty() {
                 empty(tr("No devices yet. Create an invite to add one."), c)
             } else {
@@ -757,6 +928,7 @@ impl Server {
             "macos" => "macOS",
             "windows" => "Windows",
             "linux" => "Linux",
+            "wireguard" => "WireGuard",
             other => other,
         };
         let kind = if n.exit_node {
@@ -770,17 +942,25 @@ impl Server {
             server::last_seen(n.last_seen)
         };
         let id = n.id;
-        let step = Step::Remove(id);
-        let armed = self.is_armed(step);
+        let armed = [Step::Remove(id), Step::NewPhone(id)]
+            .into_iter()
+            .find(|s| self.is_armed(*s));
         let remove = self
-            .danger(format!("remove-{id}"), tr("Remove"), step, cx)
+            .danger(format!("remove-{id}"), tr("Remove"), Step::Remove(id), cx)
             .debug_selector(move || format!("remove-{id}"))
             .small();
         row(c)
             .child(two_lines(n.hostname.clone(), kind, c))
+            .when(n.wireguard && armed.is_none(), |d| {
+                d.child(
+                    self.danger(format!("phone-{id}"), tr("New QR"), Step::NewPhone(id), cx)
+                        .debug_selector(move || format!("phone-{id}"))
+                        .small(),
+                )
+            })
             .child(cell(ADDRESS).child(n.ip.to_string()))
             // The longer words of the second click take the state's place
-            .when(!armed, |d| {
+            .when(armed.is_none(), |d| {
                 d.child(
                     cell(STATUS)
                         .flex()
@@ -796,11 +976,16 @@ impl Server {
                         .child(remove.ghost().text_color(c.red)),
                 )
             })
-            .when(armed, |d| {
+            .when_some(armed, |d, step| {
+                let name = match step {
+                    Step::NewPhone(_) => format!("phone-{id}"),
+                    _ => format!("remove-{id}"),
+                };
+                let selector = name.clone();
                 d.child(
                     cell(STATUS + ACTION + GAP).flex().justify_end().child(
-                        self.danger(format!("remove-{id}"), "", step, cx)
-                            .debug_selector(move || format!("remove-{id}"))
+                        self.danger(name, "", step, cx)
+                            .debug_selector(move || selector.clone())
                             .small(),
                     ),
                 )
@@ -977,6 +1162,7 @@ impl Server {
                 Step::Remove(_) => tr("Click again to remove"),
                 Step::Revoke(_) => tr("Click again to expire"),
                 Step::NewCode(_) => tr("Click again to replace the code"),
+                Step::NewPhone(_) => tr("Click again to replace the QR"),
             })
         } else {
             button.outline().label(label)
@@ -1205,11 +1391,12 @@ impl Server {
     }
 
     pub fn show_code(&mut self, code: &str, cx: &mut Context<Self>) {
-        self.draft = None;
+        self.close_over(cx);
         self.shown = Some(Shown {
             title: "a".into(),
             code: code.into(),
             expires_at: None,
+            phone: None,
         });
         cx.notify();
     }
@@ -1218,7 +1405,7 @@ impl Server {
     pub fn open_parts(&self) -> (bool, bool, bool) {
         (
             self.shown.is_some(),
-            self.draft.is_some(),
+            self.draft.is_some() || self.adding_phone,
             self.armed.is_some(),
         )
     }

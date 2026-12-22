@@ -88,6 +88,8 @@ pub struct NodeInfo {
     pub invite_id: Option<i64>,
     pub advertised_routes: Vec<retail_proto::route::Ipv4Net>,
     pub approved_routes: Vec<retail_proto::route::Ipv4Net>,
+    /// A plain WireGuard app
+    pub wireguard: bool,
 }
 
 pub use db::PreauthRow as KeyInfo;
@@ -296,8 +298,29 @@ impl Server {
                 ip: n.ip,
                 last_seen: n.last_seen,
                 tags: n.tags,
+                wireguard: n.via.is_some(),
             })
             .collect())
+    }
+
+    /// Adds a device running a plain WireGuard app, or with `id` gives that
+    /// one a new key. `via` is the hosting device's key. Returns its id, name
+    /// and address.
+    pub fn set_wireguard(
+        &self,
+        id: Option<i64>,
+        name: &str,
+        key: retail_proto::Key,
+        via: retail_proto::Key,
+    ) -> Result<(i64, String, std::net::Ipv4Addr)> {
+        let n = self.state.db.set_wireguard(id, name, key, via)?;
+        self.state.notify();
+        Ok((n.id, n.hostname, n.ip))
+    }
+
+    /// The plain WireGuard devices the hosting device hears now, by key
+    pub async fn set_wireguard_online(&self, keys: &[retail_proto::Key]) {
+        self.state.set_wireguard_online(keys).await;
     }
 
     pub fn acl(&self) -> Option<retail_proto::acl::AclPolicy> {

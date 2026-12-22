@@ -99,6 +99,7 @@ pub fn router(
         .route("/server/stop", post(server_stop))
         .route("/server/mesh-cidr", post(server_mesh_cidr))
         .route("/server/invite", post(server_invite))
+        .route("/server/wireguard", post(server_wireguard))
         .route("/server/nodes/{id}/delete", post(server_delete_node))
         .route("/server/nodes/{id}/tags", post(server_tags))
         .route("/server/nodes/{id}/routes", post(server_routes))
@@ -471,6 +472,16 @@ async fn system_proxy(Json(req): Json<SystemProxy>) -> Response {
 async fn server_invite(State(b): State<Arc<Backend>>, Json(req): Json<InviteRequest>) -> Response {
     match b.server_invite(req).await {
         Ok(inv) => Json(inv).into_response(),
+        Err(e) => failed(e),
+    }
+}
+
+async fn server_wireguard(
+    State(b): State<Arc<Backend>>,
+    Json(req): Json<retail_proto::api::WireguardRequest>,
+) -> Response {
+    match b.server_wireguard(req).await {
+        Ok(r) => Json(r).into_response(),
         Err(e) => failed(e),
     }
 }

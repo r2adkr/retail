@@ -956,7 +956,7 @@ impl Ui {
                 action: Action::Copy(p.dns_name.clone()),
             });
         }
-        if p.online {
+        if p.online && !p.wireguard {
             items.push(MenuItem {
                 label: tr("Send a file or folder…").into(),
                 action: Action::Send(p.ip, p.hostname.clone()),

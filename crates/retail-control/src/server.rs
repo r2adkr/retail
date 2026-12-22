@@ -201,6 +201,8 @@ pub struct AppState {
     exit_nodes: Arc<Mutex<std::collections::HashSet<i64>>>,
     /// Nodes passing traffic on for others; reported on connect
     peer_relays: Arc<Mutex<std::collections::HashSet<i64>>>,
+    /// Plain WireGuard devices the hosting device hears
+    wireguard_online: Arc<Mutex<std::collections::HashSet<i64>>>,
     /// Networks each connected node offers to route
     offered_routes: Arc<Mutex<HashMap<i64, Vec<Ipv4Net>>>>,
     /// Where the server is reachable now, sent to nodes
@@ -235,6 +237,7 @@ impl AppState {
             next_conn: Arc::default(),
             exit_nodes: Arc::default(),
             peer_relays: Arc::default(),
+            wireguard_online: Arc::default(),
             offered_routes: Arc::default(),
             server_addrs: Arc::default(),
             server_fronts: Arc::default(),
@@ -411,6 +414,29 @@ impl AppState {
 
     pub(crate) fn is_online(&self, id: i64) -> bool {
         self.online.lock().unwrap().contains_key(&id)
+            || self.wireguard_online.lock().unwrap().contains(&id)
+    }
+
+    /// The plain WireGuard devices the hosting device hears now, by key
+    pub(crate) async fn set_wireguard_online(&self, keys: &[Key]) {
+        let ids: std::collections::HashSet<i64> = self
+            .db
+            .all_nodes_with_mesh()
+            .1
+            .iter()
+            .filter(|n| n.via.is_some() && keys.contains(&n.node_key))
+            .map(|n| n.id)
+            .collect();
+        for id in &ids {
+            let _ = self.db.touch(*id).await;
+        }
+        let changed = {
+            let mut cur = self.wireguard_online.lock().unwrap();
+            std::mem::replace(&mut *cur, ids.clone()) != ids
+        };
+        if changed {
+            self.notify();
+        }
     }
 
     /// Whether the node came online or went offline with this
@@ -487,15 +513,12 @@ impl AppState {
         let online = self.online.lock().unwrap().clone();
         let exits = self.exit_nodes.lock().unwrap().clone();
         let peer_relays = self.peer_relays.lock().unwrap().clone();
+        let wireguard_online = self.wireguard_online.lock().unwrap().clone();
         let acl = self.db.acl();
         let Some(me) = nodes.iter().find(|n| n.id == node_id) else {
             return Ok(None);
         };
         let expired = me.expired(now);
-        let viewer = crate::acl::Member {
-            id: me.id,
-            tags: &me.tags,
-        };
         let routes_of = |id: i64| {
             let mut r: Vec<Ipv4Net> = owners
                 .iter()
@@ -506,7 +529,7 @@ impl AppState {
             r
         };
         let to_node = |n: &NodeRow, accept| Node {
-            online: online.contains_key(&n.id),
+            online: online.contains_key(&n.id) || wireguard_online.contains(&n.id),
             exit_node: exits.contains(&n.id) && online.contains_key(&n.id),
             id: n.id,
             hostname: n.hostname.clone(),
@@ -519,6 +542,34 @@ impl AppState {
             routes: routes_of(n.id),
             lan: n.lan.clone(),
             relay: peer_relays.contains(&n.id) && online.contains_key(&n.id),
+            via: n.via,
+            takes: Vec::new(),
+        };
+        let view = |viewer: &NodeRow, peer: &NodeRow| {
+            crate::acl::view(
+                acl.as_ref(),
+                &crate::acl::Member {
+                    id: viewer.id,
+                    tags: &viewer.tags,
+                },
+                &crate::acl::Member {
+                    id: peer.id,
+                    tags: &peer.tags,
+                },
+            )
+        };
+        let phones: Vec<&NodeRow> = nodes
+            .iter()
+            .filter(|n| n.via.is_some() && !n.expired(now))
+            .collect();
+        // The hosting device passes on what plain WireGuard devices say to
+        // the others, so it needs a tunnel to both sides, whatever the rules
+        // let itself do
+        let carries = |a: &NodeRow, b: &NodeRow| {
+            b.via == Some(a.node_key)
+                || phones
+                    .iter()
+                    .any(|p| p.via == Some(a.node_key) && p.id != b.id && view(p, b).is_some())
         };
         // Devices that may not talk either way do not see each other at all,
         // and one whose key expired sees and is seen by nobody
@@ -526,15 +577,24 @@ impl AppState {
             .iter()
             .filter(|n| n.id != node_id && !expired && !n.expired(now))
             .filter_map(|n| {
-                let accept = crate::acl::view(
-                    acl.as_ref(),
-                    &viewer,
-                    &crate::acl::Member {
-                        id: n.id,
-                        tags: &n.tags,
-                    },
-                )?;
-                Some(to_node(n, accept))
+                let accept = view(me, n).or_else(|| {
+                    (carries(me, n) || carries(n, me))
+                        .then(|| retail_proto::acl::Accept::Ports { ports: Vec::new() })
+                })?;
+                let mut node = to_node(n, accept);
+                if n.via == Some(me.node_key) {
+                    node.takes = nodes
+                        .iter()
+                        .filter(|o| o.id != n.id && !o.expired(now))
+                        .filter_map(|o| {
+                            Some(retail_proto::api::Takes {
+                                ip: o.ip,
+                                accept: view(n, o)?,
+                            })
+                        })
+                        .collect();
+                }
+                Some(node)
             })
             .collect();
         Ok(Some(NetMap {
@@ -951,6 +1011,108 @@ mod tests {
             "every connection of node 7 waits now"
         );
         assert!(state.pace_due(7, 0) <= tokio::time::Instant::now());
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// A phone shows up for the others through the hosting device, which is
+    /// told the phone's own rules and gets a tunnel to whoever may talk to it
+    #[tokio::test]
+    async fn plain_wireguard_devices_go_through_the_host() {
+        use retail_proto::acl::{Accept, AclPolicy, AclRule};
+        let path = std::env::temp_dir().join(format!(
+            "retail-wg-{}.json",
+            rand::RngCore::next_u64(&mut rand::rngs::OsRng)
+        ));
+        let db = crate::db::Db::open(&path).await.unwrap();
+        let state = AppState::new(db, Vec::new());
+        let invite = state
+            .db
+            .create_preauth(true, Duration::from_secs(60))
+            .await
+            .unwrap();
+        let mut ids = Vec::new();
+        for n in 1..=3u8 {
+            let req = retail_proto::api::RegisterRequest {
+                auth_key: invite.clone(),
+                node_key: Key([n; 32]),
+                hostname: format!("n{n}"),
+                os: "linux".into(),
+                token: None,
+                configurable_mesh: true,
+            };
+            ids.push(state.db.register(&req).await.unwrap().node_id);
+        }
+        let (host, phone_key) = (Key([1; 32]), Key([9; 32]));
+        assert!(
+            state
+                .db
+                .set_wireguard(None, "x", phone_key, Key([8; 32]))
+                .is_err(),
+            "the host is not in the network"
+        );
+        let phone = state
+            .db
+            .set_wireguard(None, "My iPhone", phone_key, host)
+            .unwrap();
+        assert_eq!(
+            (phone.hostname.as_str(), phone.os.as_str()),
+            ("my-iphone", "wireguard")
+        );
+        // Names keep English letters and digits only
+        let nameless = state
+            .db
+            .set_wireguard(None, "내 아이폰", Key([12; 32]), host);
+        assert!(nameless.is_err());
+        let map = async |id| state.netmap_for(id).await.unwrap().unwrap();
+        let find = |nm: &NetMap, id: i64| nm.peers.iter().find(|p| p.id == id).cloned();
+
+        let at_host = find(&map(ids[0]).await, phone.id).unwrap();
+        assert_eq!(at_host.takes.len(), 3);
+        let at_other = find(&map(ids[1]).await, phone.id).unwrap();
+        assert_eq!((at_other.via, at_other.takes.len()), (Some(host), 0));
+        assert!(!at_other.online);
+        state.set_wireguard_online(&[phone_key]).await;
+        assert!(find(&map(ids[1]).await, phone.id).unwrap().online);
+        assert!(state.is_online(phone.id));
+
+        // Only the phone may reach n2, and nobody else anybody
+        let policy = AclPolicy {
+            rules: vec![AclRule {
+                from: vec![format!("id:{}", phone.id)],
+                to: vec![format!("id:{}", ids[1])],
+                ports: vec!["tcp:22".into()],
+            }],
+        };
+        state.db.set_acl(Some(policy)).unwrap();
+        let replies = Accept::Ports { ports: Vec::new() };
+        let at_host = map(ids[0]).await;
+        let p = find(&at_host, phone.id).unwrap();
+        assert_eq!(p.accept, replies);
+        assert_eq!(p.takes.len(), 1);
+        assert_eq!(p.takes[0].accept, replies);
+        assert_eq!(find(&at_host, ids[1]).unwrap().accept, replies);
+        assert!(find(&at_host, ids[2]).is_none());
+        let at_two = map(ids[1]).await;
+        assert_eq!(find(&at_two, ids[0]).unwrap().accept, replies);
+        assert!(matches!(find(&at_two, phone.id).unwrap().accept,
+            Accept::Ports { ports } if ports.len() == 1));
+        assert!(map(ids[2]).await.peers.is_empty());
+
+        // A new configuration keeps the device and its address
+        let again = state
+            .db
+            .set_wireguard(Some(phone.id), "", Key([10; 32]), host)
+            .unwrap();
+        assert_eq!((again.id, again.ip), (phone.id, phone.ip));
+        assert_eq!(again.node_key, Key([10; 32]));
+        assert!(
+            state
+                .db
+                .set_wireguard(Some(ids[1]), "", Key([11; 32]), host)
+                .is_err(),
+            "only of such a device"
+        );
+        assert!(state.db.set_helper_device(Some(phone.id)).is_err());
         let _ = std::fs::remove_file(path);
     }
 }

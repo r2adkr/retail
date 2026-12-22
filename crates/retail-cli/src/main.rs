@@ -10,6 +10,7 @@ use retail_proto::api::{
     HelperDeviceRequest, HelperStartRequest, HelperStatus, InviteRequest, InviteResponse,
     PortState, PrefsRequest, RemoveRequest, RenewRequest, RestoreRequest, RoutesRequest,
     ServerSelect, ServerStartRequest, ServerStatus, StatusResponse, TagsRequest, UpRequest,
+    WireguardReach, WireguardRequest, WireguardResponse,
 };
 
 #[derive(Parser)]
@@ -207,6 +208,18 @@ enum ServerCmd {
         /// name a new code and voids the old one; devices that joined stay.
         #[arg(long)]
         name: Option<String>,
+    },
+    /// Add an iPhone or an Android phone: prints a QR code to scan with the
+    /// free WireGuard app. The phone connects through this device.
+    Phone {
+        /// A name for the phone
+        name: String,
+        /// A new QR code for a phone already added; its old settings stop working
+        #[arg(long)]
+        renew: bool,
+        /// Write the settings to this file instead of printing a QR code
+        #[arg(long, value_name = "FILE")]
+        file: Option<String>,
     },
     /// Print the current code of a named invite
     Code { id: i64 },
@@ -699,6 +712,48 @@ async fn server(client: &Client, cmd: ServerCmd) -> Result<()> {
             }
             return Ok(());
         }
+        ServerCmd::Phone { name, renew, file } => {
+            if let Some(f) = &file
+                && std::path::Path::new(f).exists()
+            {
+                bail!("{f} exists already; choose another name");
+            }
+            let id = if renew {
+                let current: ServerStatus = client.get("/server").await?;
+                Some(find_device(&current, &name)?)
+            } else {
+                None
+            };
+            let r: WireguardResponse = client
+                .post("/server/wireguard", Some(&WireguardRequest { name, id }))
+                .await?;
+            match &file {
+                Some(f) => {
+                    write_private(f, r.config.as_bytes())?;
+                    println!("saved the settings of {} ({}) to {f}", r.name, r.ip);
+                }
+                None => {
+                    println!("{}", qr(&r.config)?);
+                    println!("{} gets {}", r.name, r.ip);
+                }
+            }
+            eprintln!(
+                "On the phone: install WireGuard, tap + and scan the code (or open the file)."
+            );
+            eprintln!(
+                "It is for one phone, and lets its holder into the network: keep it private."
+            );
+            match r.reach {
+                WireguardReach::Internet => {}
+                WireguardReach::Forward { port } => eprintln!(
+                    "To connect from other networks, have the router forward UDP port {port} to this device."
+                ),
+                WireguardReach::LocalOnly => eprintln!(
+                    "This device has no public address, so the phone connects only on the same local network."
+                ),
+            }
+            return Ok(());
+        }
         ServerCmd::Code { id } => {
             let inv: InviteResponse = client
                 .post::<(), _>(&format!("/server/invites/{id}/code"), None)
@@ -977,6 +1032,20 @@ fn read_hidden(prompt: &str) -> Result<String> {
 }
 
 /// Readable by the owner only, where the system has such permissions
+/// A QR code in text: two rows of squares to a line, light on the usual
+/// dark terminal
+fn qr(text: &str) -> Result<String> {
+    use qrcode::render::unicode::Dense1x2;
+    let code = qrcode::QrCode::with_error_correction_level(text, qrcode::EcLevel::L)
+        .context("making the QR code")?;
+    Ok(code
+        .render::<Dense1x2>()
+        // The first draws in the text's colour
+        .light_color(Dense1x2::Dark)
+        .dark_color(Dense1x2::Light)
+        .build())
+}
+
 fn write_private(path: &str, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
     let mut opts = std::fs::OpenOptions::new();

@@ -50,11 +50,14 @@ pub struct AllowedSrc<'a> {
     pub internet: bool,
     pub routes: &'a [Ipv4Net],
     pub foreign: &'a [Ipv4Net],
+    /// Plain WireGuard devices whose traffic it passes on
+    pub behind: &'a [Ipv4Addr],
 }
 
 impl AllowedSrc<'_> {
     pub fn permits(self, src: Ipv4Addr) -> bool {
         src == self.ip
+            || self.behind.contains(&src)
             || (!self.mesh.contains(src)
                 && ((self.internet
                     && crate::filter::is_internet(src)
@@ -267,6 +270,7 @@ mod tests {
             internet: false,
             routes: &[],
             foreign: &[],
+            behind: &[],
         }
     }
 
@@ -280,6 +284,7 @@ mod tests {
             internet: true,
             routes: &[],
             foreign: &foreign,
+            behind: &[],
         };
         assert!(exit.permits(me));
         let routes = ["192.168.7.0/24".parse().unwrap()];
@@ -289,6 +294,7 @@ mod tests {
             internet: false,
             routes: &routes,
             foreign: &[],
+            behind: &[],
         };
         assert!(router.permits(Ipv4Addr::new(192, 168, 7, 9)));
         assert!(!router.permits(Ipv4Addr::new(192, 168, 8, 9)));

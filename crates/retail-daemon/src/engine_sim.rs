@@ -449,3 +449,207 @@ async fn bench() {
         }
     });
 }
+
+/// A phone with a plain WireGuard app: standard WireGuard over its own
+/// socket, knowing nothing but the key and address of one device
+struct Phone {
+    tunn: Tunn,
+    udp: std::net::UdpSocket,
+    hub: SocketAddr,
+}
+
+impl Phone {
+    const N: u8 = 3;
+
+    fn new(hub: &Side) -> Self {
+        // Set up from nothing but what the phone scans
+        let config = crate::host::wireguard_config(
+            &StaticSecret::from([Self::N; 32]),
+            addr(Self::N),
+            Key(hub.engine.public.to_bytes()),
+            "10.99.0.0/24".parse().unwrap(),
+            &format!("127.0.0.1:{}", hub.engine.listen_port),
+        );
+        let value = |name: &str| {
+            let line = config.lines().find_map(|l| l.strip_prefix(name));
+            line.unwrap().trim_start_matches(" = ").to_string()
+        };
+        assert_eq!(value("Address"), "10.99.0.3/32");
+        assert_eq!(value("AllowedIPs"), "10.99.0.0/24");
+        let key = |name| Key::from_base64(&value(name)).unwrap().0;
+        let private = StaticSecret::from(key("PrivateKey"));
+        let public = PublicKey::from(key("PublicKey"));
+        let keepalive = value("PersistentKeepalive").parse().unwrap();
+        Phone {
+            tunn: Tunn::new(private, public, None, Some(keepalive), 7, None),
+            udp: Self::socket(),
+            hub: value("Endpoint").parse().unwrap(),
+        }
+    }
+
+    fn socket() -> std::net::UdpSocket {
+        let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        udp.set_read_timeout(Some(Duration::from_millis(100)))
+            .unwrap();
+        udp
+    }
+
+    fn key() -> Key {
+        Key(PublicKey::from(&StaticSecret::from([Self::N; 32])).to_bytes())
+    }
+
+    fn node(via: &Side, takes: serde_json::Value) -> Node {
+        serde_json::from_value(serde_json::json!({
+            "id": Self::N, "hostname": "phone", "os": "wireguard",
+            "node_key": Self::key(), "ip": addr(Self::N), "endpoints": [], "online": true,
+            "via": Key(via.engine.public.to_bytes()), "takes": takes,
+        }))
+        .unwrap()
+    }
+
+    fn send(&mut self, packet: &[u8]) {
+        let mut out = [0u8; 2048];
+        if let TunnResult::WriteToNetwork(d) = self.tunn.encapsulate(&packet[HEAD..], &mut out) {
+            self.udp.send_to(d, self.hub).unwrap();
+        }
+    }
+
+    /// Whether the packet with this number comes in, answering handshakes
+    /// meanwhile
+    fn gets(&mut self, want: u64, within: Duration) -> bool {
+        let t = Instant::now();
+        let (mut d, mut out) = ([0u8; 2048], [0u8; 2048]);
+        while t.elapsed() < within {
+            let Ok(n) = self.udp.recv(&mut d) else {
+                continue;
+            };
+            let mut r = self.tunn.decapsulate(None, &d[..n], &mut out);
+            while let TunnResult::WriteToNetwork(d) = r {
+                self.udp.send_to(d, self.hub).unwrap();
+                r = self.tunn.decapsulate(None, &[], &mut out);
+            }
+            if let TunnResult::WriteToTunnelV4(p, _) = r
+                && p.len() >= 36
+                && p[28..36] == want.to_be_bytes()
+            {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// What answers `packet(to, from, …)`
+fn answer(from: u8, to: u8, seq: u64) -> Vec<u8> {
+    let mut p = packet(from, to, seq, 100);
+    p[HEAD + 20..HEAD + 22].copy_from_slice(&5001u16.to_be_bytes());
+    p[HEAD + 22..HEAD + 24].copy_from_slice(&5000u16.to_be_bytes());
+    p
+}
+
+impl Side {
+    fn know(&self, me: Node, peers: &[Node]) {
+        self.engine.apply_netmap(
+            serde_json::from_value(serde_json::json!({
+                "self_node": me, "mesh_cidr": "10.99.0.0/24", "peers": peers,
+                "stun_servers": ["127.0.0.1:9"],
+            }))
+            .unwrap(),
+        );
+    }
+}
+
+/// `hub` hosts the network, `b` is another device, and the phone reaches
+/// both through the hub
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_plain_wireguard_app_reaches_every_device_through_the_hub() {
+    let (hub, b) = pair();
+    let all = serde_json::json!({ "kind": "all" });
+    let everyone =
+        serde_json::json!([{ "ip": addr(1), "accept": all }, { "ip": addr(2), "accept": all }]);
+    let phone_node = Phone::node(&hub, everyone);
+    hub.know(hub.node(1), &[b.node(2), phone_node.clone()]);
+    b.know(b.node(2), &[hub.node(1), phone_node.clone()]);
+    let long = Duration::from_secs(8);
+    let short = Duration::from_millis(700);
+    let mut phone = Phone::new(&hub);
+    assert!(hub.engine.plain_online().is_empty());
+
+    tokio::task::block_in_place(|| {
+        // With the hub, whichever way the first packet goes
+        phone.send(&packet(3, 1, 1, 100));
+        assert!(phone.gets(u64::MAX, short) || wait_for(&hub.app, 1, long));
+        phone.send(&packet(3, 1, 2, 1280));
+        assert!(wait_for(&hub.app, 2, long), "phone to hub");
+        hub.app.send(&packet(1, 3, 3, 1280)).unwrap();
+        assert!(phone.gets(3, long), "hub to phone");
+        // With the other device, through the hub
+        phone.send(&packet(3, 2, 4, 1280));
+        assert!(wait_for(&b.app, 4, long), "phone to device");
+        b.app.send(&packet(2, 3, 5, 1280)).unwrap();
+        assert!(phone.gets(5, long), "device to phone");
+        // Only its own address and the network
+        phone.send(&packet(9, 2, 6, 100));
+        phone.send(&packet(3, 8, 6, 100));
+        assert!(!wait_for(&b.app, 6, short), "a made-up address got through");
+
+        // On another network now
+        phone.udp = Phone::socket();
+        phone.send(&packet(3, 2, 7, 100));
+        assert!(wait_for(&b.app, 7, long), "after moving");
+        b.app.send(&packet(2, 3, 8, 100)).unwrap();
+        assert!(phone.gets(8, long), "back, after moving");
+    });
+    assert_eq!(hub.engine.plain_online(), vec![Phone::key()]);
+    let seen = |s: &Side| {
+        let peers = s.engine.peer_status();
+        let p = peers.into_iter().find(|p| p.wireguard).unwrap();
+        (p.hostname, p.online, p.endpoint.is_some(), p.relay_via)
+    };
+    assert_eq!(seen(&hub), ("phone".into(), true, true, None));
+    assert_eq!(
+        seen(&b),
+        ("phone".into(), true, false, Some("n1".to_string()))
+    );
+    assert!(b.engine.find_peer("phone").is_err());
+
+    // The phone takes only answers from the device now, which the hub sees to
+    let replies = serde_json::json!({ "kind": "ports", "ports": [] });
+    let takes =
+        serde_json::json!([{ "ip": addr(1), "accept": all }, { "ip": addr(2), "accept": replies }]);
+    hub.know(hub.node(1), &[b.node(2), Phone::node(&hub, takes)]);
+    tokio::task::block_in_place(|| {
+        b.app.send(&packet(2, 3, 9, 100)).unwrap();
+        assert!(!phone.gets(9, short), "against the phone's rules");
+        phone.send(&packet(3, 2, 10, 100));
+        assert!(wait_for(&b.app, 10, long));
+        b.app.send(&answer(2, 3, 11)).unwrap();
+        assert!(phone.gets(11, long), "an answer");
+    });
+
+    // The device takes nothing from the phone but answers
+    let mut quiet = phone_node.clone();
+    quiet.accept = serde_json::from_value(replies).unwrap();
+    let open = Phone::node(
+        &hub,
+        serde_json::json!([{ "ip": addr(1), "accept": all }, { "ip": addr(2), "accept": all }]),
+    );
+    hub.know(hub.node(1), &[b.node(2), open]);
+    b.know(b.node(2), &[hub.node(1), quiet]);
+    tokio::task::block_in_place(|| {
+        phone.send(&packet(3, 2, 12, 100));
+        assert!(!wait_for(&b.app, 12, short), "against the device's rules");
+        b.app.send(&packet(2, 3, 13, 100)).unwrap();
+        assert!(phone.gets(13, long));
+        phone.send(&answer(3, 2, 14));
+        assert!(wait_for(&b.app, 14, long), "an answer");
+    });
+
+    // Removed from the network
+    b.know(b.node(2), &[hub.node(1)]);
+    hub.know(hub.node(1), &[b.node(2)]);
+    tokio::task::block_in_place(|| {
+        phone.send(&packet(3, 1, 15, 100));
+        assert!(!wait_for(&hub.app, 15, short), "after its removal");
+    });
+}

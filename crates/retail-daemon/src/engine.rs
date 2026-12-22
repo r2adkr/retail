@@ -35,6 +35,9 @@ const KEEPALIVE_SECS: u16 = 25;
 /// After this long without an authenticated packet we stop trusting the
 /// learned endpoint and spray all candidates again.
 const ENDPOINT_STALE: Duration = Duration::from_secs(20);
+/// The same for a plain WireGuard app, which has no other path to fall back
+/// on and may be quiet while its phone sleeps: as long as a session lasts
+const PLAIN_STALE: Duration = Duration::from_secs(180);
 const DISCOVERY_INTERVAL: Duration = Duration::from_secs(20);
 /// Discovery interval until STUN answers, so a public endpoint (what lets
 /// peers go direct) is learned soon after UDP is unblocked.
@@ -287,6 +290,8 @@ struct PeerInfo {
     via_kept: Option<Instant>,
     /// Last keepalive sent to it through the relaying devices
     via_probe: Option<Instant>,
+    /// See `Peer::plain`
+    plain: bool,
 }
 
 #[derive(PartialEq)]
@@ -301,7 +306,12 @@ enum Liveness {
 
 impl PeerInfo {
     fn fresh(&self) -> bool {
-        self.last_rx.is_some_and(|t| t.elapsed() < ENDPOINT_STALE)
+        let stale = if self.plain {
+            PLAIN_STALE
+        } else {
+            ENDPOINT_STALE
+        };
+        self.last_rx.is_some_and(|t| t.elapsed() < stale)
     }
 
     fn relay_fresh(&self) -> bool {
@@ -387,6 +397,46 @@ pub struct Peer {
     routes: RwLock<Arc<[Ipv4Net]>>,
     /// What this device passes on from it for others
     passed_on: crate::shaper::Limiter,
+    /// A plain WireGuard app whose only tunnel is to this device. Nothing of
+    /// retail's own reaches it: no relay, no pings. This device passes on
+    /// what it and the others say to each other.
+    plain: bool,
+    /// For a plain one: what it takes from each of the others, by address
+    takes: RwLock<HashMap<Ipv4Addr, Arc<crate::filter::Filter>>>,
+    /// Addresses of the plain ones that this peer passes on for
+    behind: RwLock<Arc<[Ipv4Addr]>>,
+}
+
+/// A plain WireGuard app reached through another device
+struct Behind {
+    key: Key,
+    hostname: String,
+    dns_name: String,
+    ip: Ipv4Addr,
+    online: bool,
+    /// The device passing its traffic on
+    hub: Arc<Peer>,
+    /// What we take from it (access rules)
+    filter: Arc<crate::filter::Filter>,
+}
+
+/// What becomes of a packet from a peer
+#[derive(PartialEq)]
+enum Fate {
+    /// For this device, or for it to forward
+    Ours,
+    /// Went on to another device
+    PassedOn,
+    Dropped,
+}
+
+/// Source and destination of an IPv4 packet
+fn addresses(p: &[u8]) -> Option<(Ipv4Addr, Ipv4Addr)> {
+    let a: [u8; 8] = p.get(12..20)?.try_into().ok()?;
+    Some((
+        Ipv4Addr::new(a[0], a[1], a[2], a[3]),
+        Ipv4Addr::new(a[4], a[5], a[6], a[7]),
+    ))
 }
 
 impl Peer {
@@ -401,12 +451,15 @@ impl Peer {
         let since = *info.searching_since.get_or_insert_with(Instant::now);
         let relay_known = info.relay_rx.is_some_and(|t| t.elapsed() < RELAY_REMEMBER);
         Route::Search {
-            relay: relay_known || since.elapsed() >= RELAY_DELAY,
+            relay: !self.plain && (relay_known || since.elapsed() >= RELAY_DELAY),
         }
     }
 
     /// `tx` and `rx` are the session's data byte counters
     fn check_liveness(&self, tx: u64, rx: u64) -> Liveness {
+        if self.plain {
+            return Liveness::Fine; // WireGuard's own timers do
+        }
         let mut info = self.info.lock().unwrap();
         let now = Instant::now();
         if tx != info.tx_seen {
@@ -489,9 +542,7 @@ impl Peer {
                 if info.needs_proof {
                     return false; // See `confirm_direct`
                 }
-                let stale = info
-                    .last_rx
-                    .is_none_or(|t| now.duration_since(t) >= ENDPOINT_STALE);
+                let stale = !info.fresh();
                 if info.endpoint != Some(addr) || stale {
                     tracing::info!(peer = %info.hostname, src = %addr, "direct path up");
                     info.endpoint = Some(addr);
@@ -564,11 +615,29 @@ impl Peer {
         self.routes.read().unwrap().clone()
     }
 
+    fn behind(&self) -> Arc<[Ipv4Addr]> {
+        self.behind.read().unwrap().clone()
+    }
+
+    /// The access rules of a plain one, keeping the flows seen so far
+    fn set_takes(&self, takes: &[retail_proto::api::Takes]) {
+        let mut cur = self.takes.write().unwrap();
+        *cur = takes
+            .iter()
+            .map(|t| {
+                let filter = cur.get(&t.ip).cloned().unwrap_or_default();
+                filter.set(&t.accept);
+                (t.ip, filter)
+            })
+            .collect();
+    }
+
     fn allowed_src<'a>(
         &self,
         mesh: Ipv4Net,
         routes: &'a [Ipv4Net],
         foreign: &'a [Ipv4Net],
+        behind: &'a [Ipv4Addr],
     ) -> crate::crypto::AllowedSrc<'a> {
         crate::crypto::AllowedSrc {
             ip: self.ip(),
@@ -576,6 +645,7 @@ impl Peer {
             internet: self.is_exit.load(Ordering::Relaxed),
             routes,
             foreign,
+            behind,
         }
     }
 }
@@ -585,6 +655,8 @@ struct PeerTable {
     by_key: HashMap<Key, Arc<Peer>>,
     by_ip: HashMap<Ipv4Addr, Arc<Peer>>,
     by_index: HashMap<u32, Arc<Peer>>,
+    /// Plain WireGuard apps reached through one of the peers
+    behind: HashMap<Ipv4Addr, Arc<Behind>>,
     /// Selected exit node if it is in the netmap. Gets every packet for an
     /// address outside the mesh.
     exit: Option<Arc<Peer>>,
@@ -1079,9 +1151,14 @@ impl Engine {
         else {
             return;
         };
-        let Some(peer) = self.peers.read().unwrap().by_ip.get(&dst).cloned() else {
-            return;
-        };
+        let peer = self.peers.read().unwrap().by_ip.get(&dst).cloned();
+        if let Some(peer) = peer {
+            self.send_packet(&peer, packet);
+        }
+    }
+
+    /// Sends one IP packet through a peer's tunnel
+    fn send_packet(&self, peer: &Peer, packet: &[u8]) {
         let mut out = vec![0u8; (packet.len() + 32).max(148)];
         let n = {
             let mut tunn = peer.tunn.lock().unwrap();
@@ -1092,8 +1169,75 @@ impl Engine {
             n
         };
         if let Some(n) = n {
-            self.send_to_peer(&peer, &out[..n]);
+            self.send_to_peer(peer, &out[..n]);
         }
+    }
+
+    /// What becomes of a decrypted packet, by its addresses and the access
+    /// rules. Its source is one the peer may send from.
+    fn admit(&self, peer: &Peer, packet: &[u8], here: &crate::filter::Here) -> Fate {
+        let Some((src, dst)) = addresses(packet) else {
+            return Fate::Dropped;
+        };
+        // The usual case first
+        if dst != self.self_ip
+            && self.mesh.contains(dst)
+            && src == peer.ip()
+            && self.pass_plain(peer, src, dst, packet)
+        {
+            return Fate::PassedOn;
+        }
+        // From a plain WireGuard app through this peer: under its own rules
+        let ours = if src != peer.ip() && self.mesh.contains(src) {
+            let from = self.peers.read().unwrap().behind.get(&src).cloned();
+            from.is_some_and(|b| b.filter.inbound(packet, here))
+        } else {
+            peer.filter.inbound(packet, here)
+        };
+        if ours { Fate::Ours } else { Fate::Dropped }
+    }
+
+    /// Between a plain WireGuard app connected here and another device: sends
+    /// the packet on, if the rules let it. What a device with retail takes is
+    /// its own to check; a plain one cannot, so this device does.
+    fn pass_plain(&self, from: &Peer, src: Ipv4Addr, dst: Ipv4Addr, packet: &[u8]) -> bool {
+        let Some(to) = self.peers.read().unwrap().by_ip.get(&dst).cloned() else {
+            return false;
+        };
+        if !(from.plain || to.plain) || from.key == to.key {
+            return false;
+        }
+        if from.plain {
+            // Devices the rules keep apart are not in there
+            let Some(back) = from.takes.read().unwrap().get(&dst).cloned() else {
+                return false;
+            };
+            if back.restricted() {
+                back.outbound(packet);
+            }
+        }
+        if to.plain {
+            let rules = to.takes.read().unwrap().get(&src).cloned();
+            if !rules.is_some_and(|r| r.passes(packet)) {
+                return false;
+            }
+        }
+        if self.upload.allow(packet.len()) {
+            self.send_packet(&to, packet);
+        }
+        true
+    }
+
+    /// The plain WireGuard apps heard lately, by key, for the server on this
+    /// device: they do not connect to it themselves
+    pub fn plain_online(&self) -> Vec<Key> {
+        let peers = self.peers.read().unwrap();
+        peers
+            .by_key
+            .values()
+            .filter(|p| p.plain && p.is_fresh())
+            .map(|p| p.key)
+            .collect()
     }
 
     /// Hands one IP packet to the system, as if it came from the mesh
@@ -1118,7 +1262,13 @@ impl Engine {
     }
 
     pub fn peer_ips(&self) -> Vec<Ipv4Addr> {
-        self.peers.read().unwrap().by_ip.keys().copied().collect()
+        let peers = self.peers.read().unwrap();
+        peers
+            .by_ip
+            .keys()
+            .chain(peers.behind.keys())
+            .copied()
+            .collect()
     }
 
     pub fn self_ip(&self) -> Ipv4Addr {
@@ -1153,8 +1303,19 @@ impl Engine {
     pub fn find_peer(&self, name: &str) -> anyhow::Result<(Key, String, bool)> {
         let peers = self.peers.read().unwrap();
         let mut by_name = Vec::new();
+        let mut plain = peers.behind.values().any(|b| {
+            b.ip.to_string() == name
+                || b.key.to_base64() == name
+                || b.hostname.eq_ignore_ascii_case(name)
+        });
         for p in peers.by_key.values() {
             let info = p.info.lock().unwrap();
+            if p.plain {
+                plain |= info.ip.to_string() == name
+                    || p.key.to_base64() == name
+                    || info.hostname.eq_ignore_ascii_case(name);
+                continue;
+            }
             let found = (p.key, info.hostname.clone(), info.exit_node);
             if info.ip.to_string() == name || p.key.to_base64() == name {
                 return Ok(found);
@@ -1164,6 +1325,9 @@ impl Engine {
             }
         }
         match by_name.len() {
+            0 if plain => {
+                anyhow::bail!("{name} connects with the WireGuard app, which cannot do this")
+            }
             0 => anyhow::bail!("no device named {name}"),
             1 => Ok(by_name.remove(0)),
             n => anyhow::bail!("{n} devices are named {name}; give its mesh IP or key instead"),
@@ -1341,7 +1505,8 @@ impl Engine {
         let mut table = {
             let old = self.peers.read().unwrap();
             let mut table = PeerTable::default();
-            for node in valid_peers() {
+            let behind_other = |n: &&Node| n.via.is_some_and(|k| k != own_key);
+            for node in valid_peers().filter(|n| !behind_other(n)) {
                 // An endpoint inside a routed network would send the tunnel through itself
                 let routed = |e: &SocketAddr| match e.ip() {
                     IpAddr::V4(v4) => accepted.iter().any(|(r, _)| r.contains(v4)),
@@ -1363,8 +1528,9 @@ impl Engine {
                     .filter(|(_, k)| *k == node.node_key)
                     .map(|(r, _)| *r)
                     .collect();
+                let plain = node.via.is_some();
                 let peer = match old.by_key.get(&node.node_key) {
-                    Some(p) => {
+                    Some(p) if p.plain == plain => {
                         let mut info = p.info.lock().unwrap();
                         let changed =
                             info.candidates != candidates || (node.online && !info.online);
@@ -1378,23 +1544,55 @@ impl Engine {
                         info.relay = node.relay;
                         drop(info);
                         p.filter.set(&node.accept);
+                        p.set_takes(&node.takes);
                         *p.routes.write().unwrap() = routes.clone();
-                        if changed {
+                        if changed && !plain {
                             kick.push(p.clone());
                         }
                         p.clone()
                     }
-                    None => {
+                    _ => {
                         let p = Arc::new(self.new_peer(node, candidates));
                         *p.routes.write().unwrap() = routes.clone();
                         tracing::info!(peer = %node.hostname, ip = %node.ip, "peer added");
-                        kick.push(p.clone());
+                        // A phone connects by itself, from wherever it is
+                        if !plain {
+                            kick.push(p.clone());
+                        }
                         p
                     }
                 };
                 table.by_ip.insert(node.ip, peer.clone());
                 table.by_index.insert(peer.index, peer.clone());
                 table.by_key.insert(node.node_key, peer);
+            }
+            for node in valid_peers().filter(behind_other) {
+                let Some(hub) = node.via.and_then(|k| table.by_key.get(&k)) else {
+                    continue;
+                };
+                let filter = match old.behind.get(&node.ip) {
+                    Some(b) if b.key == node.node_key => b.filter.clone(),
+                    _ => Arc::default(),
+                };
+                filter.set(&node.accept);
+                let behind = Behind {
+                    key: node.node_key,
+                    hostname: display_safe(&node.hostname),
+                    dns_name: display_safe(&node.dns_name),
+                    ip: node.ip,
+                    online: node.online,
+                    hub: hub.clone(),
+                    filter,
+                };
+                table.behind.insert(node.ip, Arc::new(behind));
+            }
+            for p in table.by_key.values() {
+                *p.behind.write().unwrap() = table
+                    .behind
+                    .values()
+                    .filter(|b| b.hub.key == p.key)
+                    .map(|b| b.ip)
+                    .collect();
             }
             for (key, p) in &old.by_key {
                 if !table.by_key.contains_key(key) {
@@ -1447,17 +1645,19 @@ impl Engine {
 
     fn new_peer(&self, node: &Node, candidates: Vec<SocketAddr>) -> Peer {
         let index = self.next_index.fetch_add(1, Ordering::Relaxed) & INDEX_MASK;
+        let plain = node.via.is_some();
         let tunn = Tunn::new(
             self.private.clone(),
             PublicKey::from(node.node_key.0),
             None,
-            Some(KEEPALIVE_SECS),
+            // A phone keeps its way here open itself, and sleeps otherwise
+            (!plain).then_some(KEEPALIVE_SECS),
             index,
             None,
         );
         let filter = crate::filter::Filter::default();
         filter.set(&node.accept);
-        Peer {
+        let peer = Peer {
             key: node.node_key,
             index,
             tunn: Mutex::new(tunn),
@@ -1492,13 +1692,19 @@ impl Engine {
                 via: None,
                 via_kept: None,
                 via_probe: None,
+                plain,
             }),
             passed_on: {
                 let l = crate::shaper::Limiter::default();
                 l.set_mbit(Some(VIA_MBIT));
                 l
             },
-        }
+            plain,
+            takes: RwLock::default(),
+            behind: RwLock::new(Arc::from(Vec::new())),
+        };
+        peer.set_takes(&node.takes);
+        peer
     }
 
     /// Non-batched send of a handshake, keepalive or (while no path works)
@@ -2066,6 +2272,7 @@ impl Engine {
             let range = i..end;
             i = end;
             let dst = Ipv4Addr::from(dst_ip);
+            let mut behind = None;
             let peer = {
                 let peers = self.peers.read().unwrap();
                 match peers.by_ip.get(&dst) {
@@ -2074,7 +2281,10 @@ impl Engine {
                     None if !self.mesh.contains(dst) => {
                         peers.routed(dst).or(peers.exit.as_ref()).cloned()
                     }
-                    None => None,
+                    None => {
+                        behind = peers.behind.get(&dst).cloned();
+                        behind.as_ref().map(|b| b.hub.clone())
+                    }
                 }
             };
             let Some(peer) = peer else {
@@ -2085,9 +2295,10 @@ impl Engine {
                 }
                 continue;
             };
-            if peer.filter.restricted() {
+            let filter = behind.as_ref().map_or(&peer.filter, |b| &b.filter);
+            if filter.restricted() {
                 for j in range.clone() {
-                    peer.filter.outbound(&bufs[j][..sizes[j]]);
+                    filter.outbound(&bufs[j][..sizes[j]]);
                 }
             }
             let session = {
@@ -2573,10 +2784,12 @@ impl Engine {
             }
 
             let (peer_routes, foreign) = (peer.routes(), self.foreign_to(&peer));
+            let behind = peer.behind();
             let allowed = peer.allowed_src(
                 self.mesh,
                 &peer_routes,
                 foreign.as_deref().unwrap_or_default(),
+                &behind,
             );
             crate::crypto::decrypt_batch(
                 &session,
@@ -2602,12 +2815,16 @@ impl Engine {
                             crate::ping::parse(pkt),
                             Some(crate::ping::Msg::Request(_) | crate::ping::Msg::Wake(..))
                         );
-                        if self.take_ping(&peer, &b.bufs[first + i][TUN_OFFSET..TUN_OFFSET + len])
-                            || !peer
-                                .filter
-                                .inbound(&b.bufs[first + i][TUN_OFFSET..TUN_OFFSET + len], &here)
-                        {
+                        if self.take_ping(&peer, pkt) {
                             continue;
+                        }
+                        match self.admit(&peer, pkt, &here) {
+                            Fate::Ours => {}
+                            Fate::PassedOn => {
+                                bytes += len;
+                                continue;
+                            }
+                            Fate::Dropped => continue,
                         }
                         b.bufs.swap(first + i, b.len);
                         b.len += 1;
@@ -2644,6 +2861,10 @@ impl Engine {
         let Some(msg) = crate::ping::parse(packet) else {
             return false;
         };
+        // Only between daemons, never from a plain app through one
+        if packet[12..16] != peer.ip().octets() {
+            return true;
+        }
         let for_me = packet[16..20] == self.self_ip.octets();
         match msg {
             Msg::Request(nonce) if for_me => {
@@ -2795,6 +3016,7 @@ impl Engine {
                         self.mesh,
                         &peer.routes(),
                         foreign.as_deref().unwrap_or_default(),
+                        &peer.behind(),
                     )
                     .permits(inner_src)
                 {
@@ -2806,10 +3028,8 @@ impl Engine {
                     return false;
                 }
                 let own_routes = self.own_routes.read().unwrap().clone();
-                if !peer
-                    .filter
-                    .inbound(&out[start..start + len], &self.here(&own_routes))
-                {
+                let here = self.here(&own_routes);
+                if self.admit(&peer, &out[start..start + len], &here) != Fate::Ours {
                     return false;
                 }
                 if start != TUN_OFFSET {
@@ -2976,9 +3196,13 @@ impl Engine {
             }
             if last_stats.elapsed() >= Duration::from_secs(10) {
                 last_stats = Instant::now();
-                for p in self.peers.read().unwrap().by_key.values() {
+                let peers = self.peers.read().unwrap();
+                for p in peers.by_key.values() {
                     p.filter.expire();
+                    p.takes.read().unwrap().values().for_each(|f| f.expire());
                 }
+                peers.behind.values().for_each(|b| b.filter.expire());
+                drop(peers);
                 if let Some(line) = self.stats.take_line() {
                     tracing::debug!("batching: {line}");
                     tracing::debug!(
@@ -3017,7 +3241,7 @@ impl Engine {
                         rx as u64,
                     )
                 };
-                if established {
+                if established && !p.plain {
                     let due = {
                         let mut info = p.info.lock().unwrap();
                         let ip = info.ip;
@@ -3431,9 +3655,42 @@ impl Engine {
                     rtt_ms,
                     rtt_history,
                     can_wake: !info.lan.is_empty(),
+                    wireguard: p.plain,
                 }
             })
             .collect();
+        let behind: Vec<Arc<Behind>> = self
+            .peers
+            .read()
+            .unwrap()
+            .behind
+            .values()
+            .cloned()
+            .collect();
+        out.extend(behind.iter().map(|b| PeerStatus {
+            relay_via: b.online.then(|| names.get(&b.hub.key).cloned()).flatten(),
+            dns_name: b.dns_name.clone(),
+            restricted: b.filter.restricted(),
+            hostname: b.hostname.clone(),
+            ip: b.ip,
+            node_key: b.key,
+            online: b.online,
+            endpoint: None,
+            path: b.online.then(|| "relay".to_string()),
+            path_reason: None,
+            candidates: Vec::new(),
+            last_handshake_secs: None,
+            exit_node: false,
+            tx_bytes: 0,
+            rx_bytes: 0,
+            total_tx_bytes: None,
+            total_rx_bytes: None,
+            routes: Vec::new(),
+            rtt_ms: None,
+            rtt_history: Vec::new(),
+            can_wake: false,
+            wireguard: true,
+        }));
         out.sort_by_key(|p| p.ip);
         out
     }

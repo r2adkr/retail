@@ -107,6 +107,9 @@ struct NodeRec {
     /// Its local networks as last reported, for waking it
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     lan: Vec<retail_proto::api::LanPort>,
+    /// A plain WireGuard app: key of the hosting device it connects to
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    via: Option<Key>,
 }
 
 impl NodeRec {
@@ -155,6 +158,8 @@ pub struct NodeRow {
     pub invite_id: Option<i64>,
     pub approved_routes: Vec<Ipv4Net>,
     pub lan: Vec<retail_proto::api::LanPort>,
+    /// See [`retail_proto::api::Node::via`]
+    pub via: Option<Key>,
 }
 
 impl NodeRow {
@@ -557,6 +562,7 @@ impl Db {
                     invite_id: Some(key_id),
                     routes: Vec::new(),
                     lan: Vec::new(),
+                    via: None,
                 });
                 id
             }
@@ -580,6 +586,90 @@ impl Db {
             prefix_len: cidr.prefix_len(),
             token,
         })
+    }
+
+    /// Adds a device that runs a plain WireGuard app with this key, or with
+    /// `id` gives that one the new key. It never talks to this server: `via`,
+    /// the hosting device, passes its traffic on.
+    pub fn set_wireguard(
+        &self,
+        id: Option<i64>,
+        name: &str,
+        node_key: Key,
+        via: Key,
+    ) -> Result<NodeRow> {
+        let now = now_unix();
+        let mut s = self.inner.lock().unwrap();
+        if !s
+            .data
+            .nodes
+            .iter()
+            .any(|n| n.node_key == via && n.via.is_none())
+        {
+            anyhow::bail!("this device must be connected to its own network first");
+        }
+        let policy = s.data.key_expiry_days;
+        let (id, event) = match id {
+            Some(id) => {
+                let n = s
+                    .data
+                    .nodes
+                    .iter_mut()
+                    .find(|n| n.id == id && n.via.is_some())
+                    .context("no such WireGuard device")?;
+                n.node_key = node_key;
+                n.via = Some(via);
+                n.expires_at = expiry(policy, n.exempt(), now);
+                (id, "device_rejoined")
+            }
+            None => {
+                if !name.contains(|c: char| c.is_ascii_alphanumeric()) {
+                    anyhow::bail!("the name needs English letters or digits, such as my-iphone");
+                }
+                let ip = allocate_ip(s.data.mesh_cidr(), &s.data.nodes).map_err(|e| match e {
+                    RegisterError::Internal(e) => e,
+                    _ => anyhow::anyhow!("no free address is left in the network"),
+                })?;
+                let id = s.next_id();
+                let hostname = sanitize_hostname(name);
+                let label = unique_label(&s.data.nodes, &hostname, id);
+                s.data.nodes.push(NodeRec {
+                    id,
+                    node_key,
+                    // Of a secret nobody has, so it cannot sign in here
+                    token_hash: hash_secret(&random_secret()),
+                    hostname,
+                    label,
+                    os: "wireguard".into(),
+                    ip,
+                    created_at: now,
+                    endpoints: Vec::new(),
+                    last_seen: None,
+                    tags: Vec::new(),
+                    expires_at: expiry(policy, false, now),
+                    no_expiry: false,
+                    helper_exempt: false,
+                    invite_id: None,
+                    routes: Vec::new(),
+                    lan: Vec::new(),
+                    via: Some(via),
+                });
+                (id, "device_joined")
+            }
+        };
+        s.save()?;
+        s.audit(retail_proto::api::AuditEntry {
+            node: Some(id),
+            name: s.node_name(id),
+            detail: Some("wireguard".into()),
+            ..audit::entry(event)
+        });
+        drop(s);
+        self.all_nodes_with_mesh()
+            .1
+            .into_iter()
+            .find(|n| n.id == id)
+            .context("the device was removed meanwhile")
     }
 
     pub async fn list_preauth(&self) -> Result<Vec<PreauthRow>> {
@@ -653,6 +743,7 @@ impl Db {
                     .filter(|id| s.data.keys.iter().any(|k| k.id == *id)),
                 approved_routes: n.routes.clone(),
                 lan: n.lan.clone(),
+                via: n.via,
             })
             .collect();
         rows.sort_by_key(|r| r.id);
@@ -945,9 +1036,9 @@ impl Db {
         let now = now_unix();
         let mut s = self.inner.lock().unwrap();
         if let Some(id) = id
-            && !s.data.nodes.iter().any(|n| n.id == id)
+            && !s.data.nodes.iter().any(|n| n.id == id && n.via.is_none())
         {
-            anyhow::bail!("there is no device {id}");
+            anyhow::bail!("there is no device {id} that can be the helper");
         }
         let policy = s.data.key_expiry_days;
         for n in s.data.nodes.iter_mut() {

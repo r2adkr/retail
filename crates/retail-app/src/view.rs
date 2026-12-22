@@ -634,14 +634,17 @@ impl Main {
         ));
 
         let (send_to, exit, wake) = (p.clone(), p.clone(), p.hostname.clone());
-        let mut actions = div().flex().flex_wrap().gap_2().child(
-            Button::new("send")
-                .primary()
-                .icon(IconName::File)
-                .label(tr("Send a file or folder…"))
-                .disabled(!running || !p.online)
-                .on_click(cx.listener(move |this, _, _, cx| this.choose(&send_to, cx))),
-        );
+        let mut actions = div().flex().flex_wrap().gap_2();
+        if !p.wireguard {
+            actions = actions.child(
+                Button::new("send")
+                    .primary()
+                    .icon(IconName::File)
+                    .label(tr("Send a file or folder…"))
+                    .disabled(!running || !p.online)
+                    .on_click(cx.listener(move |this, _, _, cx| this.choose(&send_to, cx))),
+            );
+        }
         if used || (p.exit_node && p.online) {
             let label = if used {
                 tr("Stop using exit node")
@@ -1331,7 +1334,9 @@ mod tests {
             "running": true, "port": 443, "public": "203.0.113.5:443", "lan": [],
             "port_mapping": null, "warning": null, "domain": null, "last_error": null,
             "nodes": [{"id": 3, "hostname": "맥북", "os": "macos", "ip": "100.64.0.3",
-                       "online": true, "exit_node": false, "last_seen": null}],
+                       "online": true, "exit_node": false, "last_seen": null},
+                      {"id": 4, "hostname": "아이폰", "os": "wireguard", "ip": "100.64.0.4",
+                       "online": true, "exit_node": false, "last_seen": null, "wireguard": true}],
             "invites": [{"id": 5, "reusable": true, "used": false, "expires_at": i64::MAX,
                          "created_at": 0, "name": "가족"}]
         }))
@@ -1384,6 +1389,40 @@ mod tests {
             server.read_with(cx, |s, _| s.open_parts()),
             (false, false, false)
         );
+    }
+
+    #[gpui::test]
+    fn a_phone_is_named_then_its_settings_shown_once(cx: &mut TestAppContext) {
+        let (main, cx) = window(cx);
+        main.update(cx, |m, cx| m.host(true, cx));
+        let server = main.read_with(cx, |m, _| m.server.clone());
+        cx.run_until_parked();
+        main.update(cx, |m, cx| m.on_status(Ok(devices()), cx));
+        cx.run_until_parked();
+        server.update(cx, |s, cx| s.answer(hosted(), cx));
+        cx.run_until_parked();
+        let click = |cx: &mut VisualTestContext, what: &'static str| {
+            let at = cx.debug_bounds(what).unwrap_or_else(|| panic!("no {what}"));
+            cx.simulate_click(at.center(), Default::default());
+            cx.run_until_parked();
+        };
+        let parts = |cx: &VisualTestContext| server.read_with(cx, |s, _| s.open_parts());
+        // Only a phone gets new settings here, and that takes two clicks
+        assert!(cx.debug_bounds("phone-3").is_none());
+        click(cx, "phone-4");
+        assert_eq!(parts(cx), (false, false, true));
+        click(cx, "new-phone");
+        cx.simulate_input("새 아이폰");
+        cx.run_until_parked();
+        assert!(parts(cx).1);
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        assert!(!parts(cx).1);
+        // One form at a time
+        click(cx, "new-phone");
+        server.update(cx, |s, cx| s.show_code("retail1.test", cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("code").is_some());
     }
 
     #[gpui::test]

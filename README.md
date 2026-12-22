@@ -16,6 +16,7 @@ A self-hosted mesh VPN. Your devices reach each other directly over WireGuard, f
 - **No separate server to install**: any device hosts the network from the tray app. Invite others with a code, a QR code, or an installer that joins on its own.
 - **Works behind CGNAT** with a helper node (any member device that other networks can reach, or a VPS), or with no other machine at all through an opt-in Cloudflare quick tunnel.
 - **MagicDNS**: reach devices by name, such as `nas.retail.internal`.
+- **iPhone and Android** through the official WireGuard app: scan a QR code from the main app or `retail server phone NAME`. The hosting device must be reachable over UDP.
 - **Access control** with device tags and rules.
 - **Subnet routes**: reach a whole LAN (printers, NAS, cameras) through one device in it.
 - **Lost devices** are cut off with one click; device keys can expire, and devices gone for long are cleaned up.

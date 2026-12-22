@@ -4,9 +4,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
+use boringtun::x25519::{PublicKey, StaticSecret};
 use retail_proto::DEFAULT_STUN_PORT;
 use retail_proto::api::{
     InviteRequest, InviteResponse, ServerInvite, ServerNode, ServerStartRequest, ServerStatus,
+    WireguardReach, WireguardRequest, WireguardResponse,
 };
 use retail_proto::invite::{Invite, encode_pin};
 use serde::{Deserialize, Serialize};
@@ -818,6 +820,7 @@ impl Host {
                     expires_at: n.expires_at,
                     expired: n.expired,
                     invite_id: n.invite_id,
+                    wireguard: n.wireguard,
                 })
                 .collect(),
             invites: invites
@@ -890,6 +893,45 @@ impl Host {
         let mut out = r.fronts.clone();
         out.extend(r.tunnel_url.lock().unwrap().clone());
         out
+    }
+
+    /// Adds a phone that connects with the WireGuard app, or gives one a new
+    /// configuration. `hub` is this device's key in the network: the phone's
+    /// only tunnel is to this device, which passes its traffic on.
+    pub async fn wireguard(
+        &self,
+        req: &WireguardRequest,
+        hub: retail_proto::Key,
+    ) -> Result<WireguardResponse> {
+        let running = self.running.lock().await;
+        let r = running.as_ref().context("the server is not running")?;
+        let name = req.name.trim();
+        if req.id.is_none() && (name.is_empty() || name.chars().count() > 40) {
+            bail!("a device name is 1 to 40 characters");
+        }
+        let port = *self.wg_port.borrow();
+        let reach = r.reach.lock().unwrap().clone();
+        let (endpoint, reach) =
+            wireguard_endpoint(r.domain.as_deref(), &reach, port, &lan_ips())
+                .context("this device has no network address for the phone to connect to")?;
+        let private = StaticSecret::random_from_rng(rand::rngs::OsRng);
+        let public = retail_proto::Key(PublicKey::from(&private).to_bytes());
+        let (id, name, ip) = r.server.set_wireguard(req.id, name, public, hub)?;
+        let config = wireguard_config(&private, ip, hub, r.server.mesh_cidr(), &endpoint);
+        Ok(WireguardResponse {
+            id,
+            name,
+            ip,
+            config,
+            reach,
+        })
+    }
+
+    /// Tells the server which of those are heard now
+    pub async fn set_wireguard_online(&self, keys: &[retail_proto::Key]) {
+        if let Some(r) = self.running.lock().await.as_ref() {
+            r.server.set_wireguard_online(keys).await;
+        }
     }
 
     /// The current code of a named invite, with today's addresses
@@ -1124,6 +1166,66 @@ fn public_addrs(
     (open, guessed)
 }
 
+/// The file or QR code a phone's WireGuard app takes. The names of the network
+/// do not work there: given a DNS server, the app uses it for everything, and
+/// ours knows only this network.
+pub fn wireguard_config(
+    private: &StaticSecret,
+    ip: std::net::Ipv4Addr,
+    hub: retail_proto::Key,
+    mesh: retail_proto::route::Ipv4Net,
+    endpoint: &str,
+) -> String {
+    format!(
+        "[Interface]\nPrivateKey = {}\nAddress = {ip}/32\nMTU = {}\n\n\
+         [Peer]\nPublicKey = {hub}\nAllowedIPs = {mesh}\nEndpoint = {endpoint}\nPersistentKeepalive = 25\n",
+        retail_proto::Key(private.to_bytes()).to_base64(),
+        retail_proto::TUN_MTU,
+    )
+}
+
+/// Where a phone's WireGuard app finds this device, and from which networks
+fn wireguard_endpoint(
+    domain: Option<&str>,
+    reach: &Reach,
+    port: u16,
+    own: &[IpAddr],
+) -> Option<(String, WireguardReach)> {
+    let public = |ip: Option<IpAddr>| ip.filter(|ip| !portmap::is_private(*ip));
+    let opened = |port: Option<u16>, inside: u16| match port {
+        Some(p) => (p, WireguardReach::Internet),
+        None => (inside, WireguardReach::Forward { port: inside }),
+    };
+    if let Some(d) = domain {
+        let (p, how) = opened(reach.wg, port);
+        return Some((format!("{d}:{p}"), how));
+    }
+    if let Some(ip) = public(reach.public_ip) {
+        let (p, how) = opened(reach.wg, port);
+        return Some((SocketAddr::new(ip, p).to_string(), how));
+    }
+    // A public address of its own needs no router
+    let v4 = || own.iter().copied().filter(IpAddr::is_ipv4);
+    if let Some(ip) = v4().find_map(|ip| public(Some(ip))) {
+        return Some((
+            SocketAddr::new(ip, port).to_string(),
+            WireguardReach::Internet,
+        ));
+    }
+    if let Some(ip) = public(reach.unmapped_ip) {
+        return Some((
+            SocketAddr::new(ip, port).to_string(),
+            WireguardReach::Forward { port },
+        ));
+    }
+    v4().next().map(|ip| {
+        (
+            SocketAddr::new(ip, port).to_string(),
+            WireguardReach::LocalOnly,
+        )
+    })
+}
+
 async fn keep_ports_open(
     mut ports: Vec<(Proto, u16)>,
     alt_port: Option<u16>,
@@ -1310,6 +1412,64 @@ mod tests {
             unmapped_ip: unmapped.map(|s| s.parse().unwrap()),
             ..Reach::default()
         }
+    }
+
+    #[test]
+    fn phones_are_sent_to_the_open_port() {
+        use super::*;
+        let ip = |s: &str| s.parse::<IpAddr>().ok();
+        let lan = [ip("fe80::1").unwrap(), ip("192.168.0.5").unwrap()];
+        let at = |domain, reach: &Reach, own: &[IpAddr]| {
+            wireguard_endpoint(domain, reach, 41641, own).unwrap()
+        };
+        let open = Reach {
+            public_ip: ip("203.0.113.1"),
+            wg: Some(50000),
+            ..Reach::default()
+        };
+        let forward = WireguardReach::Forward { port: 41641 };
+        assert_eq!(
+            at(None, &open, &lan),
+            ("203.0.113.1:50000".into(), WireguardReach::Internet)
+        );
+        assert_eq!(
+            at(Some("a.example"), &open, &lan),
+            ("a.example:50000".into(), WireguardReach::Internet)
+        );
+        assert_eq!(
+            at(Some("a.example"), &Reach::default(), &lan),
+            ("a.example:41641".into(), forward)
+        );
+        // Another port got opened, but not this one
+        let partly = Reach { wg: None, ..open };
+        assert_eq!(
+            at(None, &partly, &lan),
+            ("203.0.113.1:41641".into(), forward)
+        );
+        let by_hand = Reach {
+            unmapped_ip: ip("203.0.113.1"),
+            ..Reach::default()
+        };
+        assert_eq!(
+            at(None, &by_hand, &lan),
+            ("203.0.113.1:41641".into(), forward)
+        );
+        // Behind CGNAT nothing reaches it from outside
+        let cgnat = Reach {
+            public_ip: ip("100.70.0.1"),
+            wg: Some(50000),
+            ..Reach::default()
+        };
+        assert_eq!(
+            at(None, &cgnat, &lan),
+            ("192.168.0.5:41641".into(), WireguardReach::LocalOnly)
+        );
+        let vps = [ip("198.51.100.7").unwrap()];
+        assert_eq!(
+            at(None, &Reach::default(), &vps),
+            ("198.51.100.7:41641".into(), WireguardReach::Internet)
+        );
+        assert!(wireguard_endpoint(None, &Reach::default(), 1, &[]).is_none());
     }
 
     #[test]

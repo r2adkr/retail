@@ -122,6 +122,22 @@ pub struct Node {
     /// Passes on traffic between devices that cannot reach each other
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub relay: bool,
+    /// It runs a plain WireGuard app (a phone) and has a tunnel only to the
+    /// device with this key, which passes its traffic on
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub via: Option<Key>,
+    /// To that device only: what the plain WireGuard device takes from each
+    /// of the others. It has no access rules of its own, so the device
+    /// passing its traffic on applies them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub takes: Vec<Takes>,
+}
+
+/// What a plain WireGuard device takes from the device at `ip`
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Takes {
+    pub ip: Ipv4Addr,
+    pub accept: crate::acl::Accept,
 }
 
 /// A device's network card on a local network: enough to wake it from
@@ -353,6 +369,44 @@ pub struct ServerNode {
     /// The invite it joined with, if that invite still exists
     #[serde(default)]
     pub invite_id: Option<i64>,
+    /// A plain WireGuard app, connected through the hosting device
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub wireguard: bool,
+}
+
+/// `POST /server/wireguard`: adds a device that runs a plain WireGuard app
+/// (an iPhone or an Android phone), or gives one a new configuration
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WireguardRequest {
+    /// Name of the new device
+    #[serde(default)]
+    pub name: String,
+    /// This device, whose old configuration stops working
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<i64>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct WireguardResponse {
+    pub id: i64,
+    pub name: String,
+    pub ip: Ipv4Addr,
+    /// The configuration for the app, as a file or a QR code. It holds the
+    /// device's private key, which is kept nowhere else.
+    pub config: String,
+    pub reach: WireguardReach,
+}
+
+/// From where a plain WireGuard device gets through to the hosting device
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum WireguardReach {
+    /// Any network
+    Internet,
+    /// Any network, once the router forwards this UDP port to the hosting device
+    Forward { port: u16 },
+    /// Only the hosting device's own network: it has no public address
+    LocalOnly,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -879,6 +933,9 @@ pub struct PeerStatus {
     /// The server knows its network card, so `POST /wake` may wake it
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub can_wake: bool,
+    /// A plain WireGuard app: it takes no files
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub wireguard: bool,
 }
 
 /// A file another device wants to send this one (see `retaild` files.rs)
@@ -1000,6 +1057,11 @@ mod tests {
                 prefix: 24,
             }],
             relay: true,
+            via: Some(Key([2; 32])),
+            takes: vec![Takes {
+                ip: Ipv4Addr::new(100, 64, 0, 2),
+                accept: crate::acl::Accept::All,
+            }],
         };
         let nm = ServerMessage::NetMap(NetMap {
             self_node: node.clone(),

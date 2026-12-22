@@ -272,6 +272,7 @@ async fn run() -> Result<()> {
             tokio::time::sleep(std::time::Duration::from_secs(3)).await;
             // This device's mesh address as soon as it has one (a device
             // that lost the tunnel's address needs it), everything every 30 s
+            b.report_wireguard().await;
             let ip = b.own_mesh_ip().await;
             ticks += 1;
             if ip != last || ticks % 10 == 0 {

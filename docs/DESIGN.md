@@ -182,6 +182,17 @@ A device can route networks it is on (its LAN) for the others.
 - Using side: the engine looks up a destination's peer by mesh address, then by the longest matching route, then the exit node. A peer may send from addresses inside its routes (WireGuard's allowed-IPs rule). The system gets a route for each network into the TUN device (`SubnetRoutes`: `ip route` / `netsh` / `route`), except networks overlapping one the device is on itself, and WireGuard endpoints or server addresses inside a routed network are not used (the tunnel would carry itself).
 - Access rules: a peer reaches routed networks only with full access (`Accept::All`) to the router, since rules name devices, not hosts behind them.
 
+### 6.8 Phones (plain WireGuard)
+
+iPhones and Android phones join with the official WireGuard app instead of a retail app, so no app store account is needed.
+
+- **Adding one**: the hosting device (`POST /server/wireguard`) makes the phone's key pair, registers the public key as a node with `os: "wireguard"` and `via` = its own node key, and returns the app's configuration, shown once as a QR code. The private key is stored nowhere. Renewing replaces the key and keeps the node, its address and its name. The node has no usable token, so nobody can use the control connection as the phone.
+- **The path**: the configuration has one peer, the hosting device, with the whole mesh range as `AllowedIPs`. For the hosting device the phone is a *plain* peer: ordinary WireGuard on the usual UDP port, with none of retail's pings, relay, path choice or hole punching. Its address is learned from what it sends, so it may roam.
+- **Other devices** get the phone in their netmap with `via` and send its packets to the hosting device, which passes them on (`pass_plain` in `engine.rs`), and the other way around. A device accepts the phone's address only from the peer named in `via`. This traffic is decrypted and encrypted again on the hosting device.
+- **Access rules**: a device filters what comes from the phone itself, as for any peer. The phone cannot filter, so the hosting device does it with `takes`, what the phone accepts from each device, which only its netmap carries. Where the rules let a device and the phone talk but not the device and the hosting device, those two still see each other, accepting replies only.
+- **Online** means a handshake in the last 180 seconds; the configuration asks for a keepalive every 25 seconds.
+- **Endpoint**: the server's domain or public address with the router's mapped WireGuard port. Without a mapping the answer says which port to forward, and behind CGNAT it names the LAN address.
+
 ## 7. Local API (daemon)
 
 Listens on `127.0.0.1:41112`.
@@ -203,6 +214,7 @@ Listens on `127.0.0.1:41112`.
 | GET | `/server` | Hosting state: addresses, router, devices, invites |
 | POST | `/server/start`, `/server/stop` | Start or stop hosting |
 | POST | `/server/invite` | Make an invite code |
+| POST | `/server/wireguard` | `{ name, id? }`: add a phone, or renew one, and return its WireGuard configuration (6.8) |
 | POST | `/server/nodes/{id}/delete`, `/server/invites/{id}/revoke` | Remove a device, revoke an invite |
 | POST | `/server/invites/{id}/code` | The current code of a named invite (a reusable invite, hence the token) |
 | POST | `/server/invites/{id}/package/{os}-{arch}` | The installer of a named invite, as the web page builds it (the tray's server window saves it) |
@@ -335,7 +347,7 @@ udp-recv --+-- decrypt[0..K] --+-- tun-write
 | Milestone | Content |
 |---|---|
 | Policy | Key rotation, admin approval of exit nodes, access rules for exit-node use and for hosts on routed networks |
-| Convenience | IPv6 inside the mesh, mobile |
+| Convenience | IPv6 inside the mesh, a mobile app of its own |
 | Releases | Code signing |
 | Performance | Measure the worker count (K) on real many-core hardware, the relay on lossy and high-latency lines (a UDP relay if needed), several relay servers, a faster first REALITY connection |
 | Verification | Exit node routing, NAT and firewall rules on real Windows machines, and using an exit node and routing networks on real macOS ones. Proxy integrated authentication (Kerberos, NTLM) and PAC on a real corporate network |
@@ -344,6 +356,7 @@ udp-recv --+-- decrypt[0..K] --+-- tun-write
 ## 14. Known limitations
 
 - Where no direct connection is possible (two symmetric NATs, blocked UDP, ...), traffic relays through the control server, whose line then limits throughput. The control server is the only relay.
+- Phones (6.8) need the hosting device's WireGuard UDP port reachable: there is no relay for them. The address is fixed in their configuration, so without a domain a new public address means a new QR code, as does a new mesh range. Names (MagicDNS), files and exit nodes do not work on them, and devices older than the version that added them cannot reach them.
 - Virtual (mesh) addresses are IPv4 only; the real paths between devices use IPv6 too. Windows and macOS have no TUN offload and may be slower than Linux (UDP batching applies there).
 - On Windows every user signed in to the computer can control retail (INTERACTIVE can read the local API token), and so can other programs running as those users.
 - Access rules cover traffic to a device itself; internet traffic through an exit node is not filtered by them, and offering an exit node needs no admin approval (the using side chooses).

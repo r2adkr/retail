@@ -199,6 +199,12 @@ impl Filter {
         }
     }
 
+    /// The access rules alone, for a packet on its way to a device that has
+    /// none itself (a plain WireGuard app)
+    pub fn passes(&self, p: &[u8]) -> bool {
+        !self.restricted() || self.allowed(p)
+    }
+
     /// Access rules for a restricted peer's packet to this device
     fn allowed(&self, p: &[u8]) -> bool {
         let Some(h) = parse(p) else { return false };

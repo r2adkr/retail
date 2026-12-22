@@ -193,6 +193,18 @@ Nothing changes until the server's administrator approves it, since a route send
 - `0.0.0.0/0` is what an exit node is for.
 - The router device turns on IP forwarding and NAT for the approved networks: iptables on Linux, `New-NetNat` on Windows, pf (anchor `com.apple/retail`) on macOS. Windows Home has no `New-NetNat` (WinNAT comes with Hyper-V), so there retail forwards through its own connections instead and adds a Windows Firewall rule for itself; a third-party firewall may still need to allow `retaild.exe`. A Mac that is also an exit node forwards both through retail itself, without pf.
 
+## iPhone and Android
+
+Phones join with the official WireGuard app (free, in the App Store and Google Play).
+
+1. On the hosting device, open the main app → manage the network → **Devices** → **Add phone** and give it a name, or run `retail server phone my-iphone`.
+2. On the phone, install WireGuard, tap **+** → **Create from QR code**, scan the code and turn the tunnel on.
+3. Reach your devices by their addresses (`100.64.…`), as `retail status` lists them. Names such as `nas.retail.internal` do not work on phones.
+
+The phone connects through the hosting device, so that must be on and reachable from outside over UDP. If retail cannot open the router's port by itself, it says which UDP port to forward. Behind CGNAT the phone connects only on the same Wi-Fi.
+
+The QR code is shown once and holds the phone's key: use it for one phone and keep it private. **New QR** (or `retail server phone my-iphone --renew`) replaces it, which is also needed after the server's public address changed, unless the server has a domain. A lost phone is removed like any device. Update retail on the other devices too, since older versions cannot talk to phones.
+
 ## Lost devices and old devices
 
 - **Remove a device** (⋯ → **Remove device**, or `retail server remove <device>`) cuts it off at once: every other device drops it and it cannot reconnect. If it joined with a multi-device invite that still works, the page offers to expire that invite too (`--revoke-invite`), so whoever has the device cannot join again with it.

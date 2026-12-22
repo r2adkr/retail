@@ -6,7 +6,9 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use retail_proto::api::{RouterState, ServerInvite, ServerNotice, ServerStatus, StatusResponse};
+use retail_proto::api::{
+    RouterState, ServerInvite, ServerNotice, ServerStatus, StatusResponse, WireguardReach,
+};
 
 use crate::i18n::{tr, trf};
 use crate::local::{api_error, call, connect};
@@ -151,6 +153,21 @@ pub fn invite_state(i: &ServerInvite) -> String {
 pub fn one_time_left(expires_at: i64) -> String {
     let hours = ((expires_at - unix_now()).max(0) + 1800) / 3600;
     trf("One-time · expires in {hours} h", &[("hours", &hours)])
+}
+
+/// What keeps a phone from connecting from any network, if anything
+pub fn phone_reach(r: WireguardReach) -> Option<String> {
+    match r {
+        WireguardReach::Internet => None,
+        WireguardReach::Forward { port } => Some(trf(
+            "To connect from other networks, have the router forward UDP port {port} to this device.",
+            &[("port", &port)],
+        )),
+        WireguardReach::LocalOnly => Some(
+            tr("This device has no public address, so the phone connects only on the same Wi-Fi.")
+                .into(),
+        ),
+    }
 }
 
 /// Host of the server this device uses, unless it is the network hosted here

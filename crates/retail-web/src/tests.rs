@@ -16,6 +16,7 @@ impl Backend for Fake {
             let mesh_cidr = *self.mesh_cidr.lock().unwrap();
             let base = u32::from(mesh_cidr.unwrap_or(retail_proto::mesh::DEFAULT_CIDR).addr());
             let node = |id, ip| ServerNode {
+                wireguard: false,
                 id,
                 hostname: format!("n{id}"),
                 os: "linux".into(),
