@@ -7,10 +7,12 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
-use ab_glyph::{Font, FontVec, GlyphId, PxScale, ScaleFont, point};
+use ab_glyph::{Font, FontRef, GlyphId, PxScale, ScaleFont, point};
 use tiny_skia::{Color, Pixmap, PremultipliedColorU8};
 
 use crate::i18n::LangPref;
+
+type Face = FontRef<'static>;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Weight {
@@ -28,8 +30,8 @@ struct Glyph {
 }
 
 pub struct Fonts {
-    regular: FontVec,
-    semibold: Option<FontVec>,
+    regular: Face,
+    semibold: Option<Face>,
     fallback: &'static [(&'static str, Script)],
     /// One per `fallback` entry, opened the first time it is needed
     slots: RefCell<Vec<Slot>>,
@@ -52,7 +54,7 @@ pub enum Script {
 enum Slot {
     Untried,
     Missing,
-    Loaded(FontVec),
+    Loaded(Box<Face>),
 }
 
 type Candidates = (
@@ -139,18 +141,24 @@ fn candidates() -> Candidates {
 
 /// ab_glyph scales by the font's full height (ascent - descent), but UI sizes
 /// here are em sizes, as in CSS.
-fn em(font: &FontVec, px: f32) -> PxScale {
+fn em(font: &Face, px: f32) -> PxScale {
     let upem = font.units_per_em().unwrap_or(1000.0);
     PxScale::from(px * font.height_unscaled() / upem)
 }
 
-/// `path`, or `path#n` for the n-th font of a collection
-fn load(path: &str) -> Option<FontVec> {
+/// `path`, or `path#n` for the n-th font of a collection. Mapped, not read:
+/// only the parts in use take memory, and the system can drop them again
+/// (Apple SD Gothic Neo alone is 55 MB).
+fn load(path: &str) -> Option<Face> {
     let (path, index) = match path.rsplit_once('#') {
         Some((p, i)) => (p, i.parse().ok()?),
         None => (path, 0),
     };
-    FontVec::try_from_vec_and_index(std::fs::read(path).ok()?, index).ok()
+    let file = std::fs::File::open(path).ok()?;
+    // SAFETY: system fonts are replaced as whole files, not rewritten in place
+    let map = unsafe { memmap2::Mmap::map(&file) }.ok()?;
+    // The fonts are loaded once and used until the program ends
+    FontRef::try_from_slice_and_index(Box::leak(Box::new(map)), index).ok()
 }
 
 impl Fonts {
@@ -170,7 +178,7 @@ impl Fonts {
     }
 
     /// Runs `f` with the font (and its face id) that can draw `c`
-    fn with_face<R>(&self, weight: Weight, c: char, f: impl FnOnce(u8, &FontVec) -> R) -> R {
+    fn with_face<R>(&self, weight: Weight, c: char, f: impl FnOnce(u8, &Face) -> R) -> R {
         let primary = match (weight, &self.semibold) {
             (Weight::Semibold, Some(font)) => (1, font),
             _ => (0, &self.regular),
@@ -195,7 +203,8 @@ impl Fonts {
             {
                 let mut slots = self.slots.borrow_mut();
                 if let Slot::Untried = slots[i] {
-                    slots[i] = load(self.fallback[i].0).map_or(Slot::Missing, Slot::Loaded);
+                    slots[i] = load(self.fallback[i].0)
+                        .map_or(Slot::Missing, |f| Slot::Loaded(Box::new(f)));
                 }
             }
             let slots = self.slots.borrow();
@@ -280,7 +289,7 @@ impl Fonts {
     }
 }
 
-fn rasterize(font: &FontVec, id: GlyphId, px: f32) -> Glyph {
+fn rasterize(font: &Face, id: GlyphId, px: f32) -> Glyph {
     let glyph = id.with_scale_and_position(em(font, px), point(0.0, 0.0));
     let Some(outline) = font.outline_glyph(glyph) else {
         return Glyph {

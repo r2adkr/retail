@@ -23,3 +23,9 @@ socket2 = "0.6.5"
 ring = "0.17"
 x25519-dalek = { version = "2", features = ["static_secrets"] }
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "ring"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

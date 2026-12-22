@@ -244,6 +244,37 @@ fn alts_on(target: &Target, port: u16) -> Vec<String> {
         .collect()
 }
 
+fn tuned(tcp: tokio::net::TcpStream) -> Result<BoxIo> {
+    tcp.set_nodelay(true)?;
+    retail_proto::relay::tune(&tcp);
+    Ok(Box::new(retail_proto::relay::paced(tcp)))
+}
+
+/// `handshake` done with the server itself: on each of its addresses until
+/// one passes, or through a proxy
+async fn carry_verified<F>(
+    carrier: &Carrier,
+    url: &crate::http::Url<'_>,
+    alts: &[String],
+    handshake: impl Fn(BoxIo) -> F,
+) -> Result<(BoxIo, Option<SocketAddr>)>
+where
+    F: Future<Output = Result<BoxIo>>,
+{
+    match carrier {
+        Carrier::Direct => {
+            let shake = |tcp| {
+                let io = tuned(tcp).map(&handshake);
+                async move { io?.await }
+            };
+            let (io, peer) =
+                crate::happy::connect_verified(url.host, url.port, alts, shake).await?;
+            Ok((io, Some(peer)))
+        }
+        Carrier::Proxy(p) => Ok((handshake(p.connect(url.host, url.port).await?).await?, None)),
+    }
+}
+
 /// A byte stream to `host:port`, and the address when direct
 async fn carry(
     carrier: &Carrier,
@@ -254,10 +285,8 @@ async fn carry(
     match carrier {
         Carrier::Direct => {
             let tcp = crate::happy::connect_many(host, port, alts).await?;
-            tcp.set_nodelay(true)?;
-            retail_proto::relay::tune(&tcp);
             let peer = tcp.peer_addr().ok();
-            Ok((Box::new(retail_proto::relay::paced(tcp)), peer))
+            Ok((tuned(tcp)?, peer))
         }
         Carrier::Proxy(p) => Ok((p.connect(host, port).await?, None)),
     }
@@ -267,19 +296,23 @@ async fn attempt(target: &Target, way: &Way) -> Result<(BoxIo, Option<SocketAddr
     let url = parse_url(&target.url)?;
     match &way.mode {
         Mode::Direct => {
-            let (io, peer) = carry(&way.carrier, url.host, url.port, &target.alts).await?;
             if !url.tls {
-                return Ok((io, peer));
+                return carry(&way.carrier, url.host, url.port, &target.alts).await;
             }
-            Ok((tls(io, target.tls(), url.host).await?, peer))
+            carry_verified(&way.carrier, &url, &target.alts, |io| {
+                tls(io, target.tls(), url.host)
+            })
+            .await
         }
         Mode::Reality => {
             let params = target.reality.as_ref().context("no REALITY")?;
-            let (io, peer) = carry(&way.carrier, url.host, url.port, &target.alts).await?;
-            let stream = crate::reality::connect(io, params)
-                .await
-                .context("REALITY handshake")?;
-            Ok((Box::new(stream), peer))
+            carry_verified(&way.carrier, &url, &target.alts, |io| async move {
+                let stream = crate::reality::connect(io, params)
+                    .await
+                    .context("REALITY handshake")?;
+                Ok(Box::new(stream) as BoxIo)
+            })
+            .await
         }
         Mode::WebSocket(t) => {
             let inner = websocket(target, &way.carrier, t).await?;
@@ -622,6 +655,60 @@ impl rustls::client::danger::ServerCertVerifier for AnyCert {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// From inside the LAN the router itself can answer on the server's public
+    /// address (TLS alert 80 on a real one): the next address must be tried
+    #[tokio::test]
+    async fn an_impostor_on_the_first_address_is_passed_over() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let dir = std::env::temp_dir().join(format!("retail-impostor-{}", std::process::id()));
+        let server = retail_control::Server::start(retail_control::Config {
+            data_dir: dir.clone(),
+            listen: "127.0.0.1:0".parse().unwrap(),
+            extra_listen: Vec::new(),
+            stun_listen: "127.0.0.1:0".parse().unwrap(),
+            stun_advertise: vec![],
+            tls: retail_control::Tls::SelfSigned,
+            reality: None,
+        })
+        .await
+        .unwrap();
+        let router = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let wrong = router.local_addr().unwrap();
+        // One that answers with an alert, and one that never answers
+        let silent = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mute = silent.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut s, _)) = router.accept().await {
+                let mut hello = [0u8; 2048];
+                let _ = s.read(&mut hello).await;
+                let _ = s.write_all(&[21, 3, 3, 0, 2, 2, 80]).await;
+            }
+        });
+        let real: SocketAddr = format!("127.0.0.1:{}", server.port()).parse().unwrap();
+        let mut target = Target {
+            url: format!("https://{wrong}"),
+            pin: server.pin(),
+            alts: vec![mute.to_string(), real.to_string()],
+            ..Default::default()
+        };
+        let way = Way {
+            carrier: Carrier::Direct,
+            mode: Mode::Direct,
+            delay: Duration::ZERO,
+        };
+        let (_, peer) = attempt(&target, &way).await.unwrap();
+        assert_eq!(peer, Some(real));
+        // With no other address the reason is still the impostor's answer
+        target.alts.clear();
+        let e = attempt(&target, &way).await.err().unwrap();
+        assert_eq!(
+            crate::failure::classify(&e),
+            retail_proto::api::FailReason::Intercepted
+        );
+        server.stop().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     /// Every way to a real server, each checked with a request over it
     #[tokio::test]

@@ -555,6 +555,11 @@ async fn accept_loop(s: Arc<Shared>, listener: std::net::TcpListener) {
 async fn splice(a: TcpStream, b: TcpStream) {
     let _ = a.set_nodelay(true);
     let _ = b.set_nodelay(true);
+    // A device that vanished would hold its place among MAX_TCP_PER_PEER for
+    // good; rarely enough not to keep a phone awake
+    for s in [&a, &b] {
+        retail_control::keepalive(s, Duration::from_secs(600));
+    }
     let (ar, aw) = a.into_split();
     let (br, bw) = b.into_split();
     // An error either way ends both

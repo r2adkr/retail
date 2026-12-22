@@ -45,18 +45,22 @@ async fn connect(
         .context("the helper code has no address")?;
     let (host, port) = first.rsplit_once(':').context("malformed helper address")?;
     let host = host.trim_matches(['[', ']']);
-    let tcp = crate::happy::connect_many(host, port.parse()?, rest).await?;
-    tcp.set_nodelay(true)?;
-    retail_proto::relay::tune(&tcp);
     let pin = decode_pin(&code.pin).context("the helper code is damaged")?;
     let target = crate::http::Target {
         pin: Some(pin),
         ..Default::default()
     };
     let name = rustls::pki_types::ServerName::try_from(LINK_NAME)?;
-    let mut tls = tokio_rustls::TlsConnector::from(target.tls())
-        .connect(name, tcp)
-        .await?;
+    let connector = tokio_rustls::TlsConnector::from(target.tls());
+    let shake = |tcp: tokio::net::TcpStream| {
+        let (connector, name) = (connector.clone(), name.clone());
+        async move {
+            tcp.set_nodelay(true)?;
+            retail_proto::relay::tune(&tcp);
+            Ok(connector.connect(name, tcp).await?)
+        }
+    };
+    let (mut tls, _) = crate::happy::connect_verified(host, port.parse()?, rest, shake).await?;
     tls.get_mut()
         .1
         .set_buffer_limit(Some(retail_proto::relay::TLS_BUFFER));

@@ -119,10 +119,24 @@ fn default_tun_name() -> Option<String> {
     }
 }
 
+fn main() -> Result<()> {
+    // Before any thread starts
+    #[cfg(target_os = "macos")]
+    // SAFETY: geteuid has no preconditions, and nothing else reads or changes
+    // the environment yet
+    unsafe {
+        if libc::geteuid() == 0 {
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            std::env::set_var("PATH", retail_proto::programs::root_path(&path));
+        }
+    }
+    run()
+}
+
 // Two workers cover the control connection, local API and timers because the
 // data plane runs on its own threads
 #[tokio::main(worker_threads = 2)]
-async fn main() -> Result<()> {
+async fn run() -> Result<()> {
     let args = Args::parse();
     // Task Scheduler and launchd keep nothing a service writes to stderr.
     // On Windows a task's stderr is a console nobody sees, so the file is
@@ -197,12 +211,11 @@ async fn main() -> Result<()> {
     let api = args.api;
     let b = backend.clone();
     let dir = state_dir.clone();
-    let port = args.port;
     let resume = tokio::spawn(async move {
         // Before anything maps ports again: what a killed daemon left on the router
         portmap::init(&dir).await;
         // A network hosted here comes back first so this device can rejoin it
-        b.host.resume(port).await;
+        b.host.resume().await;
         if args.serve {
             let req = retail_proto::api::ServerStartRequest {
                 join: false,
@@ -214,7 +227,7 @@ async fn main() -> Result<()> {
                 tunnel: None,
                 helper: args.serve_helper.clone(),
             };
-            if let Err(e) = b.host.start(&req, port).await {
+            if let Err(e) = b.host.start(&req).await {
                 tracing::error!("could not start the server: {e:#}");
             }
         }

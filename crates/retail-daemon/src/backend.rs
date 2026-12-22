@@ -129,7 +129,7 @@ impl Backend {
             persisted.prefs.proxy.as_deref(),
             persisted.prefs.proxy_sign_in,
         );
-        let host = crate::host::Host::new(&opts.state_dir);
+        let host = crate::host::Host::new(&opts.state_dir, opts.listen_port);
         let helper = crate::helper_host::HelperHost::new(&opts.state_dir);
         let updater = Arc::new(crate::update::Updater::new(&opts.state_dir));
         let usage = crate::usage::Usage::load(&opts.state_dir);
@@ -685,7 +685,7 @@ impl Backend {
     /// Starts the server on this device and, unless told otherwise, makes
     /// this device the network's first member.
     pub async fn server_start(&self, req: ServerStartRequest) -> Result<()> {
-        self.host.start(&req, self.opts.listen_port).await?;
+        self.host.start(&req).await?;
         if !req.join {
             return Ok(());
         }
@@ -858,6 +858,11 @@ impl Backend {
             })
             .await?,
         );
+        // A hosted network's router ports follow the port the engine really got
+        let port = engine.listen_port();
+        self.host
+            .wg_port
+            .send_if_modified(|p| std::mem::replace(p, port) != port);
         let (tun, tun_index) = engine.tun_device();
         let mesh = engine.mesh_cidr();
         // Weak: the session's end must free the engine and its TUN device
@@ -972,6 +977,23 @@ impl Backend {
         .await
         .ok()
         .flatten();
+        #[cfg(target_os = "macos")]
+        {
+            let last_error = self.last_error.clone();
+            let shown = std::sync::Mutex::new(None);
+            tasks.spawn(crate::exit::keep_mesh_route(
+                tun.clone(),
+                mesh,
+                engine.self_ip(),
+                move |message| {
+                    let mut error = last_error.lock().unwrap();
+                    let previous = std::mem::replace(&mut *shown.lock().unwrap(), message.clone());
+                    if message.is_some() || *error == previous {
+                        *error = message;
+                    }
+                },
+            ));
+        }
         // Routes and forwarding follow the netmap: what peers route, and what
         // the server approved for this device
         let mut routes = engine.subscribe_routes();

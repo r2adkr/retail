@@ -10,6 +10,7 @@ pub mod helper;
 mod net;
 pub mod reality;
 mod server;
+mod slots;
 mod stun;
 mod tls;
 mod tunnel;
@@ -120,6 +121,13 @@ pub struct Server {
     injector: Option<Injector>,
     shutdown: Option<oneshot::Sender<()>>,
     tasks: Vec<JoinHandle<()>>,
+}
+
+pub use net::keepalive;
+
+/// Whether the server could listen on this UDP port on every address
+pub fn udp_port_free(port: u16) -> bool {
+    net::bind_udp(SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port))).is_ok()
 }
 
 impl Server {

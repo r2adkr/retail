@@ -26,6 +26,22 @@ pub fn root_only(dir: &Path) -> bool {
     })
 }
 
+/// The folders of `path` only root can change, then the system's own. sudo on
+/// macOS keeps the caller's PATH, and a program by a system command's name in
+/// a folder of theirs (Homebrew's) would run as root.
+#[cfg(unix)]
+pub fn root_path(path: &std::ffi::OsStr) -> std::ffi::OsString {
+    let mut dirs: Vec<_> = std::env::split_paths(path)
+        .filter(|d| d.is_absolute() && root_only(d))
+        .collect();
+    for d in ["/usr/bin", "/bin", "/usr/sbin", "/sbin"] {
+        if !dirs.iter().any(|x| x == Path::new(d)) {
+            dirs.push(d.into());
+        }
+    }
+    std::env::join_paths(dirs).unwrap_or_else(|_| "/usr/bin:/bin:/usr/sbin:/sbin".into())
+}
+
 /// Makes `dir` (and its missing parents) root's, readable by everyone
 #[cfg(unix)]
 pub fn make_root_only(dir: &Path) -> std::io::Result<()> {
@@ -112,6 +128,15 @@ mod tests {
         assert!(std::fs::symlink_metadata(links.join("retaild")).is_err());
         assert!(dir.join("retaild").is_file());
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn root_runs_nothing_from_folders_others_can_change() {
+        let mine = std::env::temp_dir();
+        let path = std::env::join_paths([&mine, Path::new("bin"), Path::new("/sbin")]).unwrap();
+        let dirs: Vec<_> = std::env::split_paths(&root_path(&path)).collect();
+        let want = ["/sbin", "/usr/bin", "/bin", "/usr/sbin"].map(std::path::PathBuf::from);
+        assert_eq!(dirs, want);
     }
 
     #[test]

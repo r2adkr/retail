@@ -9,12 +9,16 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use futures_util::StreamExt;
+use futures_util::stream::FuturesUnordered;
 use retail_proto::route::Ipv4Net;
 use tokio::net::{TcpSocket, TcpStream};
 use tokio::task::JoinSet;
 
 const ATTEMPT_DELAY: Duration = Duration::from_millis(250);
 const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
+/// For a handshake before the next address is tried as well
+const HANDSHAKE_HEAD_START: Duration = Duration::from_millis(1500);
 const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Last addresses that resolved for each `host:port`, used when a lookup fails.
@@ -137,6 +141,71 @@ pub fn interleave(addrs: impl IntoIterator<Item = SocketAddr>) -> Vec<SocketAddr
 
 /// Races `host:port` together with `alts`, which are `host:port` strings
 pub async fn connect_many(host: &str, port: u16, alts: &[String]) -> io::Result<TcpStream> {
+    connect_addrs(&addresses(host, port, alts).await?).await
+}
+
+/// `connect_many`, taking an address only once `handshake` over it succeeds.
+/// Something else can answer on one of a server's addresses (the router on
+/// its public one, seen from inside), and then the next is tried.
+pub async fn connect_verified<T, F>(
+    host: &str,
+    port: u16,
+    alts: &[String],
+    handshake: impl Fn(TcpStream) -> F,
+) -> anyhow::Result<(T, SocketAddr)>
+where
+    F: Future<Output = anyhow::Result<T>>,
+{
+    let mut addrs = addresses(host, port, alts).await?;
+    let mut failed: Option<anyhow::Error> = None;
+    let mut shaking = FuturesUnordered::new();
+    loop {
+        // A slow handshake goes on while the next address is tried
+        let busy = !shaking.is_empty();
+        let head_start = async {
+            if busy {
+                tokio::time::sleep(HANDSHAKE_HEAD_START).await;
+            }
+            connect_addrs(&addrs).await
+        };
+        let e = tokio::select! {
+            Some((peer, result)) = shaking.next() => match result {
+                Ok(done) => return Ok((done, peer)),
+                Err(e) => {
+                    tracing::debug!(%peer, "not the server: {e:#}");
+                    e
+                }
+            },
+            connected = head_start, if !addrs.is_empty() => match connected {
+                Ok(tcp) => {
+                    let peer = tcp.peer_addr()?;
+                    let before = addrs.len();
+                    addrs.retain(|a| (a.ip(), a.port()) != (peer.ip(), peer.port()));
+                    if addrs.len() == before {
+                        addrs.clear();
+                    }
+                    let shake = handshake(tcp);
+                    shaking.push(async move { (peer, shake.await) });
+                    continue;
+                }
+                Err(e) => {
+                    addrs.clear();
+                    e.into()
+                }
+            },
+            else => {
+                return Err(failed.unwrap_or_else(|| anyhow::anyhow!("connection failed")));
+            }
+        };
+        failed = Some(match failed.take() {
+            Some(old) => crate::failure::better(old, e),
+            None => e,
+        });
+    }
+}
+
+/// What `host:port` and `alts` resolve to, in the order to try
+async fn addresses(host: &str, port: u16, alts: &[String]) -> io::Result<Vec<SocketAddr>> {
     let mut addrs = Vec::new();
     let mut last_err = None;
     let targets = std::iter::once((host.to_string(), port))
@@ -169,7 +238,7 @@ pub async fn connect_many(host: &str, port: u16, alts: &[String]) -> io::Result<
             }
         }
     }
-    connect_addrs(&interleave(addrs)).await
+    Ok(interleave(addrs))
 }
 
 /// NAT64 prefix (RFC 7050) and when it was last looked up
@@ -349,6 +418,22 @@ mod tests {
             "took {:?}",
             t0.elapsed()
         );
+    }
+
+    /// On a slow line the right address must not be given up for a dead one
+    #[tokio::test]
+    async fn a_slow_handshake_is_not_abandoned() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let good = listener.local_addr().unwrap();
+        let shake = |tcp: TcpStream| async move {
+            tokio::time::sleep(HANDSHAKE_HEAD_START * 2).await;
+            drop(tcp);
+            Ok(())
+        };
+        let ((), peer) = connect_verified("127.0.0.1", good.port(), &["127.0.0.1:9".into()], shake)
+            .await
+            .unwrap();
+        assert_eq!(peer, good);
     }
 
     #[tokio::test]

@@ -16,6 +16,9 @@ const MAX_HTTP: usize = 64 * 1024;
 const HTTP_TIMEOUT: Duration = Duration::from_secs(4);
 /// Mappings are renewed at half the lease
 pub const LEASE: Duration = Duration::from_secs(3600);
+/// How often mappings are asked for again: a router that restarted has lost
+/// them, and its internet address may have changed
+pub const RENEW: Duration = Duration::from_secs(600);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Proto {
@@ -190,13 +193,39 @@ pub async fn renew(outcome: &Outcome, required: usize) -> Result<Outcome> {
         .iter()
         .map(|m| (m.proto, m.internal))
         .collect();
-    let o = match &outcome.method {
-        Method::Pcp { gateway, nonce } => pcp_open(*gateway, *nonce, &ports, required).await,
-        Method::NatPmp { gateway } => natpmp_open(*gateway, &ports, required).await,
-        Method::Upnp { .. } => upnp_open(&ports, required).await,
-    }?;
+    let o = open_again(&outcome.method, &ports, required).await?;
     note(&o, false);
     Ok(o)
+}
+
+/// Opens `ports` in place of the ones `outcome` has. Ports in both stay open
+/// throughout, so connections through them go on; the others are closed.
+pub async fn change(outcome: &Outcome, ports: &[(Proto, u16)], required: usize) -> Result<Outcome> {
+    let o = open_again(&outcome.method, ports, required).await?;
+    close_on_router(&replaced(outcome, &o)).await;
+    note(outcome, true);
+    note(&o, false);
+    Ok(o)
+}
+
+async fn open_again(method: &Method, ports: &[(Proto, u16)], required: usize) -> Result<Outcome> {
+    match method {
+        Method::Pcp { gateway, nonce } => pcp_open(*gateway, *nonce, ports, required).await,
+        Method::NatPmp { gateway } => natpmp_open(*gateway, ports, required).await,
+        Method::Upnp { .. } => upnp_open(ports, required).await,
+    }
+}
+
+/// What `old` has open that `new` neither needs nor took over
+fn replaced(old: &Outcome, new: &Outcome) -> Outcome {
+    let kept = |m: &Mapping| {
+        new.mappings
+            .iter()
+            .any(|n| n.proto == m.proto && (n.internal == m.internal || n.external == m.external))
+    };
+    let mut gone = old.clone();
+    gone.mappings.retain(|m| !kept(m));
+    gone
 }
 
 pub async fn close(outcome: &Outcome) {
@@ -346,7 +375,11 @@ async fn pcp_open(
 
 async fn natpmp_request(gateway: Ipv4Addr, req: &[u8], expect: usize) -> Result<Vec<u8>> {
     let sock = UdpSocket::bind("0.0.0.0:0").await?;
-    sock.connect((gateway, NATPMP_PORT)).await?;
+    #[cfg(not(test))]
+    let port = NATPMP_PORT;
+    #[cfg(test)]
+    let port = tests::ROUTER_PORT.load(std::sync::atomic::Ordering::Relaxed);
+    sock.connect((gateway, port)).await?;
     let mut buf = [0u8; 64];
     // RFC 6886 retransmits from 250 ms, doubling, and two tries keep a silent router cheap
     for wait in [250u64, 500] {
@@ -706,10 +739,64 @@ pub fn default_gateway() -> Option<Ipv4Addr> {
 mod tests {
     use super::*;
 
+    /// `RECORD` is shared, so tests that open or close mappings take turns
+    static TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    /// Where the fake NAT-PMP router listens
+    pub static ROUTER_PORT: std::sync::atomic::AtomicU16 =
+        std::sync::atomic::AtomicU16::new(NATPMP_PORT);
+
+    /// The WireGuard port moved (Tailscale held 41641): the new one opens, the
+    /// old one closes, and the server's own ports are never closed
+    #[tokio::test]
+    async fn a_changed_port_replaces_the_old_one() {
+        let _turn = TURN.lock().await;
+        let router = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        ROUTER_PORT.store(
+            router.local_addr().unwrap().port(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        // (internal port, lease) of each mapping request
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let serve = tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            while let Ok((_, from)) = router.recv_from(&mut buf).await {
+                let mut resp = vec![0, buf[1] | 0x80, 0, 0, 0, 0, 0, 0];
+                if buf[1] == 0 {
+                    resp.extend_from_slice(&[203, 0, 113, 9]);
+                } else {
+                    let lease = u32::from_be_bytes(buf[8..12].try_into().unwrap());
+                    let internal = u16::from_be_bytes([buf[4], buf[5]]);
+                    seen.lock().unwrap().push((internal, lease));
+                    resp.extend_from_slice(&buf[4..12]);
+                }
+                let _ = router.send_to(&resp, from).await;
+            }
+        });
+        let ports = |wg| [(Proto::Tcp, 443), (Proto::Udp, 3478), (Proto::Udp, wg)];
+        let method = Method::NatPmp {
+            gateway: Ipv4Addr::LOCALHOST,
+        };
+        let old = open_again(&method, &ports(41641), 3).await.unwrap();
+        asked.lock().unwrap().clear();
+
+        let new = change(&old, &ports(65058), 3).await.unwrap();
+        assert_eq!(new.external(Proto::Udp, 65058), Some(65058));
+        assert_eq!(new.external(Proto::Udp, 41641), None);
+        let lease = LEASE.as_secs() as u32;
+        assert_eq!(
+            *asked.lock().unwrap(),
+            [(443, lease), (3478, lease), (65058, lease), (41641, 0)]
+        );
+        serve.abort();
+    }
+
     /// Mappings a killed daemon left on a (fake) UPnP router are deleted at
     /// the next start, and a clean close leaves nothing recorded
     #[tokio::test]
     async fn stale_mappings_are_removed_at_start() {
+        let _turn = TURN.lock().await;
         let router = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let control = format!(
             "http://127.0.0.1:{}/ctl",

@@ -67,6 +67,7 @@ fn real_peer(peer: PeerAddr, headers: &HeaderMap) -> PeerAddr {
         Some(ip) => PeerAddr(
             std::net::SocketAddr::new(ip.to_canonical(), peer.0.port()),
             peer.1,
+            peer.2,
         ),
         None => peer,
     }
@@ -160,6 +161,8 @@ pub async fn websocket(
     let Some((slot, close)) = WebsocketSlot::take(peer.0.ip()) else {
         return no_store(StatusCode::SERVICE_UNAVAILABLE, "busy");
     };
+    // Counted as a tunnel from here, with that limit and idle time
+    peer.2.release();
     let ws = ws
         .max_message_size(MAX_MESSAGE)
         .max_frame_size(MAX_MESSAGE)
@@ -219,15 +222,23 @@ async fn pump(socket: WebSocket, pipe: DuplexStream) {
     }
 }
 
+type Polls = std::collections::HashMap<String, Arc<PollSession>>;
+
+/// Closes sessions whose device stopped asking
+pub(crate) fn drop_idle_polls(polls: &mut Polls) {
+    polls.retain(|_, s| s.touched.lock().unwrap().elapsed() < POLL_IDLE);
+}
+
 pub async fn poll_open(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<PeerAddr>,
     headers: HeaderMap,
 ) -> Response {
     let peer = real_peer(peer, &headers);
-    let mine = same_network(peer.0.ip());
-    let full = |polls: &mut std::collections::HashMap<String, Arc<PollSession>>| {
-        polls.retain(|_, s| s.touched.lock().unwrap().elapsed() < POLL_IDLE);
+    let from = peer.0.ip();
+    let mine = same_network(from);
+    let full = |polls: &mut Polls| {
+        drop_idle_polls(polls);
         polls.len() >= MAX_POLL_SESSIONS
             || polls
                 .values()
@@ -246,7 +257,7 @@ pub async fn poll_open(
     rand::RngCore::fill_bytes(&mut rand::rngs::OsRng, &mut id);
     let id: String = id.iter().map(|b| format!("{b:02x}")).collect();
     let session = PollSession {
-        ip: peer.0.ip(),
+        ip: from,
         reader: tokio::sync::Mutex::new(reader),
         writer: tokio::sync::Mutex::new(writer),
         touched: Mutex::new(Instant::now()),
@@ -323,6 +334,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_poll_session_nobody_asks_for_is_closed() {
+        let session = |age: Duration| {
+            let (ours, theirs) = tokio::io::duplex(PIPE);
+            let (reader, writer) = tokio::io::split(ours);
+            let s = PollSession {
+                ip: std::net::Ipv4Addr::LOCALHOST.into(),
+                reader: tokio::sync::Mutex::new(reader),
+                writer: tokio::sync::Mutex::new(writer),
+                touched: Mutex::new(Instant::now().checked_sub(age).unwrap()),
+            };
+            (Arc::new(s), theirs)
+        };
+        let (old, _a) = session(POLL_IDLE * 2);
+        let (live, _b) = session(Duration::ZERO);
+        let gone = Arc::downgrade(&old);
+        let mut polls = Polls::from([("old".into(), old), ("live".into(), live)]);
+        drop_idle_polls(&mut polls);
+        assert!(polls.contains_key("live") && polls.len() == 1);
+        assert!(gone.upgrade().is_none(), "its buffers are freed");
+    }
+
+    #[test]
     fn websocket_tunnels_are_capped_per_network() {
         let ip = |i: u16| std::net::IpAddr::from([0x2001, 0xdb8, 0, 7, 0, 0, 0, i]);
         let held: Vec<_> = (0..MAX_WEBSOCKETS_PER_IP)
@@ -384,19 +417,23 @@ mod tests {
     fn the_device_behind_cloudflared_is_trusted_from_loopback_only() {
         let mut h = HeaderMap::new();
         h.insert("cf-connecting-ip", "198.51.100.7".parse().unwrap());
-        let local = PeerAddr("127.0.0.1:5000".parse().unwrap(), false);
+        let local = PeerAddr("127.0.0.1:5000".parse().unwrap(), false, Default::default());
         assert_eq!(real_peer(local, &h).0, "198.51.100.7:5000".parse().unwrap());
         // Anyone else may write the header
-        let remote = PeerAddr("203.0.113.9:5000".parse().unwrap(), true);
+        let remote = PeerAddr(
+            "203.0.113.9:5000".parse().unwrap(),
+            true,
+            Default::default(),
+        );
         assert_eq!(real_peer(remote, &h).0, "203.0.113.9:5000".parse().unwrap());
         // Missing or malformed: the peer as it is
-        let local = PeerAddr("127.0.0.1:5000".parse().unwrap(), false);
+        let local = PeerAddr("127.0.0.1:5000".parse().unwrap(), false, Default::default());
         assert_eq!(
             real_peer(local, &HeaderMap::new()).0.ip(),
             std::net::IpAddr::from([127, 0, 0, 1])
         );
         h.insert("cf-connecting-ip", "nonsense".parse().unwrap());
-        let local = PeerAddr("[::1]:5000".parse().unwrap(), false);
+        let local = PeerAddr("[::1]:5000".parse().unwrap(), false, Default::default());
         assert!(real_peer(local, &h).0.ip().is_loopback());
     }
 }

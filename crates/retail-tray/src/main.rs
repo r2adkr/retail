@@ -1944,6 +1944,16 @@ fn edit_input(input: &mut crate::input::TextInput, event: &KeyEvent, shortcut: b
 }
 
 fn main() {
+    // Before any thread starts
+    #[cfg(target_os = "macos")]
+    // SAFETY: geteuid has no preconditions, and nothing else reads or changes
+    // the environment yet
+    unsafe {
+        if libc::geteuid() == 0 {
+            let path = std::env::var_os("PATH").unwrap_or_default();
+            std::env::set_var("PATH", retail_proto::programs::root_path(&path));
+        }
+    }
     let args: Vec<String> = std::env::args().collect();
     // The daemon, as root, after an update
     #[cfg(target_os = "macos")]

@@ -128,7 +128,7 @@ async fn keep_open(
                 });
                 m.public.send_replace(addr);
                 m.outcome = Some(o);
-                portmap::LEASE / 2
+                portmap::RENEW
             }
             Err(e) => {
                 tracing::info!("router port for direct connections: {e:#}");

@@ -141,6 +141,8 @@ async fn offer(
     .context("no header")??;
     let header: Header = serde_json::from_slice(&line).context("bad header")?;
     let name = safe_name(&header.name).context("no usable file name")?;
+    // Without a tray nobody asks for the list, which is what declines old ones
+    files.offers();
     let mut pending = files.pending.lock().unwrap();
     if pending.len() >= MAX_OFFERS {
         drop(pending);
@@ -210,6 +212,28 @@ pub fn body(conn: TcpStream, size: u64) -> axum::body::Body {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn an_unanswered_offer_is_declined_and_dropped() {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut sender = TcpStream::connect(l.local_addr().unwrap()).await.unwrap();
+        let conn = l.accept().await.unwrap().0;
+        let files = Files::default();
+        files.pending.lock().unwrap().push(Pending {
+            offer: FileOffer {
+                id: 1,
+                from: "pc".into(),
+                name: "a.txt".into(),
+                size: 1,
+            },
+            conn,
+            at: Instant::now().checked_sub(WAIT * 2).unwrap(),
+        });
+        assert!(files.offers().is_empty());
+        let mut got = String::new();
+        sender.read_to_string(&mut got).await.unwrap();
+        assert_eq!(got, "no\n");
+    }
 
     #[test]
     fn names_are_plain() {

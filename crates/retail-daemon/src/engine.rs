@@ -819,7 +819,7 @@ pub struct Engine {
     stun_servers: Mutex<Vec<String>>,
     stun_pending: Mutex<HashMap<stun::TransactionId, Instant>>,
     /// Public endpoints learned via STUN: [IPv4, IPv6]
-    stun_public: Mutex<[Option<SocketAddr>; 2]>,
+    stun_public: Mutex<[Option<(SocketAddr, Instant)>; 2]>,
     /// The UDP socket is IPv6 with IPv4 mapped in (both families usable)
     dual_stack: bool,
     endpoints: watch::Sender<Vec<SocketAddr>>,
@@ -3132,10 +3132,16 @@ impl Engine {
         }
         let family = usize::from(addr.is_ipv6());
         let mut public = self.stun_public.lock().unwrap();
-        if public[family] != Some(addr) {
-            tracing::info!(%addr, "public endpoint discovered via STUN");
-            public[family] = Some(addr);
+        if let Some((cur, at)) = public[family]
+            && at.elapsed() < DISCOVERY_INTERVAL * 2
+            && stun_rank(addr, self.mesh) < stun_rank(cur, self.mesh)
+        {
+            return;
         }
+        if public[family].is_none_or(|(cur, _)| cur != addr) {
+            tracing::info!(%addr, "public endpoint discovered via STUN");
+        }
+        public[family] = Some((addr, Instant::now()));
         drop(public);
         self.publish_endpoints();
     }
@@ -3160,6 +3166,7 @@ impl Engine {
             .unwrap()
             .iter()
             .flatten()
+            .map(|(addr, _)| addr)
             .chain(extra.iter())
             .rev()
         {
@@ -3474,6 +3481,7 @@ fn usable_ip(ip: IpAddr, mesh: Ipv4Net) -> bool {
                 && !ip.is_unspecified()
                 && !ip.is_multicast()
                 && (ip.segments()[0] & 0xffc0) != 0xfe80
+                && !is_tailscale_v6(ip)
         }
     }
 }
@@ -3486,6 +3494,23 @@ fn public_ip(ip: IpAddr, mesh: Ipv4Net) -> bool {
         }
         IpAddr::V6(ip) => usable_ip(IpAddr::V6(ip), mesh) && (ip.segments()[0] & 0xfe00) != 0xfc00,
     }
+}
+
+/// How much a STUN server's answer tells. A server on this network sees this
+/// device's own address, or the router's when reached by its public address;
+/// such answers must not take turns with a real public one.
+fn stun_rank(addr: SocketAddr, mesh: Ipv4Net) -> u8 {
+    match addr.ip() {
+        ip if public_ip(ip, mesh) => 2,
+        IpAddr::V4(ip) if crate::host::is_own(ip) => 0,
+        _ => 1,
+    }
+}
+
+/// Tailscale's IPv6 range (its IPv4 one is the default mesh's): only its own
+/// members reach these, through a tunnel around ours
+pub(crate) fn is_tailscale_v6(ip: std::net::Ipv6Addr) -> bool {
+    ip.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0]
 }
 
 /// Whether an IP packet read from the TUN device is one of the tunnel's own
@@ -3757,6 +3782,16 @@ mod tests {
         let mesh = "10.23.42.0/24".parse().unwrap();
         assert!(usable_ip("2001:db8::10".parse().unwrap(), mesh));
         assert!(usable_ip("fd00::1".parse().unwrap(), mesh));
+        assert!(!usable_ip(
+            "fd7a:115c:a1e0::3635:c97f".parse().unwrap(),
+            mesh
+        ));
+        let rank = |a: &str| stun_rank(a.parse().unwrap(), mesh);
+        assert!(rank("198.51.100.2:9") > rank("192.168.77.1:9"));
+        assert!(
+            rank("192.168.77.1:9") > rank("127.0.0.1:9"),
+            "our own address"
+        );
         assert!(!usable_ip("fe80::1".parse().unwrap(), mesh));
         assert!(!usable_ip("::1".parse().unwrap(), mesh));
         assert!(

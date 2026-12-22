@@ -361,6 +361,7 @@ impl AppState {
             let Ok(nodes) = self.db.all_nodes().await else {
                 continue;
             };
+            self.forget_gone(&nodes.iter().map(|n| n.id).collect());
             let now_expired: std::collections::HashSet<i64> = nodes
                 .iter()
                 .filter(|n| n.expired(now))
@@ -389,6 +390,19 @@ impl AppState {
                 }
             }
         }
+    }
+
+    /// Drops what is kept per device or address once nothing needs it
+    fn forget_gone(&self, nodes: &std::collections::HashSet<i64>) {
+        crate::tunnel::drop_idle_polls(&mut self.polls.lock().unwrap());
+        self.pacers
+            .lock()
+            .unwrap()
+            .retain(|id, _| nodes.contains(id));
+        self.register_attempts
+            .lock()
+            .unwrap()
+            .retain(|_, (_, since)| since.elapsed() < Duration::from_secs(60));
     }
 
     pub(crate) fn is_exit_node(&self, id: i64) -> bool {
@@ -650,6 +664,8 @@ async fn poll(
             return api_error(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
         }
     };
+    // A known device: its connection may stay as long as it likes
+    peer.2.release();
     let configurable_mesh = headers.get(CAPABILITY_HEADER).is_some_and(|h| h == "1");
     if !configurable_mesh && state.db.mesh_cidr() != DEFAULT_CIDR {
         return api_error(StatusCode::UPGRADE_REQUIRED, CLIENT_UPGRADE);
@@ -922,6 +938,10 @@ mod tests {
         assert!(!state.set_online(7, 1), "a second connection is no news");
         assert!(!state.set_online(7, -1));
         assert!(state.set_online(7, -1));
+        // A removed device leaves nothing behind
+        state.paced(8, 0);
+        state.forget_gone(&[7].into());
+        assert!(!state.pacers.lock().unwrap().contains_key(&8));
         for _ in 0..ENDPOINTS_BURST {
             assert!(state.pace_due(7, 1) <= tokio::time::Instant::now());
             state.paced(7, 1);

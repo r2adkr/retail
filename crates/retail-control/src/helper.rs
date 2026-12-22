@@ -19,10 +19,10 @@ use std::time::Duration;
 
 use anyhow::{Context, Result};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
+use crate::slots::Slot;
 use crate::tls::BoxIo;
 
 /// SNI of the server's own connections to its helper
@@ -38,6 +38,11 @@ const MAX_PENDING_PER_IP: usize = 16;
 /// per address keeps one source from crowding out the server's own links.
 const MAX_UNAUTHENTICATED_LINKS_PER_IP: usize = 8;
 const MAX_UNAUTHENTICATED_LINKS: usize = 1024;
+/// Client connections per source address and in all. The helper cannot tell
+/// devices from strangers, so these leave room for a whole office. Each takes
+/// two open files, one of them towards the server.
+const MAX_CLIENTS_PER_IP: usize = 256;
+const MAX_CLIENTS: usize = 2048;
 
 pub struct HelperConfig {
     pub data_dir: PathBuf,
@@ -117,9 +122,11 @@ impl Helper {
             .with_context(|| format!("binding udp/{}", cfg.stun_listen))?;
         let shared = Arc::new(Shared::default());
         let acceptor = tokio_rustls::TlsAcceptor::from(tls);
+        let slots = crate::slots::Slots::new(MAX_CLIENTS_PER_IP, MAX_CLIENTS);
         let mut tasks = Vec::new();
         for l in listeners {
             let (shared, acceptor, secret) = (shared.clone(), acceptor.clone(), secret.clone());
+            let slots = slots.clone();
             tasks.push(tokio::spawn(async move {
                 loop {
                     let Ok((tcp, peer)) = l.accept().await else {
@@ -128,10 +135,13 @@ impl Helper {
                     };
                     let _ = tcp.set_nodelay(true);
                     retail_proto::relay::tune(&tcp);
+                    crate::net::keepalive(&tcp, Duration::from_secs(60));
                     let (shared, acceptor, secret) =
                         (shared.clone(), acceptor.clone(), secret.clone());
+                    let (io, counted) = slots.guard(Box::new(tcp), peer.ip());
                     tokio::spawn(async move {
-                        if let Err(e) = handle(tcp, peer, &shared, &acceptor, &secret).await {
+                        if let Err(e) = handle(io, counted, peer, &shared, &acceptor, &secret).await
+                        {
                             tracing::debug!(%peer, "helper: {e:#}");
                         }
                     });
@@ -201,7 +211,8 @@ fn load_secret(path: &std::path::Path) -> Result<String> {
 }
 
 async fn handle(
-    mut tcp: TcpStream,
+    mut tcp: BoxIo,
+    counted: Slot,
     peer: SocketAddr,
     shared: &Shared,
     acceptor: &tokio_rustls::TlsAcceptor,
@@ -214,7 +225,7 @@ async fn handle(
         .as_deref()
         .and_then(crate::reality::parse_client_hello)
         .and_then(|h| h.server_name);
-    let io = crate::tls::Prefixed::new(prefix, Box::new(tcp));
+    let io = crate::tls::Prefixed::new(prefix, tcp);
     if sni.as_deref() == Some(LINK_NAME) {
         // The link name is public, so until the secret is shown this is anyone:
         // bound how many may wait and for how long
@@ -225,7 +236,7 @@ async fn handle(
                 .await
                 .context("link handshake timed out")??,
         );
-        return link(tls, shared, secret, slot).await;
+        return link(tls, shared, secret, slot, &counted).await;
     }
     // Anyone else is a client of the server
     let Some(announce) = shared.link.lock().unwrap().clone() else {
@@ -255,7 +266,13 @@ async fn handle(
     Ok(())
 }
 
-async fn link<S>(tls: S, shared: &Shared, secret: &str, slot: LinkSlot<'_>) -> Result<()>
+async fn link<S>(
+    tls: S,
+    shared: &Shared,
+    secret: &str,
+    slot: LinkSlot<'_>,
+    counted: &Slot,
+) -> Result<()>
 where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin + 'static,
 {
@@ -270,6 +287,7 @@ where
         anyhow::bail!("wrong helper secret");
     }
     drop(slot);
+    counted.release();
     match kind {
         "WORK" => {
             let id: u64 = words
@@ -334,6 +352,7 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio::net::TcpStream;
 
     #[test]
     fn unauthenticated_links_are_capped_per_address() {
@@ -389,7 +408,17 @@ mod tests {
             clients.push(c);
             let (tcp, peer) = l.accept().await.unwrap();
             let (shared, acceptor) = (shared.clone(), acceptor.clone());
-            tokio::spawn(async move { handle(tcp, peer, &shared, &acceptor, "s").await });
+            tokio::spawn(async move {
+                handle(
+                    Box::new(tcp),
+                    Slot::default(),
+                    peer,
+                    &shared,
+                    &acceptor,
+                    "s",
+                )
+                .await
+            });
         }
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_eq!(shared.pending.lock().unwrap().len(), MAX_PENDING_PER_IP);

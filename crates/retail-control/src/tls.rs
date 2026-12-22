@@ -17,6 +17,8 @@ use tokio::sync::mpsc;
 use tokio_rustls::TlsAcceptor;
 use tokio_rustls::server::TlsStream;
 
+use crate::slots::Slot;
+
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Creates the certificate on first use. Also returns the SHA-256 of its
@@ -106,6 +108,9 @@ type Handshake = std::pin::Pin<Box<dyn std::future::Future<Output = Result<Optio
 
 /// Concurrent unauthenticated connections spliced to the camouflage site
 const MAX_CAMOUFLAGE: usize = 64;
+/// Connections that have not shown a device token, per client address and in all
+const MAX_UNKNOWN_PER_IP: usize = 64;
+const MAX_UNKNOWN: usize = 1024;
 const MAX_HELLO: usize = 16 * 1024;
 
 /// TLS, or plain HTTP, which the router limits to the tunnel endpoints.
@@ -186,6 +191,7 @@ impl TlsListener {
         let acceptor = TlsAcceptor::from(config);
         let replay = Arc::new(crate::reality::ReplayGuard::default());
         let camouflage = Arc::new(tokio::sync::Semaphore::new(MAX_CAMOUFLAGE));
+        let slots = crate::slots::Slots::new(MAX_UNKNOWN_PER_IP, MAX_UNKNOWN);
         let (raw_tx, mut raw_rx) = mpsc::channel::<(BoxIo, SocketAddr)>(64);
         let (tx, rx) = mpsc::channel(64);
         let mut tasks = Vec::new();
@@ -197,6 +203,7 @@ impl TlsListener {
                         Ok((stream, peer)) => {
                             let _ = stream.set_nodelay(true);
                             retail_proto::relay::tune(&stream);
+                            crate::net::keepalive(&stream, Duration::from_secs(60));
                             if raw_tx
                                 .send((Box::new(retail_proto::relay::paced(stream)), peer))
                                 .await
@@ -215,6 +222,7 @@ impl TlsListener {
         }
         tasks.push(tokio::spawn(async move {
             while let Some((stream, peer)) = raw_rx.recv().await {
+                let (stream, slot) = slots.guard(stream, peer.ip());
                 let (acceptor, tx) = (acceptor.clone(), tx.clone());
                 let (reality, replay, camouflage) =
                     (reality.clone(), replay.clone(), camouflage.clone());
@@ -267,6 +275,7 @@ impl TlsListener {
                                     ConnInfo {
                                         addr: canonical(peer),
                                         secure,
+                                        slot,
                                     },
                                 ))
                                 .await;
@@ -283,6 +292,7 @@ impl TlsListener {
             local: ConnInfo {
                 addr: local,
                 secure: true,
+                slot: Default::default(),
             },
             inject: raw_tx,
             tasks,
@@ -441,28 +451,30 @@ impl axum::serve::Listener for TlsListener {
     }
 
     fn local_addr(&self) -> std::io::Result<Self::Addr> {
-        Ok(self.local)
+        Ok(self.local.clone())
     }
 }
 
 /// Canonical client address, and whether the connection is encrypted
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct ConnInfo {
     pub addr: SocketAddr,
     pub secure: bool,
+    pub slot: Slot,
 }
 
 /// Client address for registration throttling, and whether the connection
-/// may use more than the tunnel endpoints
-#[derive(Clone, Copy, Debug)]
-pub struct PeerAddr(pub SocketAddr, pub bool);
+/// may use more than the tunnel endpoints. The slot is released once the
+/// client is known.
+#[derive(Clone, Debug)]
+pub struct PeerAddr(pub SocketAddr, pub bool, pub Slot);
 
 impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, TlsListener>>
     for PeerAddr
 {
     fn connect_info(stream: axum::serve::IncomingStream<'_, TlsListener>) -> Self {
         let info = stream.remote_addr();
-        PeerAddr(info.addr, info.secure)
+        PeerAddr(info.addr, info.secure, info.slot.clone())
     }
 }
 
@@ -471,7 +483,7 @@ impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, TcpL
     for PeerAddr
 {
     fn connect_info(stream: axum::serve::IncomingStream<'_, TcpListener>) -> Self {
-        PeerAddr(canonical(*stream.remote_addr()), true)
+        PeerAddr(canonical(*stream.remote_addr()), true, Slot::default())
     }
 }
 /// IPv4 clients of a dual-stack listener appear as ::ffff:a.b.c.d

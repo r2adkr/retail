@@ -177,6 +177,9 @@ pub struct Host {
     /// Public WireGuard endpoint as mapped on the router, offered as a candidate
     /// because this device's own STUN only sees loopback or the LAN
     pub public_wg: tokio::sync::watch::Sender<Option<SocketAddr>>,
+    /// The port this device's WireGuard listens on, which the router must send
+    /// to: not the configured one when another program (Tailscale) holds that
+    pub wg_port: tokio::sync::watch::Sender<u16>,
     /// A network is hosted here now
     pub hosting: tokio::sync::watch::Sender<bool>,
     /// This device's mesh address, when it is a member of the network
@@ -184,12 +187,13 @@ pub struct Host {
 }
 
 impl Host {
-    pub fn new(state_dir: &std::path::Path) -> Self {
+    pub fn new(state_dir: &std::path::Path, wg_port: u16) -> Self {
         Host {
             dir: state_dir.join("server"),
             running: tokio::sync::Mutex::default(),
             last_error: Mutex::default(),
             public_wg: tokio::sync::watch::channel(None).0,
+            wg_port: tokio::sync::watch::channel(wg_port).0,
             hosting: tokio::sync::watch::channel(false).0,
             mesh_ip: Mutex::default(),
         }
@@ -209,7 +213,7 @@ impl Host {
         Ok(())
     }
 
-    pub async fn resume(&self, wg_port: u16) {
+    pub async fn resume(&self) {
         let c = self.config();
         if c.enabled {
             let req = ServerStartRequest {
@@ -222,14 +226,14 @@ impl Host {
                 helper: None,
                 tunnel: None,
             };
-            if let Err(e) = self.start(&req, wg_port).await {
+            if let Err(e) = self.start(&req).await {
                 tracing::error!("could not resume the server: {e:#}");
                 *self.last_error.lock().unwrap() = Some(format!("{e:#}"));
             }
         }
     }
 
-    pub async fn start(&self, req: &ServerStartRequest, wg_port: u16) -> Result<()> {
+    pub async fn start(&self, req: &ServerStartRequest) -> Result<()> {
         let mut running = self.running.lock().await;
         if running.is_some() {
             return Ok(());
@@ -284,6 +288,15 @@ impl Host {
             None => None,
         };
         let any = |p: u16| SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, p));
+        // Devices learn the port from the server, so another one does as well
+        let stun_port = if retail_control::udp_port_free(DEFAULT_STUN_PORT) {
+            DEFAULT_STUN_PORT
+        } else {
+            tracing::warn!(
+                "udp/{DEFAULT_STUN_PORT} is taken by another program; using a random port for STUN"
+            );
+            0
+        };
         let alt_port = (!req.insecure_http).then(|| {
             saved
                 .alt_port
@@ -299,7 +312,7 @@ impl Host {
             data_dir: self.dir.clone(),
             listen: SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port)),
             extra_listen,
-            stun_listen: SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, DEFAULT_STUN_PORT)),
+            stun_listen: any(stun_port),
             stun_advertise: Vec::new(),
             tls,
             reality: reality.as_ref().and_then(HostReality::server_config),
@@ -338,16 +351,17 @@ impl Host {
             let mut ports = vec![
                 (Proto::Tcp, server.port()),
                 (Proto::Udp, server.stun_port()),
-                (Proto::Udp, wg_port),
+                (Proto::Udp, *self.wg_port.borrow()),
             ];
             ports.extend(server.extra_ports().iter().map(|p| (Proto::Tcp, *p)));
-            let public_wg = self.public_wg.clone();
+            let (wg_port, public_wg) = (self.wg_port.subscribe(), self.public_wg.clone());
             tokio::spawn(keep_ports_open(
                 ports,
                 alt_port,
                 reach.clone(),
                 mapped.clone(),
                 stun.clone(),
+                wg_port,
                 public_wg,
             ))
         });
@@ -1111,20 +1125,23 @@ fn public_addrs(
 }
 
 async fn keep_ports_open(
-    ports: Vec<(Proto, u16)>,
+    mut ports: Vec<(Proto, u16)>,
     alt_port: Option<u16>,
     reach: Arc<Mutex<Reach>>,
     mapped: Arc<Mutex<Option<portmap::Outcome>>>,
     stun_servers: Stun,
+    mut wg_port: tokio::sync::watch::Receiver<u16>,
     public_wg: tokio::sync::watch::Sender<Option<SocketAddr>>,
 ) {
     loop {
         let previous = mapped.lock().unwrap().clone();
+        ports[2].1 = *wg_port.borrow_and_update();
         let result = match &previous {
-            Some(o) => portmap::renew(o, REQUIRED_PORTS).await,
+            // All of them, so one the router refused before gets another try
+            Some(o) => portmap::change(o, &ports, REQUIRED_PORTS).await,
             None => portmap::open(&ports, REQUIRED_PORTS).await,
         };
-        match result {
+        let wait = match result {
             Ok(o) => {
                 let tcp = o.external(Proto::Tcp, ports[0].1);
                 let alt = alt_port.and_then(|p| o.external(Proto::Tcp, p));
@@ -1173,8 +1190,7 @@ async fn keep_ports_open(
                     .filter(|ip| !portmap::is_private(*ip))
                     .zip(now.wg);
                 public_wg.send_replace(wg.map(|(ip, port)| SocketAddr::new(ip, port)));
-                tokio::time::sleep(portmap::LEASE / 2).await;
-                continue;
+                portmap::RENEW
             }
             Err(e) => {
                 tracing::info!("router port forwarding: {e:#}");
@@ -1199,9 +1215,13 @@ async fn keep_ports_open(
                     ..Reach::default()
                 };
                 *reach.lock().unwrap() = failed;
+                Duration::from_secs(60)
             }
+        };
+        tokio::select! {
+            () = tokio::time::sleep(wait) => {}
+            r = wg_port.changed() => if r.is_err() { return },
         }
-        tokio::time::sleep(Duration::from_secs(60)).await;
     }
 }
 
@@ -1254,7 +1274,10 @@ pub fn lan_ips() -> Vec<IpAddr> {
                 !v4.is_loopback() && !v4.is_link_local() && !retail_proto::in_mesh(*v4)
             }
             IpAddr::V6(v6) => {
-                !v6.is_loopback() && (v6.segments()[0] & 0xffc0) != 0xfe80 && !v6.is_unspecified()
+                !v6.is_loopback()
+                    && (v6.segments()[0] & 0xffc0) != 0xfe80
+                    && !v6.is_unspecified()
+                    && !crate::engine::is_tailscale_v6(*v6)
             }
         })
         .collect();
