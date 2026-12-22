@@ -1,3 +1,5 @@
+#[cfg(target_os = "macos")]
+mod apple_udp;
 mod backend;
 mod backup;
 mod cloudflared;
@@ -30,6 +32,7 @@ mod portmap;
 mod proxy;
 mod reality;
 mod releases;
+mod roam;
 mod service;
 mod shaper;
 mod sspi;
@@ -175,7 +178,10 @@ async fn run() -> Result<()> {
         state::secure_dir(&state_dir);
     }
     #[cfg(target_os = "macos")]
-    service::leave_shared_folder();
+    {
+        service::leave_shared_folder();
+        service::update_job();
+    }
 
     let backend = Arc::new(backend::Backend::new(backend::Options {
         state_dir: state_dir.clone(),

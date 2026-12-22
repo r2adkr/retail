@@ -243,7 +243,12 @@ fn server_checks(out: &mut Vec<Check>, server: Option<&ServerStatus>) {
         return;
     };
     match &s.public {
-        Some(p) => out.push(check(Level::Ok, format!("server: reachable at {p}"), None)),
+        // Whether it answers can only be tried from another network
+        Some(p) => out.push(check(
+            Level::Ok,
+            format!("server: public address {p}"),
+            None,
+        )),
         None => out.push(check(
             Level::Warn,
             "server: no public address known",

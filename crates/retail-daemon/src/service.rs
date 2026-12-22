@@ -583,9 +583,11 @@ pub fn unregister() {
 #[cfg(target_os = "macos")]
 const PLIST: &str = "/Library/LaunchDaemons/dev.retail.retaild.plist";
 
+/// Interactive: without it launchd throttles the job's CPU time and delays
+/// its timers as background work, which shows as latency in the tunnel
 #[cfg(target_os = "macos")]
-pub fn register(daemon: &Path) -> Result<()> {
-    let plist = format!(
+fn plist(daemon: &Path) -> String {
+    format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
@@ -594,11 +596,34 @@ pub fn register(daemon: &Path) -> Result<()> {
 <key>RunAtLoad</key><true/>
 <key>KeepAlive</key><true/>
 <key>AbandonProcessGroup</key><true/>
+<key>ProcessType</key><string>Interactive</string>
 </dict></plist>
 "#,
         daemon.display()
-    );
-    std::fs::write(PLIST, plist).context("writing the launchd job")?;
+    )
+}
+
+/// An update replaces the programs but not the job: rewrites one from before
+/// 1.2.3, which launchd reads at the next boot
+#[cfg(target_os = "macos")]
+pub fn update_job() {
+    let Ok(me) = std::env::current_exe() else {
+        return;
+    };
+    let ours = |p: &str| p.contains(&format!("<string>{}</string>", me.display()));
+    match std::fs::read_to_string(PLIST) {
+        Ok(p) if ours(&p) && !p.contains("ProcessType") => {}
+        _ => return,
+    }
+    match std::fs::write(PLIST, plist(&me)) {
+        Ok(()) => tracing::info!("launchd job updated, in effect from the next boot"),
+        Err(e) => tracing::warn!("updating the launchd job: {e}"),
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn register(daemon: &Path) -> Result<()> {
+    std::fs::write(PLIST, plist(daemon)).context("writing the launchd job")?;
     let _ = run_quiet("launchctl", &["bootout", "system", PLIST]);
     // bootout returns before the job is gone, and bootstrap fails ("5:
     // Input/output error") until it is

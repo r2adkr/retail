@@ -906,6 +906,12 @@ impl Backend {
         );
         self.spawn(
             &mut tasks,
+            "network",
+            engine.clone().watch_network(),
+            stop.subscribe(),
+        );
+        self.spawn(
+            &mut tasks,
             "magicdns",
             engine.clone().dns_loop(),
             stop.subscribe(),

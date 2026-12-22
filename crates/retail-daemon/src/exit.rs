@@ -83,6 +83,31 @@ pub fn bypass(sock: socket2::SockRef<'_>, prefer_ipv6: bool) -> io::Result<()> {
     }
 }
 
+/// While an exit node is in use: pins the bypass to the interface the default
+/// route uses now (Wi-Fi instead of the cable, say). Returns whether it moved.
+#[cfg(target_os = "macos")]
+pub fn follow_uplink() -> bool {
+    let now = (
+        BYPASS_V4.load(Ordering::Relaxed),
+        BYPASS_V6.load(Ordering::Relaxed),
+    );
+    if now == (0, 0) {
+        return false;
+    }
+    let uplink = |family| macos::default_interface(family).ok().flatten();
+    let next = (
+        uplink("-inet").unwrap_or_default(),
+        uplink("-inet6").unwrap_or_default(),
+    );
+    // No network yet: the next change brings another look
+    if next == (0, 0) || next == now {
+        return false;
+    }
+    BYPASS_V4.store(next.0, Ordering::Relaxed);
+    BYPASS_V6.store(next.1, Ordering::Relaxed);
+    true
+}
+
 fn run(program: &str, args: &[&str]) -> Result<()> {
     let out = Command::new(program)
         .args(args)

@@ -1133,6 +1133,7 @@ async fn keep_ports_open(
     mut wg_port: tokio::sync::watch::Receiver<u16>,
     public_wg: tokio::sync::watch::Sender<Option<SocketAddr>>,
 ) {
+    let mut network = crate::roam::changes();
     loop {
         let previous = mapped.lock().unwrap().clone();
         ports[2].1 = *wg_port.borrow_and_update();
@@ -1220,6 +1221,7 @@ async fn keep_ports_open(
         };
         tokio::select! {
             () = tokio::time::sleep(wait) => {}
+            Ok(()) = network.changed() => {}
             r = wg_port.changed() => if r.is_err() { return },
         }
     }

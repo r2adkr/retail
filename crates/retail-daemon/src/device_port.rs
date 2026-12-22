@@ -14,6 +14,8 @@ use crate::portmap::{self, Proto};
 
 /// A router that refused is asked again this often
 const RETRY: Duration = Duration::from_secs(300);
+/// The first time after a mapping could not be renewed
+const RETRY_LOST: Duration = Duration::from_secs(5);
 
 pub struct DevicePort {
     wanted: watch::Sender<bool>,
@@ -98,6 +100,7 @@ async fn keep_open(
         state,
         public,
     };
+    let mut network = crate::roam::changes();
     loop {
         if !*wanted.borrow_and_update() || *hosting.borrow_and_update() {
             m.clear();
@@ -132,14 +135,16 @@ async fn keep_open(
             }
             Err(e) => {
                 tracing::info!("router port for direct connections: {e:#}");
-                m.outcome = None;
+                // It may have been another network's router: ask this one soon
+                let had = m.outcome.take().is_some();
                 *m.state.lock().unwrap() = Some(PortState::Unavailable { port });
                 m.public.send_replace(None);
-                RETRY
+                if had { RETRY_LOST } else { RETRY }
             }
         };
         tokio::select! {
             _ = tokio::time::sleep(wait) => {}
+            Ok(()) = network.changed() => {}
             r = wanted.changed() => if r.is_err() { return },
             r = hosting.changed() => if r.is_err() { return },
         }

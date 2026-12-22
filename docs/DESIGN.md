@@ -58,8 +58,9 @@ retail (CLI, tray) ──HTTP 127.0.0.1:41112──► retaild ──HTTPS/WSS (
 
 - One UDP socket (41641 by default) carries all peer traffic and STUN.
 - **Batched I/O** cuts system calls per packet.
-  - TUN reads: on Linux the `IFF_VNET_HDR` offload reads TSO superpackets (up to 64 KB) at once and splits them at the MTU. If the next superpacket is already waiting, it goes into the same job without waiting (up to 128 packets per job). Every hand-off between stages wakes a thread, so bigger jobs mean less CPU per GB.
-  - UDP sends: encrypted packets of the same size to the same peer go out in one GSO send (quinn-udp: Linux UDP_SEGMENT, Windows USO, macOS sendmsg_x).
+  - TUN reads: on Linux the `IFF_VNET_HDR` offload reads TSO superpackets (up to 64 KB) at once and splits them at the MTU. If the next superpacket is already waiting, it goes into the same job without waiting (up to 128 packets per job). Every hand-off between stages wakes a thread, so bigger jobs mean less CPU per GB. macOS and Windows read one packet per call, and take the packets already waiting into the same job.
+  - UDP sends: encrypted packets of the same size to the same peer go out in one GSO send (quinn-udp: Linux UDP_SEGMENT) or, on macOS, one `sendmsg_x` call (`apple_udp.rs`). That and `recvmsg_x` are not public APIs, so a batch is tried on loopback at start, and datagrams go one at a time where it fails. Windows sends one at a time: USO is left to the network driver, some of which lose such datagrams silently.
+  - A full network card queue (`ENOBUFS` on macOS and Windows) is retried for up to 5 ms per job before the packets are dropped.
   - UDP receives: `recvmmsg` and UDP GRO take many datagrams at once. The GRO batches of one receive go to a single decryption job, up to 128 datagrams (−20% context switches, −11% CPU per GB).
   - TUN writes: decrypted TCP segments are merged again with GRO before writing (Linux).
 - When the send buffer is full, packets wait instead of being dropped (backpressure). The TUN queue paces TCP, and retransmits disappear.
@@ -233,6 +234,8 @@ Listens on `127.0.0.1:41180`, and also on this device's mesh address `:41180` on
 - On SIGTERM/Ctrl-C the session is cleaned up (TUN released) before exiting. After a restart it reconnects on its own according to `want_running`.
 - Endpoints silent for 20 seconds are dropped and all candidates are tried again. While data is being sent, the relay takes over after 3 seconds (6.1).
 - The control connection pings every 10 seconds and reconnects after 30 seconds without an answer.
+- **Sleep and network changes** (`roam.rs`): every 2 seconds the daemon compares the wall clock and its local addresses with the last look. After a gap or a change it asks STUN again, gives the control connection 4 seconds to answer (or ends the wait before a reconnect), renews the router's port mapping, and sends every connected peer a handshake on all paths, up to 5 times until it is heard. The handshake tells the peer the new address and replaces a session the peer let expire. On macOS an exit node's bypass also follows the default route to its new interface. Linux needs nothing (it uses a mark); Windows keeps the first interface until the exit node is chosen again.
+- A UDP socket that only returns errors is retried slowly and, after 5 seconds, replaced by restarting the session.
 
 ## 10. Server (hosting)
 
@@ -301,6 +304,15 @@ What gets it there:
 The largest remaining cost is encryption (ChaCha20-Poly1305, about 25%), which the WireGuard specification fixes.
 
 **The tunnel MTU stays at 1280.** Against 1420 it costs only 1–2% throughput (most of the cost is per byte), while 1420 lets large packets vanish silently on networks with a smaller path MTU (PPPoE, mobile, tunnels over IPv6), which would need path MTU discovery per device pair.
+
+On macOS, two engines in one process over loopback UDP, with socket pairs as TUN devices (`cargo test --release -p retail-daemon sim::bench -- --ignored --nocapture`, Mac mini M6):
+
+| | Throughput | CPU per packet | Round trip (median) |
+|---|---|---|---|
+| 1.2.2, one packet per call | 1,415 Mbit/s | 29.4 µs | 48.7 µs |
+| Batched | 3,700 Mbit/s | 13.6 µs | 45 µs |
+
+CPU covers both ends and the benchmark itself. A second crypto worker added 8–10% CPU and no throughput, so the default stays 1.
 
 ### Parallel encryption
 

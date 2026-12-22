@@ -29,6 +29,8 @@ use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, watch};
 use tun_rs::AsyncDevice;
 
+use crate::roam::{Fault, Faults};
+
 const KEEPALIVE_SECS: u16 = 25;
 /// After this long without an authenticated packet we stop trusting the
 /// learned endpoint and spray all candidates again.
@@ -149,7 +151,12 @@ const SMALL_DATAGRAM: usize = retail_proto::relay::SMALL_FRAME - 64;
 /// so a stalled relay delays direct traffic to other peers by at most this
 /// much per job.
 const RELAY_JOB_WAIT: Duration = Duration::from_millis(2);
+/// Most time udp-send waits per job for a full network card queue
+const QUEUE_WAIT: Duration = Duration::from_millis(5);
 const MAX_PACKET: usize = 65536;
+/// Handshakes to a silent peer after sleep or a new network, one per
+/// `roam::LOOK`: Wi-Fi can take some seconds to carry packets again
+const GREET_TRIES: u32 = 5;
 /// Handshake initiations per second that get a Diffie-Hellman without proof
 /// of their source address; past it senders must first echo a cookie
 const HANDSHAKE_RATE_LIMIT: u64 = 100;
@@ -623,12 +630,19 @@ struct BufferPlan {
 }
 
 impl BufferPlan {
+    /// Receive buffers besides the slots. Where each holds one datagram (no
+    /// GRO), a job can still take everything one receive returned.
+    fn spare(self, slot_len: usize) -> usize {
+        let per_job = if slot_len > PKT_BUF { 1 } else { self.rx_slots };
+        self.workers * (self.depth + 1) * per_job
+    }
+
     /// Bytes of buffers this plan allocates (`slot_len`: bytes per receive slot)
     fn bytes(self, slot_len: usize) -> u64 {
         let tx_job = TUN_BATCH * PKT_BUF + TUN_BATCH * (TUN_MTU as usize + crate::crypto::OVERHEAD);
         let rx_batch = RX_BATCH * PKT_BUF;
         let jobs = self.workers * self.depth;
-        let spare = self.workers * (self.depth + 1);
+        let spare = self.spare(slot_len);
         (jobs * (tx_job + rx_batch) + (spare + self.rx_slots) * slot_len) as u64
     }
 }
@@ -853,6 +867,8 @@ pub struct Engine {
     server_fronts: watch::Sender<Option<Vec<String>>>,
     /// Tells the control loop to reconnect so its socket picks up new routes
     pub control_reset: tokio::sync::Notify,
+    /// Tells it to find out now whether the connection still works
+    pub control_check: tokio::sync::Notify,
     memory_limit_mb: Option<u32>,
     extra_endpoints: Mutex<Vec<SocketAddr>>,
     /// Starts a discovery round now (new STUN servers, new control address)
@@ -896,6 +912,11 @@ impl Engine {
             cfg.ip
         );
         Self::validate_mesh_network(mesh)?;
+        let tun = Self::open_tun(&cfg)?;
+        Self::with_tun(cfg, tun)
+    }
+
+    fn open_tun(cfg: &EngineConfig) -> Result<AsyncDevice> {
         let mut builder = tun_rs::DeviceBuilder::new()
             .ipv4(cfg.ip, cfg.prefix_len, None)
             .mtu(TUN_MTU);
@@ -922,7 +943,11 @@ impl Engine {
             }
             tracing::info!(tso = tun.tcp_gso(), uso = tun.udp_gso(), "TUN offload");
         }
+        Ok(tun)
+    }
 
+    fn with_tun(cfg: EngineConfig, tun: AsyncDevice) -> Result<Self> {
+        let mesh = Ipv4Net::new(cfg.ip, cfg.prefix_len).context("invalid mesh prefix length")?;
         let (std_udp, dual_stack) = match bind_udp(cfg.listen_port) {
             Ok(v) => v,
             Err(e) => {
@@ -936,6 +961,11 @@ impl Engine {
         let udp = UdpSocket::from_std(std_udp)?;
         let udp_state = UdpSocketState::new((&udp).into()).context("configuring UDP socket")?;
         set_socket_buffers(&udp);
+        #[cfg(target_os = "macos")]
+        if crate::apple_udp::works(dual_stack) {
+            // SAFETY: just tried on this system
+            unsafe { udp_state.set_apple_fast_path() };
+        }
         let listen_port = udp.local_addr()?.port();
         tracing::info!(
             ip = %cfg.ip,
@@ -1004,6 +1034,7 @@ impl Engine {
             server_addrs: watch::channel(Vec::new()).0,
             server_fronts: watch::channel(None).0,
             control_reset: tokio::sync::Notify::new(),
+            control_check: tokio::sync::Notify::new(),
             memory_limit_mb: cfg.memory_limit_mb,
             extra_endpoints: Mutex::default(),
             stun_now: tokio::sync::Notify::new(),
@@ -1866,7 +1897,7 @@ impl Engine {
 
         let slots = plan.rx_slots;
         // Enough spare receive buffers to keep every decrypt worker busy
-        let spare_n = k * (depth + 1);
+        let spare_n = plan.spare(slot_len);
         let (spare_tx, spare_rx) = mpsc::channel::<Vec<u8>>(spare_n);
         for _ in 0..spare_n {
             spare_tx
@@ -1947,7 +1978,17 @@ impl Engine {
                     .recv(&mut job.bufs[0])
                     .await
                     .context("reading TUN device")?;
-                1
+                // Packets already waiting go along, so a burst costs one
+                // hand-off per stage and leaves in batches
+                let mut n = 1;
+                while n < TUN_BATCH {
+                    match self.tun.try_recv(&mut job.bufs[n]) {
+                        Ok(len) => job.sizes[n] = len,
+                        Err(_) => break,
+                    }
+                    n += 1;
+                }
+                n
             };
             job.n = if self.upload.on() {
                 self.police(&mut job, n)
@@ -2122,7 +2163,7 @@ impl Engine {
                 match dst {
                     // One relay frame per GSO group when relayed
                     Some(dst) => {
-                        let max = self.udp_state.max_gso_segments();
+                        let max = self.max_segments();
                         for (first, count) in gso_groups(&lens, max, MAX_GSO_BYTES) {
                             let total: usize = lens[first..first + count].iter().sum();
                             let send = TxSend {
@@ -2183,18 +2224,8 @@ impl Engine {
                 let contents = &job.out[send.start..send.start + send.total];
                 match send.dst {
                     Dest::Udp(dst) => {
-                        let transmit = Transmit {
-                            destination: self.wire(dst),
-                            ecn: None,
-                            contents,
-                            segment_size: (send.count > 1).then_some(send.seg),
-                            src_ip: None,
-                        };
                         let r = self
-                            .udp
-                            .async_io(Interest::WRITABLE, || {
-                                self.udp_state.try_send((&self.udp).into(), &transmit)
-                            })
+                            .send_group(self.wire(dst), contents, send.seg, t0 + QUEUE_WAIT)
                             .await;
                         if let Err(e) = r {
                             tracing::trace!(%dst, segments = send.count, "udp send failed: {e}");
@@ -2256,6 +2287,65 @@ impl Engine {
         anyhow::bail!("encrypt stage stopped")
     }
 
+    /// Datagrams per send call
+    fn max_segments(&self) -> usize {
+        // Windows' own segmentation (USO) is left to the network driver, some
+        // of which lose such datagrams without an error
+        if cfg!(windows) {
+            1
+        } else {
+            self.udp_state.max_gso_segments()
+        }
+    }
+
+    /// Sends `data` as datagrams of `seg` bytes. Waits for socket space, and
+    /// until `deadline` for the network card's queue: dropping there would
+    /// make every sender in the tunnel slow down.
+    async fn send_group(
+        &self,
+        to: SocketAddr,
+        data: &[u8],
+        seg: usize,
+        deadline: Instant,
+    ) -> std::io::Result<()> {
+        let mut rest = data;
+        loop {
+            let r = self
+                .udp
+                .async_io(Interest::WRITABLE, || {
+                    self.try_send_group(to, &mut rest, seg)
+                })
+                .await;
+            match r {
+                Err(e) if queue_full(&e) && Instant::now() < deadline => {
+                    tokio::time::sleep(Duration::from_millis(1)).await;
+                }
+                r => return r,
+            }
+        }
+    }
+
+    /// Takes what was sent off the front of `rest`
+    fn try_send_group(&self, to: SocketAddr, rest: &mut &[u8], seg: usize) -> std::io::Result<()> {
+        #[cfg(target_os = "macos")]
+        if self.udp_state.is_apple_fast_path_enabled() {
+            use std::os::fd::AsRawFd;
+            while !rest.is_empty() {
+                let n = crate::apple_udp::send(self.udp.as_raw_fd(), to, rest, seg)?;
+                *rest = &rest[(n * seg).min(rest.len())..];
+            }
+            return Ok(());
+        }
+        let transmit = Transmit {
+            destination: to,
+            ecn: None,
+            contents: rest,
+            segment_size: (rest.len() > seg).then_some(seg),
+            src_ip: None,
+        };
+        self.udp_state.try_send((&self.udp).into(), &transmit)
+    }
+
     /// Deals each GRO train, buffer and all, to the decrypt workers. Filled
     /// slots are swapped for spare ones, so receiving waits only when every
     /// spare slot is in flight.
@@ -2270,6 +2360,7 @@ impl Engine {
         let mut rx: Vec<Vec<u8>> = (0..slots).map(|_| vec![0u8; slot_len]).collect();
         let mut meta = vec![RecvMeta::default(); slots];
         let mut turn = 0usize;
+        let mut faults = Faults::default();
         loop {
             let r = self
                 .udp
@@ -2280,10 +2371,18 @@ impl Engine {
                 })
                 .await;
             let n = match r {
-                Ok(n) => n,
+                Ok(n) => {
+                    faults.clear();
+                    n
+                }
                 // Windows surfaces ICMP port-unreachable as WSAECONNRESET on the next recv
                 Err(e) => {
                     tracing::trace!("udp recv: {e}");
+                    match faults.add(&e, Instant::now()) {
+                        Fault::Retry => {}
+                        Fault::Wait(time) => tokio::time::sleep(time).await,
+                        Fault::GiveUp => return Err(e).context("receiving from the UDP socket"),
+                    }
                     continue;
                 }
             };
@@ -2964,6 +3063,97 @@ impl Engine {
         }
     }
 
+    /// After sleep or a move to another network: finds the public address
+    /// again, checks the control connection, and greets the peers from the
+    /// new address, which is how they learn it
+    pub async fn watch_network(self: Arc<Self>) -> Result<()> {
+        use std::time::SystemTime;
+        let addrs = || local_endpoints(self.listen_port, self.dual_stack, self.mesh);
+        let mut watch = crate::roam::Watch::new(SystemTime::now(), addrs());
+        let mut tick = tokio::time::interval(crate::roam::LOOK);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        // Since when peers must have been heard, and tries left
+        let mut greet: Option<(Instant, u32)> = None;
+        loop {
+            tick.tick().await;
+            if let Some(change) = watch.look(SystemTime::now(), addrs()) {
+                tracing::info!(
+                    slept = change.slept,
+                    address_gone = change.lost,
+                    "the network may have changed; checking connections"
+                );
+                #[cfg(target_os = "macos")]
+                if tokio::task::spawn_blocking(crate::exit::follow_uplink)
+                    .await
+                    .unwrap_or(false)
+                {
+                    self.refresh_bypass();
+                    self.control_reset.notify_one();
+                }
+                if change.lost {
+                    *self.stun_public.lock().unwrap() = Default::default();
+                }
+                self.publish_endpoints();
+                self.stun_now.notify_one();
+                self.control_check.notify_one();
+                crate::roam::announce();
+                greet = Some((Instant::now(), GREET_TRIES));
+            }
+            if let Some((since, left)) = greet {
+                // UDP gets the first try to itself, or a faster relay would
+                // answer and prove nothing about it
+                self.greet_peers(since, left < GREET_TRIES);
+                greet = (left > 1).then_some((since, left - 1));
+            }
+        }
+    }
+
+    /// Sends every connected peer not heard since `since` a handshake, by all
+    /// ways. Its answer proves the way it took, and gives a new session where
+    /// the peer let the old one expire while this device slept.
+    fn greet_peers(&self, since: Instant, relay: bool) {
+        let peers: Vec<Arc<Peer>> = self
+            .peers
+            .read()
+            .unwrap()
+            .by_key
+            .values()
+            .cloned()
+            .collect();
+        let mut out = [0u8; 256];
+        for p in peers {
+            let direct = {
+                let info = p.info.lock().unwrap();
+                let direct = info.direct_ok().is_some();
+                let heard = info.last_rx.is_some_and(|t| t >= since)
+                    || (!direct && info.relay_rx.is_some_and(|t| t >= since));
+                if heard || !info.online {
+                    continue;
+                }
+                direct
+            };
+            let n = {
+                let mut tunn = p.tunn.lock().unwrap();
+                if tunn.time_since_last_handshake().is_none() {
+                    continue; // The timers are connecting it already
+                }
+                tunn.format_handshake_initiation(&mut out, true)
+                    .len_if_network()
+            };
+            let Some(n) = n else { continue };
+            self.send_to_peer(&p, &out[..n]);
+            if direct {
+                // The way that worked may be gone with the old network
+                for dst in p.candidates() {
+                    self.send_now(&out[..n], dst);
+                }
+                if relay {
+                    self.relay_send(&p.key, std::iter::once(&out[..n]));
+                }
+            }
+        }
+    }
+
     /// While some peer is relayed, keeps (or makes) a direct path to each
     /// device that relays for others, since the packets it passes on are not
     /// its own and keep nothing fresh
@@ -3373,6 +3563,15 @@ impl RxBatch {
     }
 }
 
+/// The network card's queue has no room (macOS and Windows; Linux waits itself)
+fn queue_full(e: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    const NO_BUFFERS: i32 = libc::ENOBUFS;
+    #[cfg(windows)]
+    const NO_BUFFERS: i32 = windows_sys::Win32::Networking::WinSock::WSAENOBUFS;
+    e.raw_os_error() == Some(NO_BUFFERS)
+}
+
 /// Splits datagram lengths into GSO groups: runs of equal-sized datagrams
 /// where only the last may be shorter, at most `max_segments` and `max_bytes`
 /// per group. Returns (first index, count) pairs.
@@ -3663,6 +3862,10 @@ fn take_token((tokens, at): &mut (f32, Instant), now: Instant) -> bool {
     *tokens -= 1.0;
     true
 }
+
+#[cfg(all(test, target_os = "macos"))]
+#[path = "engine_sim.rs"]
+mod sim;
 
 #[cfg(test)]
 mod tests {

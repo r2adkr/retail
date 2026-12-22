@@ -170,8 +170,13 @@ pub async fn control_loop(
         if started.elapsed() > Duration::from_secs(60) {
             backoff = Duration::from_secs(1);
         }
-        tokio::time::sleep(backoff).await;
-        backoff = (backoff * 2).min(Duration::from_secs(30));
+        tokio::select! {
+            () = tokio::time::sleep(backoff) => {
+                backoff = (backoff * 2).min(Duration::from_secs(30));
+            }
+            // Another network now, or awake again: worth a try at once
+            () = engine.control_check.notified() => backoff = Duration::from_secs(1),
+        }
     }
 }
 /// Why the server cannot be reached, for the tray app
@@ -188,6 +193,11 @@ const PING_INTERVAL: Duration = Duration::from_secs(10);
 /// connection. Reconnecting beats waiting for TCP to give up.
 const DEAD_AFTER: Duration = Duration::from_secs(30);
 const SEND_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long the server gets to answer when the connection is in doubt (after
+/// sleep, or on another network)
+const CHECK_TIMEOUT: Duration = Duration::from_secs(4);
+/// Tells the answer to such a check from the regular pings' answers
+const CHECK: &[u8] = b"check";
 /// Relay frames written before one flush
 const RELAY_BATCH_BYTES: usize = 128 * 1024;
 /// Covers the WebSocket handshake once a way to the server is found
@@ -261,7 +271,7 @@ async fn run_once(
     engine.set_control_via(None);
     result
 }
-async fn session<S>(
+pub(crate) async fn session<S>(
     engine: &Engine,
     ws: tokio_tungstenite::WebSocketStream<S>,
     key: Key,
@@ -315,6 +325,7 @@ where
     let mut ping = tokio::time::interval(PING_INTERVAL);
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut last_inbound = Instant::now();
+    let mut answer_by: Option<tokio::time::Instant> = None;
     let current = Assignment {
         ip: engine.self_ip(),
         cidr: engine.mesh_cidr(),
@@ -350,6 +361,7 @@ where
                     },
                     Some(Ok(Message::Binary(frame))) => engine.receive_relay(&frame, &mut relay_rx).await,
                     Some(Ok(Message::Close(_))) | None => return Ok(None),
+                    Some(Ok(Message::Pong(p))) if p.as_ref() == CHECK => answer_by = None,
                     Some(Ok(_)) => {}
                     Some(Err(e)) => return Err(e.into()),
                 }
@@ -387,6 +399,13 @@ where
             }
             () = engine.control_reset.notified() => {
                 bail!("reconnecting: routes changed");
+            }
+            () = engine.control_check.notified() => {
+                answer_by = Some(tokio::time::Instant::now() + CHECK_TIMEOUT);
+                send(&mut tx, Message::Ping(CHECK.into())).await?;
+            }
+            () = async { tokio::time::sleep_until(answer_by.unwrap()).await }, if answer_by.is_some() => {
+                bail!("the connection did not survive sleep or a network change");
             }
             _ = ping.tick() => {
                 if last_inbound.elapsed() > DEAD_AFTER {
