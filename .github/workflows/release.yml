@@ -90,7 +90,8 @@ jobs:
           curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o wintun.zip https://www.wintun.net/builds/wintun-0.14.1.zip
           # The hash wintun.net publishes for 0.14.1: a changed download fails the release
           echo "07c256185d6ee3652e09fa55c0b673e2624b565e02c4b9091c79ca7d2f24ef51  wintun.zip" | sha256sum -c -
-          unzip -q wintun.zip
+          # Windows' own tar reads zip files; the runner has no unzip any more
+          /c/Windows/System32/tar.exe -xf wintun.zip
           cp wintun/bin/amd64/wintun.dll dist/wintun-windows-x86_64.dll
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
