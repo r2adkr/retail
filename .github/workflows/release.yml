@@ -218,9 +218,8 @@ jobs:
   # data for daemons and servers to read (scripts/bundle.py --dmg)
   macos:
     needs: build
-    # The programs hold both processors: a rehearsal tries them on Apple
-    # silicon, the release on Intel, where a runner is always free
-    runs-on: ${{ github.ref_type == 'tag' && 'macos-15-intel' || 'macos-15' }}
+    # Apple silicon runners are often all taken, and the job is then cancelled
+    runs-on: macos-15-intel
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
