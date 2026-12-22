@@ -193,18 +193,24 @@ def deb(out, installer, arch, version):
         ("./etc/xdg/autostart/", 0o755, None),
         ("./etc/xdg/autostart/retail-tray.desktop", 0o644, AUTOSTART.encode()),
     ], compress=False)
+    # What the main app (gpui) loads; a server without a screen does without.
+    # 32-bit ARM has no main app.
+    libs = "" if arch == "armhf" else (
+        "Recommends: libxkbcommon0, libxkbcommon-x11-0, libxcb1, libfontconfig1, libvulkan1\n"
+    )
     control = (
         "Package: retail\n"
         f"Version: {version}\n"
         f"Architecture: {arch}\n"
         "Maintainer: retail <https://github.com/r2adkr/retail>\n"
         f"Installed-Size: {len(inst) // 1024 + 4}\n"
+        f"{libs}"
         "Section: net\n"
         "Priority: optional\n"
         "Homepage: https://github.com/r2adkr/retail\n"
         "Description: self-hosted mesh VPN\n"
         " retail connects your devices into one private network. This package\n"
-        " installs the daemon, the tray app and the retail command.\n"
+        " installs the daemon, the apps and the retail command.\n"
     )
     ctl = tar_bytes([
         ("./", 0o755, None),

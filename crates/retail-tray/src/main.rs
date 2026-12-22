@@ -9,27 +9,26 @@
 //! `--setup [--os windows|macos|linux]` draws the installer: `welcome`,
 //! `update`, `join`, `switch`, `network`, `network-error`, `working`, `done`,
 //! `done-joined` or `failed`.
-//! `--show` opens the popup at startup.
+//! `--show` opens the main app (retail-app), as the app menu entry does;
+//! `--popup`, `--settings` and `--server` open a window here. A tray app that
+//! already runs does it instead.
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod api;
 mod app_entry;
 mod chrome;
-mod config;
 mod dashboard;
 mod draw;
 mod edit;
 mod files;
-mod i18n;
 mod icon;
 mod input;
 mod install;
 #[cfg(target_os = "macos")]
 mod mac;
+mod main_app;
 mod notice;
-#[cfg(any(not(target_os = "macos"), test))]
-mod pack;
 mod pathwatch;
 mod settings;
 mod setup;
@@ -38,6 +37,8 @@ mod text;
 mod tray;
 mod ui;
 
+use retail_client::single::{self, Ask};
+use retail_client::{config, i18n};
 use std::net::SocketAddr;
 use std::num::NonZeroU32;
 use std::rc::Rc;
@@ -67,11 +68,9 @@ use crate::ui::{Action, Ui, View};
 #[allow(clippy::large_enum_variant)]
 pub enum UserEvent {
     TrayClicked(Anchor),
-    /// Started again (the app menu entry): show the popup
-    Show,
-    /// macOS: retail.app opened again; the popup unless a window is open
-    #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
-    Activated,
+    /// Started again (the app menu entry, the installer), or asked by the
+    /// main app for one of the windows here
+    Asked(Ask),
     Api(ApiEvent),
     /// Shows or updates the notice with this key (files.rs)
     Notice(String, notice::Body),
@@ -164,7 +163,8 @@ struct App {
     dashboard_poll: Arc<AtomicBool>,
     hidden_at: Option<Instant>,
     last_anchor: Anchor,
-    show_on_start: bool,
+    /// What this was started for, if by the user
+    asked_on_start: Option<Ask>,
     system_dark: bool,
     mods: ModifiersState,
     /// When this process started, to tell an updated program file from ours
@@ -785,7 +785,7 @@ impl App {
             DashAction::Download(id, variant) => {
                 d.saved = None;
                 d.invite_note = Some((tr("Preparing the installer… The first one for another system is fetched from GitHub and takes a while.").into(), false));
-                let dir = crate::api::downloads_dir();
+                let dir = retail_client::server::downloads_dir();
                 let _ = self.commands.send(Command::Server(ServerCommand::Package {
                     id,
                     variant: variant.to_string(),
@@ -807,7 +807,7 @@ impl App {
             DashAction::CloseShown => d.shown = None,
             DashAction::Reveal => {
                 if let Some(path) = &d.saved {
-                    crate::api::reveal(path);
+                    retail_client::server::reveal(path);
                 }
             }
         }
@@ -864,9 +864,7 @@ impl App {
         let View::Status(s) = &self.ui.view else {
             return None;
         };
-        let server = s.server.as_deref()?;
-        (!server.starts_with("https://127.0.0.1:"))
-            .then(|| server.split("://").nth(1).unwrap_or(server).to_string())
+        retail_client::server::other_network(s)
     }
 
     fn run_settings_action(&mut self, action: SettingsAction) {
@@ -1190,6 +1188,21 @@ impl App {
         });
     }
 
+    fn on_ask(&mut self, el: &ActiveEventLoop, what: Ask) {
+        match what {
+            Ask::Show => {
+                if !main_app::open(&self.proxy) {
+                    self.on_ask(el, Ask::Popup);
+                }
+            }
+            Ask::Popup if !self.popup_visible() => self.show_popup(self.last_anchor),
+            Ask::Popup => {}
+            Ask::Settings => self.open_settings(el),
+            Ask::Server => self.open_dashboard(el),
+            Ask::Start => self.run_action(el, Action::StartDaemon),
+        }
+    }
+
     /// The daemon or the installer replaced this program's file: start the
     /// new one in its place. Not by version: a reinstall of the same version
     /// brings changes too. The daemon answering means the copying is done.
@@ -1214,17 +1227,15 @@ impl App {
         // The new one waits for this one to end before it takes over
         #[cfg(target_os = "macos")]
         let started = if app_entry::in_app() {
-            app_entry::open(&[single::REPLACING]).map(drop)
+            app_entry::open(&[REPLACING]).map(drop)
         } else {
             std::process::Command::new(&me)
-                .arg(single::REPLACING)
+                .arg(REPLACING)
                 .spawn()
                 .map(drop)
         };
         #[cfg(not(target_os = "macos"))]
-        let started = std::process::Command::new(&me)
-            .arg(single::REPLACING)
-            .spawn();
+        let started = std::process::Command::new(&me).arg(REPLACING).spawn();
         if started.is_ok() {
             self.tray = None;
             std::process::exit(0);
@@ -1303,12 +1314,12 @@ impl ApplicationHandler<UserEvent> for App {
         }
         if self.tray.is_none() {
             #[cfg(target_os = "macos")]
-            tray::on_activate(self.proxy.clone());
+            mac::on_reopen(self.proxy.clone());
             match Tray::new(self.proxy.clone()) {
                 Ok(t) => {
                     self.tray = Some(t);
-                    if std::mem::take(&mut self.show_on_start) {
-                        self.show_popup(self.last_anchor);
+                    if let Some(what) = self.asked_on_start.take() {
+                        self.on_ask(el, what);
                     }
                 }
                 Err(e) => {
@@ -1333,24 +1344,7 @@ impl ApplicationHandler<UserEvent> for App {
                     self.close_notice(i);
                 }
             }
-            UserEvent::Show => {
-                if !self.popup_visible() {
-                    self.show_popup(self.last_anchor);
-                }
-            }
-            UserEvent::Activated => {
-                // A click on a notice, or the open panel, makes it active too
-                #[cfg(target_os = "macos")]
-                if mac::choosing() || self.notices.iter().any(|w| w.n.cursor.is_some()) {
-                    return;
-                }
-                if !self.popup_visible()
-                    && self.settings_win.is_none()
-                    && self.dashboard_win.is_none()
-                {
-                    self.show_popup(self.last_anchor);
-                }
-            }
+            UserEvent::Asked(what) => self.on_ask(el, what),
             UserEvent::TrayClicked(anchor) => {
                 self.last_anchor = anchor;
                 // Clicking the icon first takes focus from the popup and hides it,
@@ -1459,21 +1453,7 @@ impl ApplicationHandler<UserEvent> for App {
                 let d = &mut self.dashboard;
                 match result {
                     Ok(path) => {
-                        let file = path
-                            .file_name()
-                            .map(|f| f.to_string_lossy().into_owned())
-                            .unwrap_or_default();
-                        let dir = path
-                            .parent()
-                            .map(|p| p.display().to_string())
-                            .unwrap_or_default();
-                        d.invite_note = Some((
-                            trf(
-                                "Saved {file} in {dir}. Send it to the person joining; running it is all they do.",
-                                &[("file", &file), ("dir", &dir)],
-                            ),
-                            false,
-                        ));
+                        d.invite_note = Some((retail_client::server::saved_note(&path), false));
                         d.saved = Some(path);
                     }
                     Err(e) => {
@@ -2075,10 +2055,16 @@ fn main() {
         use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
         builder.with_activation_policy(ActivationPolicy::Accessory);
     }
-    let single = match single::claim(args.iter().any(|a| a == single::REPLACING)) {
-        Some(l) => l,
-        // Another runs: it shows its popup instead
-        None => return,
+    let replacing = args.iter().any(|a| a == REPLACING);
+    let asked = Ask::from_args(&args);
+    // Opened from Finder, Spotlight or the Dock, retail.app gets no arguments;
+    // at sign-in and after an update `REPLACING` comes along
+    #[cfg(target_os = "macos")]
+    let asked = asked.or((app_entry::in_app() && !replacing).then_some(Ask::Show));
+    // Another runs: that one does what this was started for. The app menu
+    // entry of installs before 1.3 passes `--show` too.
+    let Some(running) = single::claim("retail-tray", replacing, asked.unwrap_or(Ask::Show)) else {
+        return;
     };
     // Started outside retail.app (sign-in settings or installs before 1.1.1):
     // macOS would not show its menu bar icon, so the app's copy takes over
@@ -2087,19 +2073,21 @@ fn main() {
         && let Some(dir) = std::env::current_exe()
             .ok()
             .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
-        && app_entry::bundled(&dir).is_some()
+        && app_entry::bundled(&dir)
     {
-        let mut pass = vec![single::REPLACING];
-        if args.iter().any(|a| a == "--show") {
-            pass.push("--show");
-        }
+        let asked = asked.map(|a| format!("--{}", a.word()));
+        let mut pass = vec![REPLACING];
+        pass.extend(asked.as_deref());
         if app_entry::open(&pass).is_ok() {
             return;
         }
     }
     let event_loop = builder.build().expect("creating the event loop");
     let proxy = event_loop.create_proxy();
-    single::serve(single, proxy.clone());
+    let asks = proxy.clone();
+    running.serve(move |what| {
+        let _ = asks.send_event(UserEvent::Asked(what));
+    });
     files::set_proxy(proxy.clone());
 
     let fast_poll = Arc::new(AtomicBool::new(false));
@@ -2131,7 +2119,7 @@ fn main() {
         dashboard_poll,
         hidden_at: None,
         last_anchor: Anchor::default(),
-        show_on_start: args.iter().any(|a| a == "--show"),
+        asked_on_start: asked,
         system_dark: false,
         mods: ModifiersState::empty(),
         started: std::time::SystemTime::now(),
@@ -2143,124 +2131,9 @@ fn main() {
     }
 }
 
-/// One tray app per user. Started again (the app menu entry, the Start
-/// menu, an installer), it asks the running one to show its popup and exits.
-/// The tray app that replaces itself after an update instead waits for the
-/// old one to end.
-#[cfg(unix)]
-mod single {
-    use std::io::{Read, Write};
-    use std::os::unix::net::{UnixListener, UnixStream};
-    use std::path::PathBuf;
-    use std::time::{Duration, Instant};
-
-    use winit::event_loop::EventLoopProxy;
-
-    use crate::UserEvent;
-
-    pub const REPLACING: &str = "--replacing";
-
-    fn path() -> PathBuf {
-        let uid = unsafe { libc::geteuid() };
-        match std::env::var_os("XDG_RUNTIME_DIR") {
-            Some(d) => PathBuf::from(d).join("retail-tray.sock"),
-            None => std::env::temp_dir().join(format!("retail-tray-{uid}.sock")),
-        }
-    }
-
-    /// `None` when another tray app took the request to show itself.
-    /// `Some(None)`: this is the only one, but others cannot reach it.
-    pub fn claim(replacing: bool) -> Option<Option<UnixListener>> {
-        let p = path();
-        if replacing {
-            let start = Instant::now();
-            while UnixStream::connect(&p).is_ok() && start.elapsed() < Duration::from_secs(15) {
-                std::thread::sleep(Duration::from_millis(200));
-            }
-        } else if let Ok(mut s) = UnixStream::connect(&p) {
-            let _ = s.write_all(b"show");
-            return None;
-        }
-        // A socket left by a tray app that did not end cleanly
-        let _ = std::fs::remove_file(&p);
-        Some(UnixListener::bind(&p).ok())
-    }
-
-    pub fn serve(listener: Option<UnixListener>, proxy: EventLoopProxy<UserEvent>) {
-        let Some(listener) = listener else { return };
-        std::thread::spawn(move || {
-            for mut stream in listener.incoming().flatten() {
-                let mut buf = [0u8; 8];
-                if stream.read(&mut buf).is_ok_and(|n| &buf[..n] == b"show") {
-                    let _ = proxy.send_event(UserEvent::Show);
-                }
-            }
-        });
-    }
-}
-
-/// The same on Windows: a mutex per sign-in session that the running tray
-/// app holds, and an event it waits on to show its popup
-#[cfg(windows)]
-mod single {
-    use windows_sys::Win32::Foundation::{
-        ERROR_ALREADY_EXISTS, GetLastError, WAIT_ABANDONED, WAIT_OBJECT_0,
-    };
-    use windows_sys::Win32::System::Threading::{
-        CreateEventW, CreateMutexW, EVENT_MODIFY_STATE, INFINITE, OpenEventW, SetEvent,
-        WaitForSingleObject,
-    };
-    use winit::event_loop::EventLoopProxy;
-
-    use crate::UserEvent;
-
-    pub const REPLACING: &str = "--replacing";
-
-    fn wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(Some(0)).collect()
-    }
-
-    const MUTEX: &str = r"Local\retail-tray";
-    const SHOW: &str = r"Local\retail-tray-show";
-
-    /// `None` when another tray app took the request to show itself.
-    /// `Some(None)`: this one runs, but others cannot reach it.
-    pub fn claim(replacing: bool) -> Option<Option<usize>> {
-        // Held by this (the main) thread for as long as the app runs; the
-        // system lets go of it when the process ends
-        let mutex = unsafe { CreateMutexW(std::ptr::null(), 1, wide(MUTEX).as_ptr()) };
-        if mutex.is_null() {
-            return Some(None);
-        }
-        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
-            if replacing {
-                let r = unsafe { WaitForSingleObject(mutex, 15_000) };
-                if r != WAIT_OBJECT_0 && r != WAIT_ABANDONED {
-                    return None;
-                }
-            } else {
-                let event = unsafe { OpenEventW(EVENT_MODIFY_STATE, 0, wide(SHOW).as_ptr()) };
-                if !event.is_null() {
-                    unsafe { SetEvent(event) };
-                }
-                return None;
-            }
-        }
-        let event = unsafe { CreateEventW(std::ptr::null(), 0, 0, wide(SHOW).as_ptr()) };
-        Some((!event.is_null()).then_some(event as usize))
-    }
-
-    pub fn serve(event: Option<usize>, proxy: EventLoopProxy<UserEvent>) {
-        let Some(event) = event else { return };
-        std::thread::spawn(move || {
-            while unsafe { WaitForSingleObject(event as _, INFINITE) } == WAIT_OBJECT_0 {
-                if proxy.send_event(UserEvent::Show).is_err() {
-                    break;
-                }
-            }
-        });
-    }
-}
+/// Given to the tray app that takes over after an update, or in retail.app:
+/// it waits for the old one to end
+const REPLACING: &str = "--replacing";
 
 fn conflict_notice(c: &retail_proto::api::AddressConflict) -> notice::Body {
     let program = c.program().unwrap_or_else(|| tr("another VPN").into());
@@ -2283,7 +2156,7 @@ fn path_notice(
             let reason = peers
                 .iter()
                 .find(|p| p.node_key == key)
-                .map(settings::reason_text)
+                .map(retail_client::words::path_reason)
                 .unwrap_or("");
             (
                 format!("path-{key:?}"),

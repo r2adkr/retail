@@ -1,8 +1,6 @@
 use std::time::{Duration, Instant};
 
-use retail_proto::api::{
-    BackendState, PathReason, PeerStatus, PortState, SavedServer, StatusResponse,
-};
+use retail_proto::api::{BackendState, PeerStatus, PortState, SavedServer, StatusResponse};
 use tiny_skia::{Color, Pixmap, Rect};
 
 use crate::config::ThemePref;
@@ -11,6 +9,7 @@ use crate::i18n::{LangPref, tr, trf};
 use crate::input::TextInput;
 use crate::text::{Fonts, Weight};
 use crate::ui::View;
+use retail_client::words::{bytes, duration, path_reason};
 
 pub const WIDTH: f32 = 440.0;
 const PAD: f32 = 24.0;
@@ -721,7 +720,7 @@ impl Settings {
             y + 8.0,
             col,
         );
-        let time = |secs: Option<u64>| secs.map_or_else(|| "—".to_string(), crate::ui::duration);
+        let time = |secs: Option<u64>| secs.map_or_else(|| "—".to_string(), duration);
         label_value(
             c,
             t,
@@ -876,7 +875,7 @@ impl Settings {
                         };
                         // A bad line leads with the numbers, which a
                         // narrow row must not cut off
-                        let reason = reason_text(p);
+                        let reason = path_reason(p);
                         let text = match (reason.is_empty(), q.grade) {
                             (true, _) => quality,
                             (false, retail_proto::quality::Grade::Good) => {
@@ -886,7 +885,7 @@ impl Settings {
                         };
                         (text, color)
                     }
-                    None => (reason_text(p).to_string(), t.dim),
+                    None => (path_reason(p).to_string(), t.dim),
                 };
             c.text(
                 &detail,
@@ -1819,39 +1818,6 @@ pub fn server_label(url: &str) -> String {
         .trim_start_matches("http://")
         .trim_end_matches('/');
     s.strip_suffix(":443").unwrap_or(s).to_string()
-}
-
-pub(crate) fn reason_text(p: &PeerStatus) -> &'static str {
-    match p.path_reason {
-        Some(PathReason::Lan) => tr("Same local network"),
-        Some(PathReason::Internet) => tr("Directly across the internet"),
-        Some(PathReason::PeerOffline) => tr("That device is offline"),
-        Some(PathReason::Connecting) => tr("Looking for a path…"),
-        Some(PathReason::DirectLost) => tr("Direct path went quiet, retrying"),
-        Some(PathReason::OneWay) => tr("Its replies don't arrive over UDP"),
-        Some(PathReason::UdpBlockedHere) => tr("UDP is blocked on this network"),
-        Some(PathReason::PeerNoAddress) => tr("That device has no public address"),
-        Some(PathReason::PunchFailed) => tr("A router or firewall blocked direct UDP"),
-        // An older retaild gives no reason
-        None => "",
-    }
-}
-
-pub fn bytes(n: u64) -> String {
-    // Counted in 1024s, named as people know them (as Windows and Finder's
-    // older versions did)
-    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
-    let mut v = n as f64;
-    let mut u = 0;
-    while v >= 1024.0 && u < UNITS.len() - 1 {
-        v /= 1024.0;
-        u += 1;
-    }
-    if u == 0 {
-        format!("{n} B")
-    } else {
-        format!("{v:.1} {}", UNITS[u])
-    }
 }
 
 fn theme_label(p: ThemePref) -> &'static str {

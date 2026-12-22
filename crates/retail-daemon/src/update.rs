@@ -50,9 +50,22 @@ fn exe(name: &str) -> String {
     }
 }
 
+/// The main app, since 1.3
+const APP: &str = "retail-app";
+
+/// Whether the main app belongs in `bin` but is not there: retail was updated
+/// by a daemon from before 1.3, which knows only the programs it had itself.
+/// It goes where the tray app is (a server may have neither). There is none
+/// for 32-bit ARM.
+fn lacks_app(bin: &Path) -> bool {
+    variant() != "linux-arm"
+        && bin.join(exe("retail-tray")).is_file()
+        && !bin.join(exe(APP)).is_file()
+}
+
 /// The programs an update replaces, in the folder of the running daemon
 fn programs() -> Vec<String> {
-    ["retaild", "retail", "retail-tray"]
+    ["retaild", "retail", "retail-tray", APP]
         .into_iter()
         .map(exe)
         .collect()
@@ -163,20 +176,57 @@ impl Updater {
             .parent()
             .context("the daemon has no folder")?
             .to_path_buf();
+        // Only the programs that are installed here: a server-only machine may have no tray
+        let files: Vec<String> = programs()
+            .into_iter()
+            .filter(|f| bin.join(f).is_file() || (*f == exe(APP) && lacks_app(&bin)))
+            .collect();
+        self.fetch(version, &bin, &files).await
+    }
+
+    /// Puts the main app of the running version in place where an older
+    /// daemon's update left it out
+    async fn add_app(&self) -> Result<()> {
+        let bin = std::env::current_exe()?
+            .parent()
+            .context("the daemon has no folder")?
+            .to_path_buf();
+        if !self.status().supported || !lacks_app(&bin) {
+            return Ok(());
+        }
+        // Not while an update is at work in the same folders
+        {
+            let mut s = self.status.lock().unwrap();
+            if s.installing {
+                return Ok(());
+            }
+            s.installing = true;
+        }
+        let result = self
+            .fetch(env!("CARGO_PKG_VERSION"), &bin, &[exe(APP)])
+            .await;
+        {
+            let mut s = self.status.lock().unwrap();
+            s.installing = false;
+            s.stage = None;
+        }
+        result?;
+        refresh_mac_app(&bin);
+        tracing::info!("added the main app");
+        Ok(())
+    }
+
+    /// Takes `files` out of the release `version` and puts them into `bin`
+    async fn fetch(&self, version: &str, bin: &Path, files: &[String]) -> Result<()> {
         // What lands there runs as root: not in a folder someone else can change
         #[cfg(target_os = "macos")]
-        if unsafe { libc::geteuid() } == 0 && !retail_proto::programs::root_only(&bin) {
+        if unsafe { libc::geteuid() } == 0 && !retail_proto::programs::root_only(bin) {
             bail!(
                 "other users can change {}; run the installer from the releases page once",
                 bin.display()
             );
         }
         let dir = self.state_dir.join("update").join(format!("v{version}"));
-        // Only the programs that are installed here: a server-only machine may have no tray
-        let files: Vec<String> = programs()
-            .into_iter()
-            .filter(|f| bin.join(f).is_file())
-            .collect();
         // Every file is fetched and checked now; none already there is trusted
         let _ = std::fs::remove_dir_all(&dir);
         let stage = |st: UpdateStage, done: u64, total: Option<u64>| {
@@ -189,14 +239,14 @@ impl Updater {
         releases::fetch_version_with(
             version,
             &variant(),
-            &files,
+            files,
             &dir,
             &|d, t| stage(UpdateStage::Downloading, d, t),
             || stage(UpdateStage::Checking, 0, None),
         )
         .await?;
         stage(UpdateStage::Replacing, 0, None);
-        for f in &files {
+        for f in files {
             replace(&dir.join(f), &bin.join(f))
                 .with_context(|| format!("replacing {}", bin.join(f).display()))?;
         }
@@ -244,15 +294,21 @@ pub fn clean_up(state_dir: &Path) {
         // The installer moves it aside while a daemon still has it loaded
         #[cfg(windows)]
         let _ = std::fs::remove_file(bin.join("wintun.dll.old"));
-        // retail.app holds its own copy of the tray app, which may be older
-        #[cfg(target_os = "macos")]
-        if bin.join("retail-tray").is_file() && Path::new("/Applications/retail.app").is_dir() {
-            let _ = std::process::Command::new(bin.join("retail-tray"))
-                .arg("--refresh-app")
-                .output();
-        }
+        refresh_mac_app(&bin);
     }
     let _ = std::fs::remove_dir_all(state_dir.join("update"));
+}
+
+/// retail.app holds its own copies of the tray and main app, which may be older
+fn refresh_mac_app(bin: &Path) {
+    if cfg!(target_os = "macos")
+        && bin.join("retail-tray").is_file()
+        && Path::new("/Applications/retail.app").is_dir()
+    {
+        let _ = std::process::Command::new(bin.join("retail-tray"))
+            .arg("--refresh-app")
+            .output();
+    }
 }
 
 /// Checks now and then, and installs on its own when the user turned that on
@@ -264,6 +320,9 @@ pub fn spawn(backend: std::sync::Arc<crate::backend::Backend>) {
             let backend = backend.clone();
             let round = tokio::spawn(async move {
                 let u = &backend.updater;
+                if let Err(e) = u.add_app().await {
+                    tracing::warn!("could not add the main app: {e:#}");
+                }
                 if u.status().supported
                     && u.check().await.is_ok()
                     && u.status().available

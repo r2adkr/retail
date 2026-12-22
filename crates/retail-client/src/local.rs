@@ -1,0 +1,237 @@
+//! retaild's local API, from a thread that may wait for it. The daemon words
+//! its errors in English for logs and the CLI; the common ones are reworded
+//! and translated here, the rest shown as they are.
+
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::time::Duration;
+
+use retail_proto::api::{ApiError, StatusResponse};
+
+use crate::i18n::tr;
+
+/// Where the daemon answers
+pub fn address() -> SocketAddr {
+    std::env::var("RETAIL_API")
+        .ok()
+        .and_then(|s| s.parse().ok())
+        .unwrap_or_else(|| {
+            retail_proto::LOCAL_API_ADDR
+                .parse()
+                .expect("valid default address")
+        })
+}
+
+/// A connection to the daemon: TCP, or on macOS its socket
+pub trait Stream: Read + Write {}
+impl<T: Read + Write> Stream for T {}
+
+pub fn connect(
+    addr: SocketAddr,
+    verify: bool,
+    timeout: Duration,
+) -> Result<Box<dyn Stream>, String> {
+    let unavailable = |_| tr("retaild is not running").to_string();
+    #[cfg(target_os = "macos")]
+    if let Some((stream, _)) =
+        retail_proto::local::connect_macos(addr).map_err(|e| e.to_string())?
+    {
+        stream.set_read_timeout(Some(timeout)).ok();
+        stream.set_write_timeout(Some(timeout)).ok();
+        return Ok(Box::new(stream));
+    }
+
+    let stream =
+        TcpStream::connect_timeout(&addr, Duration::from_millis(800)).map_err(unavailable)?;
+    // Changes carry invite codes, passwords and backups, and their answers
+    // are acted on. Check the listener before sending anything to it.
+    if verify {
+        retail_proto::local::check_listener(addr)?;
+    }
+    stream.set_read_timeout(Some(timeout)).ok();
+    stream.set_write_timeout(Some(timeout)).ok();
+    Ok(Box::new(stream))
+}
+
+/// A POST to the real daemon with no body, its answer left to read
+pub fn open_post(
+    addr: SocketAddr,
+    path: &str,
+    timeout: Duration,
+) -> Result<impl Read + use<>, String> {
+    let mut s = connect(addr, true, timeout)?;
+    let token = retail_proto::local::read_token()
+        .map(|t| {
+            format!(
+                "X-Retail-Token: {t}
+"
+            )
+        })
+        .unwrap_or_default();
+    let req = format!(
+        "POST {path} HTTP/1.1
+Host: 127.0.0.1
+X-Retail-Local: 1
+{token}Connection: close
+Content-Length: 0
+
+"
+    );
+    s.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
+    Ok(s)
+}
+
+/// For threads other than the poller
+pub fn status_blocking(addr: SocketAddr) -> Result<retail_proto::api::StatusResponse, String> {
+    call(addr, "GET", "/status", None, Duration::from_secs(3))
+}
+
+pub fn trusted_status(addr: SocketAddr) -> Result<StatusResponse, String> {
+    let stream = connect(addr, true, Duration::from_secs(3))?;
+    request(stream, "GET", "/status", None)
+}
+
+pub fn post_blocking(addr: SocketAddr, path: &str, body: &str) -> Result<(), String> {
+    post_blocking_timeout(addr, path, body, Duration::from_secs(5))
+}
+
+pub fn post_blocking_timeout(
+    addr: SocketAddr,
+    path: &str,
+    body: &str,
+    timeout: Duration,
+) -> Result<(), String> {
+    call::<serde_json::Value>(addr, "POST", path, Some(body), timeout).map(|_| ())
+}
+
+pub fn call<T: serde::de::DeserializeOwned>(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+    timeout: Duration,
+) -> Result<T, String> {
+    request(connect(addr, method != "GET", timeout)?, method, path, body)
+}
+
+pub fn request<T: serde::de::DeserializeOwned>(
+    mut s: Box<dyn Stream>,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+) -> Result<T, String> {
+    let body = body.unwrap_or("");
+    // Read each time because the daemon writes a new token whenever it starts
+    let token = (method != "GET")
+        .then(retail_proto::local::read_token)
+        .flatten()
+        .map(|t| format!("X-Retail-Token: {t}\r\n"))
+        .unwrap_or_default();
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Retail-Local: 1\r\n{token}Connection: close\r\n\
+         Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+        body.len()
+    );
+    s.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
+    let mut raw = Vec::new();
+    s.take(1 << 20)
+        .read_to_end(&mut raw)
+        .map_err(|e| e.to_string())?;
+    let split = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or("malformed response")?;
+    let head = String::from_utf8_lossy(&raw[..split]);
+    let code: u16 = head
+        .split_whitespace()
+        .nth(1)
+        .and_then(|c| c.parse().ok())
+        .ok_or("malformed status line")?;
+    let body = &raw[split + 4..];
+    if (200..300).contains(&code) {
+        serde_json::from_slice(body).map_err(|e| format!("bad status JSON: {e}"))
+    } else {
+        Err(api_error(body, code))
+    }
+}
+
+/// The daemon's error in the user's language: a known message, else why
+/// the server could not be reached (two lines), else as it came
+pub fn api_error(body: &[u8], code: u16) -> String {
+    let Ok(e) = serde_json::from_slice::<ApiError>(body) else {
+        return format!("HTTP {code}");
+    };
+    // A rejected auth key or a damaged code carries no reason
+    match e.reason.and_then(crate::words::fail_reason) {
+        Some((what, hint)) => format!("{what}\n{hint}"),
+        None => friendly(e.error),
+    }
+}
+
+fn friendly(msg: String) -> String {
+    let known: [(&str, &'static str); 9] = [
+        (
+            "invalid, used or expired auth key",
+            "The invite code or auth key is wrong, already used, or expired.",
+        ),
+        (
+            "too many attempts",
+            "Too many attempts. Try again in a minute.",
+        ),
+        (
+            "not a retail invite code",
+            "This is not a retail invite code. Paste a code that starts with retail1.",
+        ),
+        (
+            "the invite code is damaged",
+            "The invite code is damaged. Copy and paste it again.",
+        ),
+        (
+            "the invite code is incomplete",
+            "Only part of the invite code came through. Copy and paste it again.",
+        ),
+        (
+            "request timed out",
+            "Could not reach the server. Check the server address and your network.",
+        ),
+        (
+            "connecting to",
+            "Could not reach the server. Check the server address and your network.",
+        ),
+        (
+            "not allowed",
+            "Permission denied. Run as administrator (on Linux, join the retail group).",
+        ),
+        ("the server is not running", "The server is not running."),
+    ];
+    known
+        .iter()
+        .find(|(k, _)| msg.contains(k))
+        .map_or(msg, |(_, en)| tr(en).to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn errors_say_why_the_server_was_not_reached() {
+        let _language = crate::i18n::tests::LANGUAGE
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::i18n::set(crate::i18n::LangPref::En);
+        let timeout = br#"{"error":"contacting https://vpn.example.com: connecting to 203.0.113.5:443 timed out","reason":"timeout"}"#;
+        assert_eq!(
+            api_error(timeout, 400),
+            "No answer from the server\nThe network may block it, or the server is off"
+        );
+        // No reason: the known message
+        let key =
+            br#"{"error":"registration rejected (HTTP 401): invalid, used or expired auth key"}"#;
+        assert_eq!(
+            api_error(key, 400),
+            "The invite code or auth key is wrong, already used, or expired."
+        );
+        assert_eq!(api_error(b"not json", 502), "HTTP 502");
+    }
+}

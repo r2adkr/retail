@@ -3563,6 +3563,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "retail-client"
+version = "1.2.5"
+dependencies = [
+ "flate2",
+ "libc",
+ "retail-proto",
+ "serde",
+ "serde_json",
+ "windows-sys 0.61.2",
+ "zip",
+]
+
+[[package]]
 name = "retail-control"
 version = "1.2.5"
 dependencies = [
@@ -3640,7 +3653,6 @@ dependencies = [
  "ab_glyph",
  "arboard",
  "block2 0.6.2",
- "flate2",
  "ksni",
  "libc",
  "memmap2",
@@ -3648,6 +3660,7 @@ dependencies = [
  "objc2-app-kit 0.3.2",
  "objc2-foundation 0.3.2",
  "qrcode",
+ "retail-client",
  "retail-proto",
  "serde",
  "serde_json",
@@ -3656,7 +3669,6 @@ dependencies = [
  "tray-icon",
  "windows-sys 0.61.2",
  "winit",
- "zip",
 ]
 
 [[package]]

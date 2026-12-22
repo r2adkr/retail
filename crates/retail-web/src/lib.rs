@@ -617,7 +617,12 @@ async fn upload(
             n.to_string()
         }
     };
-    let mut wanted = vec![exe("retail-tray"), exe("retaild"), exe("retail")];
+    let mut wanted = vec![
+        exe("retail-tray"),
+        exe("retaild"),
+        exe("retail"),
+        exe("retail-app"),
+    ];
     if os == "windows" {
         wanted.push("wintun.dll".into());
     }

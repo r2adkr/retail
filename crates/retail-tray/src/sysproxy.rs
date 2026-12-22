@@ -12,7 +12,7 @@ pub fn spawn(addr: std::net::SocketAddr) {
         .spawn(move || {
             let mut sent: Option<Vec<String>> = None;
             loop {
-                let server = crate::api::status_blocking(addr)
+                let server = retail_client::local::status_blocking(addr)
                     .ok()
                     .and_then(|s| s.server);
                 if let Some(server) = server {
@@ -22,7 +22,8 @@ pub fn spawn(addr: std::net::SocketAddr) {
                             proxies: proxies.clone(),
                         })
                         .unwrap_or_default();
-                        if crate::api::post_blocking(addr, "/proxy/system", &body).is_ok() {
+                        if retail_client::local::post_blocking(addr, "/proxy/system", &body).is_ok()
+                        {
                             sent = Some(proxies);
                         }
                     }

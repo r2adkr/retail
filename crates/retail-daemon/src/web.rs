@@ -143,11 +143,10 @@ impl retail_web::Backend for Glue {
             if !STANDARD.contains(&variant.as_str()) {
                 return Err("no official build of that client".into());
             }
-            let (os, _) = variant.split_once('-').unwrap_or_default();
             // The whole set goes to the clients folder, which wins over this
             // device's own programs when those lack a file
             let dir = retail_web::clients_dir(&self.state_dir).join(&variant);
-            crate::releases::fetch(&variant, &wanted(os), &dir)
+            crate::releases::fetch(&variant, &wanted(&variant), &dir)
                 .await
                 .map_err(text)
         })
@@ -183,13 +182,15 @@ fn source(id: &str, dir: &Path) -> Option<ClientSource> {
         missing.push(exe("retail-tray", os));
     }
     let mut files = Vec::new();
-    for name in wanted(os).into_iter().skip(1) {
+    for name in wanted(id).into_iter().skip(1) {
         let path = dir.join(&name);
         if path.is_file() {
             files.push((name, path));
-        } else {
+        } else if name != exe("retail-app", os) {
             missing.push(name);
         }
+        // Without the main app the installer still works, and the daemon it
+        // installs adds it (update.rs)
     }
     let fetchable = STANDARD.contains(&id) && crate::releases::base().is_some();
     Some(ClientSource {
@@ -204,12 +205,17 @@ fn source(id: &str, dir: &Path) -> Option<ClientSource> {
 }
 
 /// The tray first, then what installs next to it
-fn wanted(os: &str) -> Vec<String> {
+fn wanted(id: &str) -> Vec<String> {
+    let os = id.split('-').next().unwrap_or(id);
     let mut w = vec![
         exe("retail-tray", os),
         exe("retaild", os),
         exe("retail", os),
     ];
+    // There is none for 32-bit ARM
+    if id != "linux-arm" {
+        w.push(exe("retail-app", os));
+    }
     if os == "windows" {
         w.push("wintun.dll".to_string());
     }

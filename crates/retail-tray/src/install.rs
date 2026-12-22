@@ -289,7 +289,7 @@ pub fn run(args: &[String]) -> Option<i32> {
             &[("name", &manifest.network)],
         )
     };
-    let status = crate::api::status_blocking(api_addr()).ok();
+    let status = retail_client::local::status_blocking(api_addr()).ok();
     let installed = status.is_some() || bin_dir(&opts).join(exe("retaild")).is_file();
     // retail already here and in another network: switch rather than install
     let current = invite.as_ref().and_then(|invite| {
@@ -550,7 +550,7 @@ fn show_tray(opts: &Opts) {
     }
     use std::process::Stdio;
     let _ = std::process::Command::new(bin_dir(opts).join(exe("retail-tray")))
-        .arg("--show")
+        .arg("--popup")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -792,7 +792,7 @@ fn wait_for_daemon() -> Result<retail_proto::api::StatusResponse, String> {
     let addr = api_addr();
     let start = Instant::now();
     loop {
-        match crate::api::trusted_status(addr) {
+        match retail_client::local::trusted_status(addr) {
             Ok(s) => return Ok(s),
             Err(_) if start.elapsed() < API_WAIT => std::thread::sleep(Duration::from_millis(300)),
             Err(e) => return Err(trf("retaild did not start: {error}", &[("error", &e)])),
@@ -815,7 +815,7 @@ fn join(invite: &str, switch: bool) -> Result<(), String> {
         && start.elapsed() < API_WAIT
     {
         std::thread::sleep(Duration::from_millis(500));
-        match crate::api::trusted_status(addr) {
+        match retail_client::local::trusted_status(addr) {
             Ok(s) => status = s,
             Err(_) => break,
         }
@@ -835,7 +835,7 @@ fn join(invite: &str, switch: bool) -> Result<(), String> {
         ..Default::default()
     })
     .map_err(|e| e.to_string())?;
-    crate::api::post_blocking_timeout(addr, "/up", &body, Duration::from_secs(60))
+    retail_client::local::post_blocking_timeout(addr, "/up", &body, Duration::from_secs(60))
         .map_err(|e| trf("Joining failed: {error}", &[("error", &e)]))
 }
 
@@ -856,7 +856,7 @@ fn uninstall(o: &Opts, me: &Path) -> Result<(), String> {
         crate::app_entry::remove(&dir);
     }
     end_other_tray_apps();
-    for name in ["retaild", "retail", "retail-tray"] {
+    for name in ["retaild", "retail", "retail-tray", "retail-app"] {
         let _ = std::fs::remove_file(dir.join(exe(name)));
     }
     if cfg!(windows) {
@@ -896,25 +896,22 @@ fn remove_dir_later(dir: &Path, pings: u32) -> std::io::Result<std::process::Chi
         .spawn()
 }
 
-/// The tray apps still running, every signed-in user's, but not this
-/// process (which is one of the same program)
+/// The tray and main apps still running, every signed-in user's, but not
+/// this process (which is one of the same program)
 fn end_other_tray_apps() {
     #[cfg(windows)]
-    let _ = run_quiet(
-        "taskkill",
-        &[
-            "/F",
-            "/IM",
-            "retail-tray.exe",
-            "/FI",
-            &format!("PID ne {}", std::process::id()),
-        ],
-    );
+    for name in ["retail-tray.exe", "retail-app.exe"] {
+        let me = format!("PID ne {}", std::process::id());
+        let _ = run_quiet("taskkill", &["/F", "/IM", name, "/FI", &me]);
+    }
     #[cfg(unix)]
-    if let Ok(out) = std::process::Command::new("pgrep")
-        .args(["-x", "retail-tray"])
-        .output()
-    {
+    for name in ["retail-tray", "retail-app"] {
+        let Ok(out) = std::process::Command::new("pgrep")
+            .args(["-x", name])
+            .output()
+        else {
+            continue;
+        };
         let me = std::process::id().to_string();
         for pid in String::from_utf8_lossy(&out.stdout)
             .split_whitespace()

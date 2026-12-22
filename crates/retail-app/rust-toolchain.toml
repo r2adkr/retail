@@ -1,0 +1,4 @@
+# gpui follows the latest stable Rust, ahead of the other programs
+[toolchain]
+channel = "1.100.1"
+components = ["clippy"]

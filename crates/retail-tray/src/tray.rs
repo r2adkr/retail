@@ -87,38 +87,6 @@ impl Tray {
     }
 }
 
-/// retail.app opened (from Finder, Launchpad, Spotlight) while this one
-/// runs: macOS only makes it the active app, which shows the popup here.
-/// Started hidden (`open -g`) it is not active at first.
-#[cfg(target_os = "macos")]
-pub fn on_activate(proxy: EventLoopProxy<UserEvent>) {
-    use objc2_app_kit::{NSApplication, NSApplicationDidBecomeActiveNotification};
-    use objc2_foundation::{MainThreadMarker, NSNotification, NSNotificationCenter};
-    use std::ptr::NonNull;
-
-    let Some(mtm) = MainThreadMarker::new() else {
-        return;
-    };
-    let p = proxy.clone();
-    let block = block2::RcBlock::new(move |_: NonNull<NSNotification>| {
-        let _ = p.send_event(UserEvent::Activated);
-    });
-    // SAFETY: the name is AppKit's constant; the block only sends an event
-    let token = unsafe {
-        NSNotificationCenter::defaultCenter().addObserverForName_object_queue_usingBlock(
-            Some(NSApplicationDidBecomeActiveNotification),
-            None,
-            None,
-            &block,
-        )
-    };
-    // Observes for as long as the program runs
-    std::mem::forget(token);
-    if NSApplication::sharedApplication(mtm).isActive() {
-        let _ = proxy.send_event(UserEvent::Activated);
-    }
-}
-
 #[cfg(any(windows, target_os = "macos"))]
 fn make_icon(connected: bool) -> Result<tray_icon::Icon, String> {
     let size = if cfg!(target_os = "macos") { 44 } else { 32 };

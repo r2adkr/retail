@@ -5,3 +5,4 @@
 wintun.dll
 packaging/docker/.env
 vendor/*/target
+crates/*/target

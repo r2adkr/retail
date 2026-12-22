@@ -1,8 +1,11 @@
 [workspace]
 resolver = "2"
-exclude = ["vendor"]
+# The main app needs a newer Rust and brings hundreds of crates of its own, so
+# it has its own lock file and the other programs do not build them
+exclude = ["vendor", "crates/retail-app"]
 members = [
     "crates/retail-proto",
+    "crates/retail-client",
     "crates/retail-control",
     "crates/retail-daemon",
     "crates/retail-cli", "crates/retail-tray",
@@ -15,6 +18,7 @@ edition = "2024"
 license = "Apache-2.0"
 
 [workspace.dependencies]
+retail-client = { path = "crates/retail-client" }
 retail-proto = { path = "crates/retail-proto" }
 anyhow = "1"
 axum = { version = "0.8.9", features = ["ws"] }

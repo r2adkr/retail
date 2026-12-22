@@ -4,12 +4,15 @@
 use std::time::{Duration, Instant};
 
 use retail_proto::Key;
-use retail_proto::api::{BackendState, FailReason, PeerStatus, StatusResponse, UpdateStage};
+use retail_proto::api::{BackendState, PeerStatus, StatusResponse, UpdateStage};
 use tiny_skia::{Color, Pixmap, Rect};
 
 use crate::draw::{Canvas, Theme, contains, mix, shade, with_alpha};
 use crate::i18n::{tr, trf};
 use crate::text::{Fonts, Weight};
+use retail_client::words::{
+    Tone, ago, conflict_text, duration, error_text, path_line, status_line,
+};
 use retail_proto::quality::{self, Grade};
 
 pub const WIDTH: f32 = 340.0;
@@ -37,6 +40,15 @@ const STALE_HANDSHAKE: u64 = 180;
 /// Windows 11 rounds the window itself (8 px, see `round_corners`). Elsewhere
 /// the window is a plain rectangle.
 pub const CORNER: f32 = if cfg!(windows) { 8.0 } else { 0.0 };
+
+fn tone_color(tone: Tone, t: &Theme) -> Color {
+    match tone {
+        Tone::Good => t.accent,
+        Tone::Fair => t.amber,
+        Tone::Off => t.gray,
+        Tone::Bad => t.red,
+    }
+}
 
 #[derive(Clone)]
 pub enum View {
@@ -617,23 +629,10 @@ impl Ui {
             View::Loading => (tr("Starting…"), t.gray),
             View::Offline if self.daemon.restarting() => (tr("Restarting retail…"), t.amber),
             View::Offline => (tr("retaild is not running"), t.red),
-            View::Status(s) => match (s.state, s.control_connected) {
-                (BackendState::NeedsLogin, _) => (tr("Login needed"), t.amber),
-                (BackendState::Stopped, _) => (tr("Disconnected"), t.gray),
-                (BackendState::Running, _)
-                    if s.prefs.exit_node.is_some() && s.exit_routes_active == Some(false) =>
-                {
-                    (tr("Exit Node routing failed"), t.red)
-                }
-                (BackendState::Running, true) => match exit_in_use(s) {
-                    Some((_, false)) => (tr("Connected · internet via exit node"), t.accent),
-                    Some((_, true)) => (tr("Exit node offline · internet blocked"), t.red),
-                    None => (tr("Connected"), t.accent),
-                },
-                (BackendState::Running, false) => {
-                    (tr("Connected · can't reach the server"), t.amber)
-                }
-            },
+            View::Status(s) => {
+                let (label, tone) = status_line(s);
+                (label, tone_color(tone, t))
+            }
         };
         let label = match self.pending {
             Some((true, _)) if !self.is_running() => tr("Connecting…"),
@@ -801,20 +800,8 @@ impl Ui {
                 );
             }
             let relayed = p.path.as_deref() == Some("relay");
-            let (dot, path) = match (p.online, p.endpoint) {
-                (_, Some(_)) => (t.accent, tr("Direct").to_string()),
-                (_, None) if relayed && p.relay_via.is_some() => {
-                    let via = p.relay_via.as_deref().unwrap_or_default();
-                    (t.amber, trf("Via {name}", &[("name", &via)]))
-                }
-                // The relay is the server: down with it
-                (_, None) if relayed && !s.control_connected => {
-                    (t.amber, tr("Relay unavailable").to_string())
-                }
-                (_, None) if relayed => (t.amber, tr("Relay").to_string()),
-                (true, None) => (t.amber, tr("Connecting…").to_string()),
-                (false, None) => (t.gray, tr("Offline").to_string()),
-            };
+            let (path, tone) = path_line(s, p);
+            let dot = tone_color(tone, t);
             // Still looking for a way: a ring, not a dot
             if p.online && p.endpoint.is_none() && !relayed {
                 c.stroke_rrect_w(PAD + 0.5, y + ROW_H / 2.0 - 4.5, 9.0, 9.0, 4.5, 1.8, dot);
@@ -1177,114 +1164,5 @@ impl Ui {
             self.regions.push((r, action));
             iy += MENU_ITEM_H;
         }
-    }
-}
-
-/// The exit node in use (hostname) and whether it is unreachable
-/// What goes in the red box under the devices: a line, and maybe a hint
-fn error_text(s: &StatusResponse) -> Option<(String, Option<String>)> {
-    if s.key_expired {
-        return Some((
-            tr("Key expired · ask the admin to renew it").to_string(),
-            None,
-        ));
-    }
-    if let Some(p) = s
-        .problem
-        .as_ref()
-        .filter(|_| s.state == BackendState::Running && !s.control_connected)
-    {
-        return Some(match reason_text(p.reason) {
-            Some((what, hint)) => (what.to_string(), Some(hint.to_string())),
-            None => (
-                tr("Can't reach the server").to_string(),
-                Some(p.detail.clone()),
-            ),
-        });
-    }
-    s.last_error.clone().map(|e| (e, None))
-}
-
-/// In the same place, as advice rather than an error: another VPN uses the
-/// same addresses
-fn conflict_text(s: &StatusResponse) -> Option<(String, Option<String>)> {
-    let c = s.conflict.as_ref()?;
-    let program = c.program().unwrap_or_else(|| tr("another VPN").into());
-    Some((
-        tr("Some devices may be unreachable").to_string(),
-        Some(trf("Try pausing {program}.", &[("program", &program)])),
-    ))
-}
-
-/// Why the server cannot be reached, and what to do: a line each
-pub fn reason_text(r: FailReason) -> Option<(&'static str, &'static str)> {
-    let (what, hint) = match r {
-        FailReason::Timeout => (
-            "No answer from the server",
-            "The network may block it, or the server is off",
-        ),
-        FailReason::Refused => (
-            "The server refused the connection",
-            "Is retail running on the server's computer?",
-        ),
-        FailReason::Reset => (
-            "The connection was cut on the way",
-            "This network may be blocking VPN connections",
-        ),
-        FailReason::Dns => (
-            "Could not look up the server's name",
-            "Check this device's internet connection",
-        ),
-        FailReason::Unreachable => ("No route to the server", "Check that this device is online"),
-        FailReason::Intercepted => (
-            "Something answered in the server's place",
-            "A filtering proxy or a Wi-Fi sign-in page",
-        ),
-        FailReason::Rejected => (
-            "The server turned this device away",
-            "Ask the administrator for a new invite",
-        ),
-        FailReason::ProxyAuth => (
-            "The network's proxy wants a sign-in",
-            "Set one with retail set --proxy",
-        ),
-        FailReason::ServerError => (
-            "The server answered with an error",
-            "It may be starting up; retail keeps trying",
-        ),
-        FailReason::Other => return None,
-    };
-    Some((tr(what), tr(hint)))
-}
-
-fn exit_in_use(s: &StatusResponse) -> Option<(String, bool)> {
-    let key = s.active_exit_node()?;
-    Some(match s.peers.iter().find(|p| p.node_key == key) {
-        Some(p) => (p.hostname.clone(), !(p.online && p.exit_node)),
-        None => (String::new(), true),
-    })
-}
-
-/// A length of time in its two largest units
-pub fn duration(secs: u64) -> String {
-    match secs {
-        0..=59 => trf("{n} s", &[("n", &secs)]),
-        60..=3599 => trf("{n} min", &[("n", &(secs / 60))]),
-        3600..=86_399 => trf(
-            "{h} h {m} min",
-            &[("h", &(secs / 3600)), ("m", &(secs % 3600 / 60))],
-        ),
-        _ => trf(
-            "{d} d {h} h",
-            &[("d", &(secs / 86_400)), ("h", &(secs % 86_400 / 3600))],
-        ),
-    }
-}
-
-fn ago(secs: u64) -> String {
-    match secs {
-        0..=59 => trf("{n} s ago", &[("n", &secs)]),
-        60..=3599 => trf("{n} min ago", &[("n", &(secs / 60))]),
-        _ => trf("{n} h ago", &[("n", &(secs / 3600))]),
     }
 }

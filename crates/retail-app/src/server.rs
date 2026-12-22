@@ -1,0 +1,1225 @@
+//! The network hosted on this device: opening it, its invites and devices.
+//! What the tray app's server window does, laid out for a wide window: parts
+//! in a sidebar, lists as tables, forms and codes over the window.
+
+use std::time::{Duration, Instant};
+
+use gpui::{
+    AnyElement, AppContext, ClipboardItem, Context, Entity, EventEmitter, FontWeight,
+    InteractiveElement, IntoElement, ParentElement, Render, SharedString,
+    StatefulInteractiveElement, Styled, Subscription, Window, canvas, div, fill, point,
+    prelude::FluentBuilder, px, rgb, size,
+};
+use gpui_component::button::{Button, ButtonVariants, Toggle, ToggleGroup, ToggleVariants};
+use gpui_component::input::{Input, InputEvent, InputState};
+use gpui_component::menu::{DropdownMenu, PopupMenuItem};
+use gpui_component::scroll::ScrollableElement;
+use gpui_component::switch::Switch;
+use gpui_component::theme::ActiveTheme;
+use gpui_component::{Disableable, Icon, IconName, Sizable};
+use retail_client::i18n::{tr, trf};
+use retail_client::local;
+use retail_client::server;
+use retail_client::words::Tone;
+use retail_proto::api::{
+    InviteRequest, InviteResponse, ServerInvite, ServerNode, ServerStartRequest, ServerStatus,
+    TunnelRequest,
+};
+
+use crate::sends::{Installer, Sends};
+use crate::view::{Colors, api, dot, side_button};
+
+/// How long a step that cannot be taken back waits for its second click
+const ARMED: Duration = Duration::from_secs(4);
+/// Opening the server asks the router for ports first
+const WAIT: Duration = Duration::from_secs(30);
+
+/// Said in the window's message line: a text, and whether something failed
+pub struct Said(pub String, pub bool);
+
+/// The page is left with its back button
+pub struct Back;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Part {
+    Devices,
+    Invites,
+    Connection,
+}
+
+/// Steps that cannot be taken back
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Step {
+    Stop,
+    Remove(i64),
+    Revoke(i64),
+    NewCode(i64),
+}
+
+/// A code on screen
+struct Shown {
+    title: String,
+    code: String,
+    /// One-time invites expire; named ones say so in the list
+    expires_at: Option<i64>,
+}
+
+/// The form for a new invite
+struct Draft {
+    /// Several devices, with a name, or one
+    multi: bool,
+    /// Hours, `None` for never
+    ttl: Option<u64>,
+}
+
+pub struct Server {
+    /// `None` until retaild has answered once
+    status: Option<Result<ServerStatus, String>>,
+    /// The network this device is in, if it is not the one hosted here
+    pub other: Option<String>,
+    /// A change was sent and has not been answered
+    busy: bool,
+    armed: Option<(Step, Instant)>,
+    part: Part,
+    draft: Option<Draft>,
+    name: Entity<InputState>,
+    shown: Option<Shown>,
+    /// Goes up when the page is left: a code that arrives later is not shown
+    visit: usize,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl EventEmitter<Said> for Server {}
+impl EventEmitter<Back> for Server {}
+
+impl Server {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let name = cx.new(|cx| InputState::new(window, cx).placeholder(tr("e.g. Family")));
+        let subscriptions = vec![
+            cx.subscribe(&name, |this, _, e: &InputEvent, cx| match e {
+                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter { .. } => this.create(cx),
+                _ => {}
+            }),
+            cx.observe(&Sends::global(cx), |_, _, cx| cx.notify()),
+            cx.observe_keystrokes(|this, e, _, cx| {
+                if e.keystroke.key == "escape" {
+                    this.close_over(cx);
+                }
+            }),
+        ];
+        Server {
+            status: None,
+            other: None,
+            busy: false,
+            armed: None,
+            part: Part::Devices,
+            draft: None,
+            name,
+            shown: None,
+            visit: 0,
+            _subscriptions: subscriptions,
+        }
+    }
+
+    /// Codes do not stay behind when the page is left
+    pub fn leave(&mut self) {
+        self.part = Part::Devices;
+        self.shown = None;
+        self.draft = None;
+        self.armed = None;
+        self.visit += 1;
+    }
+
+    pub fn refresh(&mut self, cx: &mut Context<Self>) {
+        let visit = self.visit;
+        cx.spawn(async move |this, cx| {
+            let answer = cx
+                .background_executor()
+                .spawn(async { local::call(api(), "GET", "/server", None, Duration::from_secs(3)) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                // What a change under way answers is newer
+                if this.visit == visit && !this.busy {
+                    this.status = Some(answer);
+                    this.settle(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// After a new status
+    fn settle(&mut self, cx: &mut Context<Self>) {
+        if !matches!(&self.status, Some(Ok(s)) if s.running) {
+            self.shown = None;
+            self.draft = None;
+        }
+        cx.notify();
+    }
+
+    /// Has retaild do something and gives its answer to `then`; a failure is
+    /// said
+    fn ask<T: serde::de::DeserializeOwned + Send + 'static>(
+        &mut self,
+        path: String,
+        body: impl serde::Serialize,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
+    ) {
+        if self.busy {
+            return;
+        }
+        self.busy = true;
+        cx.notify();
+        let body = serde_json::to_string(&body).unwrap_or_default();
+        cx.spawn(async move |this, cx| {
+            let answer = cx
+                .background_executor()
+                .spawn(async move { local::call::<T>(api(), "POST", &path, Some(&body), WAIT) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.busy = false;
+                match answer {
+                    Ok(v) => then(this, v, cx),
+                    Err(e) => cx.emit(Said(e.replace('\n', ". "), true)),
+                }
+                this.refresh(cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// The same for what answers with the new status
+    fn change(&mut self, path: String, body: impl serde::Serialize, cx: &mut Context<Self>) {
+        self.ask(path, body, cx, |this, s: ServerStatus, cx| {
+            this.status = Some(Ok(s));
+            this.settle(cx);
+        });
+    }
+
+    fn is_armed(&self, step: Step) -> bool {
+        self.armed
+            .is_some_and(|(s, at)| s == step && at.elapsed() < ARMED)
+    }
+
+    /// The first time only asks to be clicked again
+    fn step(&mut self, step: Step, cx: &mut Context<Self>) {
+        if !self.is_armed(step) {
+            self.armed = Some((step, Instant::now()));
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(ARMED).await;
+                let _ = this.update(cx, |_, cx| cx.notify());
+            })
+            .detach();
+            cx.notify();
+            return;
+        }
+        if self.busy {
+            return;
+        }
+        self.armed = None;
+        let empty = serde_json::json!({});
+        match step {
+            Step::Stop => self.change("/server/stop".into(), empty, cx),
+            Step::Remove(id) => self.change(format!("/server/nodes/{id}/delete"), empty, cx),
+            Step::Revoke(id) => {
+                self.shown = None;
+                let path = format!("/server/invites/{id}/revoke");
+                self.ask(path, empty, cx, |_, _: serde_json::Value, _| {});
+            }
+            Step::NewCode(id) => {
+                let Some(name) = self.invite_name(id) else {
+                    return;
+                };
+                let title = trf("Invite '{name}'", &[("name", &name)]);
+                let req = InviteRequest {
+                    name: Some(name),
+                    ..Default::default()
+                };
+                let said = tr(
+                    "New code made. The old code and the installers that contain it no longer work.",
+                );
+                self.invite(req, title, Some(said), cx);
+            }
+        }
+    }
+
+    fn invite_name(&self, id: i64) -> Option<String> {
+        let Some(Ok(s)) = &self.status else {
+            return None;
+        };
+        s.invites.iter().find(|i| i.id == id)?.name.clone()
+    }
+
+    /// Makes a code and shows it
+    fn invite(
+        &mut self,
+        req: InviteRequest,
+        title: String,
+        said: Option<&'static str>,
+        cx: &mut Context<Self>,
+    ) {
+        let (visit, one_time) = (self.visit, req.name.is_none());
+        self.ask(
+            "/server/invite".into(),
+            req,
+            cx,
+            move |this, r: InviteResponse, cx| {
+                if this.visit == visit {
+                    this.draft = None;
+                    this.shown = Some(Shown {
+                        title,
+                        code: r.code,
+                        expires_at: one_time.then_some(r.expires_at),
+                    });
+                }
+                if let Some(text) = said {
+                    cx.emit(Said(text.into(), false));
+                }
+            },
+        );
+    }
+
+    fn open_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.shown = None;
+        self.draft = Some(Draft {
+            multi: true,
+            ttl: None,
+        });
+        self.name.update(cx, |n, cx| {
+            n.set_value("", window, cx);
+            n.focus(window, cx);
+        });
+        cx.notify();
+    }
+
+    fn draft_name(&self, cx: &Context<Self>) -> String {
+        self.name.read(cx).value().trim().to_string()
+    }
+
+    /// Makes the invite in the form
+    fn create(&mut self, cx: &mut Context<Self>) {
+        let Some(d) = &self.draft else { return };
+        if !d.multi {
+            let title = tr("One-time invite").into();
+            return self.invite(InviteRequest::default(), title, None, cx);
+        }
+        let name = self.draft_name(cx);
+        if name.is_empty() {
+            return;
+        }
+        let exists = matches!(&self.status, Some(Ok(s))
+            if s.invites.iter().any(|i| i.name.as_deref() == Some(name.as_str())));
+        let said = exists.then(|| {
+            tr(
+                "An invite with this name exists: its code was replaced, and the old one no longer works.",
+            )
+        });
+        let title = trf("Invite '{name}'", &[("name", &name)]);
+        let req = InviteRequest {
+            name: Some(name),
+            ttl_hours: d.ttl,
+            ..Default::default()
+        };
+        self.invite(req, title, said, cx);
+    }
+
+    /// The code of a named invite, on screen or to the clipboard
+    fn code(&mut self, id: i64, copy: bool, cx: &mut Context<Self>) {
+        let visit = self.visit;
+        let path = format!("/server/invites/{id}/code");
+        let empty = serde_json::json!({});
+        self.ask(path, empty, cx, move |this, r: InviteResponse, cx| {
+            if this.visit != visit {
+                return;
+            }
+            if copy {
+                return this.copy_code(r.code, cx);
+            }
+            let name = this.invite_name(id).unwrap_or_default();
+            this.draft = None;
+            this.shown = Some(Shown {
+                title: trf("Invite '{name}'", &[("name", &name)]),
+                code: r.code,
+                expires_at: None,
+            });
+        });
+    }
+
+    fn copy_code(&mut self, code: String, cx: &mut Context<Self>) {
+        cx.write_to_clipboard(ClipboardItem::new_string(code));
+        cx.emit(Said(tr("Invite code copied.").into(), false));
+    }
+
+    fn open_web(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            let opened = cx
+                .background_executor()
+                .spawn(async { server::open_web(api()) })
+                .await;
+            if let Err(e) = opened {
+                let _ = this.update(cx, |_, cx| cx.emit(Said(e.replace('\n', ". "), true)));
+            }
+        })
+        .detach();
+    }
+
+    /// Closes the form or the code over the window
+    fn close_over(&mut self, cx: &mut Context<Self>) {
+        self.draft = None;
+        self.shown = None;
+        cx.notify();
+    }
+
+    // --- Drawing ---
+
+    /// The form for a new invite or a code, over the whole window
+    pub fn over(&self, c: Colors, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let content = match (&self.draft, &self.shown) {
+            (Some(d), _) => self.form(d, c, cx),
+            (None, Some(s)) => self.on_screen(s, c, cx),
+            (None, None) => return None,
+        };
+        let veil = gpui::Hsla::from(rgb(0x000000)).opacity(0.45);
+        Some(
+            div()
+                .id("over")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .bg(veil)
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_click(cx.listener(|this, _, _, cx| this.close_over(cx)))
+                .child(
+                    div()
+                        .id("over-card")
+                        // A click beside it closes, one in it does not
+                        .on_click(|_, _, cx| cx.stop_propagation())
+                        .p_6()
+                        .rounded(px(14.))
+                        .shadow_lg()
+                        .bg(c.bg)
+                        .border_1()
+                        .border_color(c.border)
+                        .child(content),
+                )
+                .into_any_element(),
+        )
+    }
+
+    fn form(&self, d: &Draft, c: Colors, cx: &mut Context<Self>) -> AnyElement {
+        let ready = !self.busy && (!d.multi || !self.draft_name(cx).is_empty());
+        let label = |text| div().text_sm().text_color(c.dim).child(text);
+        div()
+            .w(px(400.))
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(
+                div()
+                    .text_lg()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(tr("New invite")),
+            )
+            .child(choices(
+                "kind",
+                &[
+                    (tr("Multi-device"), d.multi, true),
+                    (tr("One-time"), !d.multi, false),
+                ],
+                cx.listener(|this, multi: &bool, _, cx| {
+                    if let Some(d) = &mut this.draft {
+                        d.multi = *multi;
+                    }
+                    cx.notify();
+                }),
+            ))
+            .when(d.multi, |card| {
+                card.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(label(tr("Name")))
+                        .child(Input::new(&self.name)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(label(tr("Expires")))
+                        .child(choices(
+                            "ttl",
+                            &[
+                                (tr("No expiry"), d.ttl.is_none(), None),
+                                (tr("7 days"), d.ttl == Some(168), Some(168)),
+                                (tr("30 days"), d.ttl == Some(720), Some(720)),
+                            ],
+                            cx.listener(|this, ttl: &Option<u64>, _, cx| {
+                                if let Some(d) = &mut this.draft {
+                                    d.ttl = *ttl;
+                                }
+                                cx.notify();
+                            }),
+                        )),
+                )
+            })
+            .when(!d.multi, |card| {
+                card.child(label(tr("One device can join once within 24 hours.")))
+            })
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        Button::new("cancel")
+                            .outline()
+                            .label(tr("Cancel"))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.draft = None;
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("create")
+                            .primary()
+                            .label(tr("Create"))
+                            .disabled(!ready)
+                            .on_click(cx.listener(|this, _, _, cx| this.create(cx))),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// A code with its QR code
+    fn on_screen(&self, s: &Shown, c: Colors, cx: &mut Context<Self>) -> AnyElement {
+        let code = s.code.clone();
+        div()
+            .debug_selector(|| "code".into())
+            .w(px(320.))
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap_4()
+            .text_center()
+            .child(
+                div()
+                    .w_full()
+                    .truncate()
+                    .text_lg()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(s.title.clone()),
+            )
+            .child(qr(&s.code))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(c.dim)
+                    .child(tr(
+                        "Paste it into retail settings on the other device to join.",
+                    ))
+                    .children(s.expires_at.map(server::one_time_left)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        Button::new("close-code")
+                            .outline()
+                            .label(tr("Close"))
+                            .on_click(cx.listener(|this, _, _, cx| this.close_over(cx))),
+                    )
+                    .child(
+                        Button::new("copy-code")
+                            .primary()
+                            .icon(IconName::Copy)
+                            .label(tr("Copy code"))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.copy_code(code.clone(), cx);
+                            })),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    fn back(&self, c: Colors, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        side_button("back", IconName::ArrowLeft, tr("Back"), c)
+            .debug_selector(|| "back".into())
+            .on_click(cx.listener(|_, _, _, cx| cx.emit(Back)))
+    }
+
+    fn web_button(&self, cx: &mut Context<Self>) -> Button {
+        Button::new("web")
+            .icon(IconName::Globe)
+            .label(tr("Manage on the web"))
+            .on_click(cx.listener(|this, _, _, cx| this.open_web(cx)))
+    }
+
+    /// No server runs here: what one is for, and the button to open it
+    fn idle(&self, s: &ServerStatus, c: Colors, cx: &mut Context<Self>) -> AnyElement {
+        let moves = self.other.as_ref().map(|other| {
+            trf(
+                "This device is connected to {other}. Opening a server moves it to the new network; {other} stays in the server list in Settings.",
+                &[("other", other)],
+            )
+        });
+        self.alone(c, cx)
+            .child(
+                div()
+                    .size(px(56.))
+                    .rounded(px(16.))
+                    .bg(c.accent.opacity(0.14))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(Icon::new(IconName::Network).large().text_color(c.accent)),
+            )
+            .child(
+                div()
+                    .text_2xl()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(tr("Open a network")),
+            )
+            .child(div().max_w(px(480.)).text_center().text_color(c.dim).child(tr(
+                "Run the server for your own network on this device. Other devices join with an invite code or QR code; retail opens the ports on your router automatically where it can.",
+            )))
+            .children(moves.map(|t| notice(t, c.amber).max_w(px(480.))))
+            .children(s.last_error.clone().map(|e| notice(e, c.red).max_w(px(480.))))
+            .child(
+                div()
+                    .mt_2()
+                    .flex()
+                    .gap_2()
+                    .child(
+                        Button::new("open-server")
+                            .debug_selector(|| "open-server".into())
+                            .primary()
+                            .label(if self.busy {
+                                tr("Opening…")
+                            } else {
+                                tr("Open server")
+                            })
+                            .loading(self.busy)
+                            .disabled(self.busy)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                let req = ServerStartRequest {
+                                    join: true,
+                                    ..Default::default()
+                                };
+                                this.change("/server/start".into(), req, cx);
+                            })),
+                    )
+                    .child(self.web_button(cx).outline()),
+            )
+            .into_any_element()
+    }
+
+    /// The whole page, for one thing in its middle
+    fn alone(&self, c: Colors, cx: &mut Context<Self>) -> gpui::Div {
+        div()
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .items_center()
+            .justify_center()
+            .gap_3()
+            .p_8()
+            .child(div().absolute().top_2().left_2().child(self.back(c, cx)))
+    }
+
+    fn running(&self, s: &ServerStatus, c: Colors, cx: &mut Context<Self>) -> AnyElement {
+        let content = match self.part {
+            Part::Devices => self.devices(s, c, cx),
+            Part::Invites => self.invites(s, c, cx),
+            Part::Connection => self.connection(s, c, cx),
+        };
+        div()
+            .size_full()
+            .flex()
+            .child(self.sidebar(s, c, cx))
+            .child(
+                div().flex_1().min_w_0().h_full().child(
+                    div()
+                        .id(("part", self.part as usize))
+                        .size_full()
+                        .child(div().p_6().flex().flex_col().gap_4().child(content))
+                        .overflow_y_scrollbar(),
+                ),
+            )
+            .into_any_element()
+    }
+
+    fn sidebar(&self, s: &ServerStatus, c: Colors, cx: &mut Context<Self>) -> impl IntoElement {
+        let parts = [
+            (Part::Devices, IconName::HardDrive, s.nodes.len()),
+            (
+                Part::Invites,
+                IconName::CircleUser,
+                server::invites(s).len(),
+            ),
+            (Part::Connection, IconName::Globe, 0),
+        ];
+        let rows = parts.map(|(part, icon, count)| {
+            let label = match part {
+                Part::Devices => tr("Devices"),
+                Part::Invites => tr("Invites"),
+                Part::Connection => tr("Connection"),
+            };
+            // Something there keeps devices from reaching the server
+            let trouble = part == Part::Connection && s.notice.is_some();
+            side_button(label, icon, label, c)
+                .debug_selector(move || format!("{part:?}"))
+                .when(self.part == part, |d| d.bg(c.accent.opacity(0.14)))
+                .child(div().flex_1())
+                .when(count > 0, |d| {
+                    d.child(div().text_xs().text_color(c.dim).child(count.to_string()))
+                })
+                .when(trouble, |d| d.child(dot(c.amber)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.part = part;
+                    this.armed = None;
+                    cx.notify();
+                }))
+        });
+        div()
+            .flex()
+            .flex_col()
+            .w(px(200.))
+            .flex_none()
+            .h_full()
+            .p_2()
+            .gap_1()
+            .bg(c.surface)
+            .border_r_1()
+            .border_color(c.border)
+            .child(self.back(c, cx))
+            .child(
+                div()
+                    .px_2()
+                    .py_2()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(tr("My network")),
+            )
+            .children(rows)
+            .child(div().flex_1())
+            .child(
+                side_button("web", IconName::ExternalLink, tr("Manage on the web"), c)
+                    .on_click(cx.listener(|this, _, _, cx| this.open_web(cx))),
+            )
+    }
+
+    fn new_invite(&self, cx: &mut Context<Self>) -> Button {
+        Button::new("new-invite")
+            .debug_selector(|| "new-invite".into())
+            .primary()
+            .icon(IconName::Plus)
+            .label(tr("Create invite"))
+            .disabled(self.busy)
+            .on_click(cx.listener(|this, _, window, cx| this.open_draft(window, cx)))
+    }
+
+    fn devices(&self, s: &ServerStatus, c: Colors, cx: &mut Context<Self>) -> AnyElement {
+        let online = s.nodes.iter().filter(|n| n.online).count();
+        let count = trf(
+            "{online} of {total} connected",
+            &[("online", &online), ("total", &s.nodes.len())],
+        );
+        let rows: Vec<_> = s.nodes.iter().map(|n| self.node_row(n, c, cx)).collect();
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(title(tr("Devices"), Some(count), c).child(self.new_invite(cx)))
+            .child(if rows.is_empty() {
+                empty(tr("No devices yet. Create an invite to add one."), c)
+            } else {
+                let names = [
+                    (tr("Name"), None),
+                    (tr("Address"), Some(ADDRESS)),
+                    (tr("Status"), Some(STATUS)),
+                    ("", Some(ACTION)),
+                ];
+                table(names, rows, c)
+            })
+            .into_any_element()
+    }
+
+    fn node_row(&self, n: &ServerNode, c: Colors, cx: &mut Context<Self>) -> AnyElement {
+        let os = match n.os.as_str() {
+            "macos" => "macOS",
+            "windows" => "Windows",
+            "linux" => "Linux",
+            other => other,
+        };
+        let kind = if n.exit_node {
+            format!("{os} · {}", tr("Exit node"))
+        } else {
+            os.to_string()
+        };
+        let seen = if n.online {
+            tr("Connected").to_string()
+        } else {
+            server::last_seen(n.last_seen)
+        };
+        let id = n.id;
+        let step = Step::Remove(id);
+        let armed = self.is_armed(step);
+        let remove = self
+            .danger(format!("remove-{id}"), tr("Remove"), step, cx)
+            .debug_selector(move || format!("remove-{id}"))
+            .small();
+        row(c)
+            .child(two_lines(n.hostname.clone(), kind, c))
+            .child(cell(ADDRESS).child(n.ip.to_string()))
+            // The longer words of the second click take the state's place
+            .when(!armed, |d| {
+                d.child(
+                    cell(STATUS)
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .child(dot(if n.online { c.accent } else { c.gray }))
+                        .child(div().min_w_0().truncate().text_color(c.dim).child(seen)),
+                )
+                .child(
+                    cell(ACTION)
+                        .flex()
+                        .justify_end()
+                        .child(remove.ghost().text_color(c.red)),
+                )
+            })
+            .when(armed, |d| {
+                d.child(
+                    cell(STATUS + ACTION + GAP).flex().justify_end().child(
+                        self.danger(format!("remove-{id}"), "", step, cx)
+                            .debug_selector(move || format!("remove-{id}"))
+                            .small(),
+                    ),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn invites(&self, s: &ServerStatus, c: Colors, cx: &mut Context<Self>) -> AnyElement {
+        let list = server::invites(s);
+        let rows: Vec<_> = list.iter().map(|i| self.invite_row(i, c, cx)).collect();
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(title(tr("Invites"), None, c).child(self.new_invite(cx)))
+            .children(installer(Sends::global(cx).read(cx).installer.as_ref(), c))
+            .child(if rows.is_empty() {
+                empty(tr("No invites yet. Create one to add devices."), c)
+            } else {
+                table([], rows, c)
+            })
+            .into_any_element()
+    }
+
+    fn invite_row(&self, i: &ServerInvite, c: Colors, cx: &mut Context<Self>) -> AnyElement {
+        let (id, named) = (i.id, i.name.is_some());
+        let armed = [Step::Revoke(id), Step::NewCode(id)]
+            .into_iter()
+            .find(|s| self.is_armed(*s));
+        let this = cx.entity();
+        let menu = Button::new(SharedString::from(format!("invite-{id}")))
+            .debug_selector(|| format!("invite-{id}"))
+            .ghost()
+            .small()
+            .icon(IconName::Ellipsis)
+            .accessibility_label(server::invite_title(i))
+            .disabled(self.busy)
+            .dropdown_menu_with_anchor(gpui::Anchor::TopRight, move |menu, _, _| {
+                let item = |label: String, run: fn(&mut Server, i64, &mut Context<Server>)| {
+                    let this = this.clone();
+                    PopupMenuItem::new(label)
+                        .on_click(move |_, _, cx| this.update(cx, |this, cx| run(this, id, cx)))
+                };
+                let mut menu = menu;
+                if named {
+                    menu = menu
+                        .item(item(tr("Copy code").into(), |s, id, cx| {
+                            s.code(id, true, cx)
+                        }))
+                        .item(item(tr("New code").into(), |s, id, cx| {
+                            s.step(Step::NewCode(id), cx)
+                        }))
+                        .separator();
+                    for (variant, os) in server::CLIENTS {
+                        let label = trf("Installer for {os}", &[("os", &os)]);
+                        menu = menu.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
+                            Sends::global(cx).update(cx, |s, cx| s.save(id, variant, cx));
+                        }));
+                    }
+                    menu = menu.separator();
+                }
+                menu.item(item(tr("Expire").into(), |s, id, cx| {
+                    s.step(Step::Revoke(id), cx)
+                }))
+            });
+        row(c)
+            .child(two_lines(
+                server::invite_title(i),
+                server::invite_state(i),
+                c,
+            ))
+            .map(|d| match armed {
+                Some(step) => d.child(self.danger("again", "", step, cx).small()),
+                None => d.when(named, |d| {
+                    d.child(
+                        Button::new(SharedString::from(format!("show-{id}")))
+                            .debug_selector(move || format!("show-{id}"))
+                            .outline()
+                            .small()
+                            .label(tr("Show code and QR"))
+                            .disabled(self.busy)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.code(id, false, cx);
+                            })),
+                    )
+                }),
+            })
+            .child(menu)
+            .into_any_element()
+    }
+
+    /// Where the server is reached, the tunnel, what stands in the way, and
+    /// closing it
+    fn connection(&self, s: &ServerStatus, c: Colors, cx: &mut Context<Self>) -> AnyElement {
+        let color = |tone| match tone {
+            Tone::Good => c.text,
+            Tone::Fair => c.amber,
+            Tone::Off => c.dim,
+            Tone::Bad => c.red,
+        };
+        let facts = server::facts(s).into_iter().map(|f| {
+            row(c)
+                .child(cell(LABEL).text_color(c.dim).child(f.label))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_color(color(f.tone))
+                        .child(f.value),
+                )
+                .into_any_element()
+        });
+        let tunnel = server::tunnel(s);
+        let on = s.tunnel.is_some();
+        div()
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(title(tr("Connection"), None, c))
+            .children(s.notice.as_ref().map(|n| {
+                let mut text = server::notice_text(n);
+                if !on {
+                    text.push('\n');
+                    text.push_str(tr(
+                        "Or turn on the internet tunnel: devices then reach this server through Cloudflare from any network.",
+                    ));
+                }
+                notice(text, c.amber)
+            }))
+            .child(table([], facts.collect(), c))
+            .child(
+                panel(c)
+                    .child(two_lines(tunnel.label.into(), tunnel.value, c))
+                    .child(
+                        Switch::new("tunnel")
+                            .checked(on)
+                            .disabled(self.busy)
+                            .accessibility_label(tr("Internet tunnel"))
+                            .on_change(cx.listener(|this, on: &bool, _, cx| {
+                                let req = TunnelRequest { on: *on };
+                                this.change("/server/tunnel".into(), req, cx);
+                            })),
+                    ),
+            )
+            .child(
+                panel(c)
+                    .child(two_lines(
+                        tr("Close server").into(),
+                        tr("No device can join until you open it again.").into(),
+                        c,
+                    ))
+                    .child(
+                        self.danger("stop", tr("Close server"), Step::Stop, cx)
+                            .debug_selector(|| "stop".into()),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// Red once the first click was made, and saying what the second does
+    fn danger(
+        &self,
+        id: impl Into<SharedString>,
+        label: &'static str,
+        step: Step,
+        cx: &mut Context<Self>,
+    ) -> Button {
+        let button = Button::new(id.into())
+            .disabled(self.busy)
+            .on_click(cx.listener(move |this, _, _, cx| this.step(step, cx)));
+        if self.is_armed(step) {
+            button.danger().label(match step {
+                Step::Stop => tr("Click again to close the server"),
+                Step::Remove(_) => tr("Click again to remove"),
+                Step::Revoke(_) => tr("Click again to expire"),
+                Step::NewCode(_) => tr("Click again to replace the code"),
+            })
+        } else {
+            button.outline().label(label)
+        }
+    }
+}
+
+impl Render for Server {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let c = Colors::new(cx.theme().mode.is_dark());
+        match &self.status {
+            None => self
+                .alone(c, cx)
+                .child(div().text_color(c.dim).child(tr("Checking…")))
+                .into_any_element(),
+            Some(Err(e)) => self
+                .alone(c, cx)
+                .child(notice(e.clone(), c.red))
+                .into_any_element(),
+            Some(Ok(s)) if s.running => self.running(s, c, cx),
+            Some(Ok(s)) => self.idle(s, c, cx),
+        }
+    }
+}
+
+/// Widths of the columns beside the first, which takes the rest
+const ADDRESS: f32 = 112.;
+const STATUS: f32 = 124.;
+const ACTION: f32 = 64.;
+const LABEL: f32 = 120.;
+const GAP: f32 = 12.;
+
+fn cell(width: f32) -> gpui::Div {
+    div().w(px(width)).flex_none()
+}
+
+fn row(c: Colors) -> gpui::Div {
+    div()
+        .flex()
+        .items_center()
+        .gap(px(GAP))
+        .px_4()
+        .py_2()
+        .min_h(px(44.))
+        .border_color(c.border)
+}
+
+/// Rows with lines between them, under the names of the columns if any
+fn table<const N: usize>(
+    names: [(&'static str, Option<f32>); N],
+    rows: Vec<AnyElement>,
+    c: Colors,
+) -> AnyElement {
+    let head = (N > 0).then(|| {
+        row(c)
+            .min_h(px(32.))
+            .py_1()
+            .text_xs()
+            .text_color(c.dim)
+            .children(names.map(|(name, width)| match width {
+                Some(w) => cell(w).child(name),
+                None => div().flex_1().child(name),
+            }))
+            .into_any_element()
+    });
+    div()
+        .rounded(px(12.))
+        .bg(c.surface)
+        .border_1()
+        .border_color(c.border)
+        .children(head.into_iter().chain(rows).enumerate().map(|(i, r)| {
+            div()
+                .when(i > 0, |d| d.border_t_1().border_color(c.border))
+                .child(r)
+        }))
+        .into_any_element()
+}
+
+/// A box for one setting: its name, a line about it and its switch or button
+fn panel(c: Colors) -> gpui::Div {
+    row(c).py_3().rounded(px(12.)).bg(c.surface).border_1()
+}
+
+fn title(text: &'static str, more: Option<String>, c: Colors) -> gpui::Div {
+    div()
+        .flex()
+        .items_center()
+        .gap_3()
+        .min_h(px(36.))
+        .child(
+            div()
+                .text_2xl()
+                .font_weight(FontWeight::SEMIBOLD)
+                .child(text),
+        )
+        .child(div().flex_1().text_color(c.dim).children(more))
+}
+
+fn empty(text: &'static str, c: Colors) -> AnyElement {
+    div()
+        .py(px(56.))
+        .rounded(px(12.))
+        .border_1()
+        .border_dashed()
+        .border_color(c.border)
+        .text_center()
+        .text_color(c.dim)
+        .child(text)
+        .into_any_element()
+}
+
+fn two_lines(first: String, second: String, c: Colors) -> impl IntoElement {
+    div()
+        .flex_1()
+        .min_w_0()
+        .child(div().truncate().child(first))
+        .child(div().truncate().text_xs().text_color(c.dim).child(second))
+}
+
+fn notice(text: String, color: gpui::Hsla) -> gpui::Div {
+    div()
+        .px_4()
+        .py_3()
+        .rounded(px(10.))
+        .bg(color.opacity(0.12))
+        .text_sm()
+        .child(text)
+}
+
+/// One of a few; a click on the chosen one keeps it
+fn choices<T: Copy + 'static>(
+    id: &'static str,
+    options: &[(&'static str, bool, T)],
+    choose: impl Fn(&T, &mut Window, &mut gpui::App) + 'static,
+) -> impl IntoElement {
+    let was: Vec<bool> = options.iter().map(|o| o.1).collect();
+    let values: Vec<T> = options.iter().map(|o| o.2).collect();
+    ToggleGroup::new(id)
+        .segmented()
+        .single()
+        .outline()
+        .children(options.iter().enumerate().map(|(i, (label, on, _))| {
+            Toggle::new(SharedString::from(format!("{id}-{i}")))
+                .label(*label)
+                .checked(*on)
+        }))
+        .on_click(move |now, window, cx| {
+            let new = now.iter().zip(&was).position(|(now, was)| *now && !was);
+            if let Some(i) = new {
+                choose(&values[i], window, cx);
+            }
+        })
+}
+
+/// How saving an installer goes
+fn installer(state: Option<&Installer>, c: Colors) -> Option<AnyElement> {
+    Some(match state? {
+        Installer::Saving => notice(
+            tr("Preparing the installer… The first one for another system is fetched from GitHub and takes a while.").into(),
+            c.accent,
+        )
+        .into_any_element(),
+        Installer::Failed(e) => notice(e.clone(), c.red).into_any_element(),
+        Installer::Saved(path) => {
+            let file = path.clone();
+            notice(server::saved_note(path), c.accent)
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(
+                    div().child(
+                        Button::new("reveal")
+                            .outline()
+                            .small()
+                            .label(tr("Show in folder"))
+                            .on_click(move |_, _, _| server::reveal(&file)),
+                    ),
+                )
+                .into_any_element()
+        }
+    })
+}
+
+/// Dark on a white tile, which scanners want
+fn qr(data: &str) -> impl IntoElement {
+    let code =
+        qrcode::QrCode::with_error_correction_level(data.as_bytes(), qrcode::EcLevel::M).ok();
+    div()
+        .flex_none()
+        .p_2()
+        .rounded(px(8.))
+        .bg(rgb(0xffffff))
+        .child(
+            canvas(
+                |_, _, _| (),
+                move |b, _, window, _| {
+                    let Some(code) = code else { return };
+                    let n = code.width();
+                    // Edges on whole pixels of the screen: no seams between
+                    // squares
+                    let scale = window.scale_factor();
+                    let at = |i: usize| {
+                        let side = f32::from(b.size.width) * scale;
+                        px((side * i as f32 / n as f32).round() / scale)
+                    };
+                    for (i, color) in code.to_colors().iter().enumerate() {
+                        if *color == qrcode::Color::Dark {
+                            let (x, y) = (i % n, i / n);
+                            let origin = b.origin + point(at(x), at(y));
+                            let size = size(at(x + 1) - at(x), at(y + 1) - at(y));
+                            window.paint_quad(fill(gpui::Bounds { origin, size }, rgb(0x000000)));
+                        }
+                    }
+                },
+            )
+            .size(px(220.)),
+        )
+}
+
+#[cfg(test)]
+impl Server {
+    /// What retaild would answer
+    pub fn answer(&mut self, s: ServerStatus, cx: &mut Context<Self>) {
+        self.status = Some(Ok(s));
+        self.settle(cx);
+    }
+
+    pub fn show_code(&mut self, code: &str, cx: &mut Context<Self>) {
+        self.draft = None;
+        self.shown = Some(Shown {
+            title: "a".into(),
+            code: code.into(),
+            expires_at: None,
+        });
+        cx.notify();
+    }
+
+    /// (a code is on screen, the form is open, a step waits for its click)
+    pub fn open_parts(&self) -> (bool, bool, bool) {
+        (
+            self.shown.is_some(),
+            self.draft.is_some(),
+            self.armed.is_some(),
+        )
+    }
+}

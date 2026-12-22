@@ -50,4 +50,6 @@ The design, including the protocols, the data plane and the measurements, is in 
 | `retail-daemon` | `retaild`: data plane, NAT traversal, hosting, local API |
 | `retail-cli` | `retail` and `retail tui` |
 | `retail-web` | The web admin page and installer packages |
+| `retail-client` | What the tray app and the main app share: the local API client, translations, wording, sending files |
 | `retail-tray` | The tray / menu bar app |
+| `retail-app` | The main app (gpui): a workspace of its own with a newer Rust, `cd crates/retail-app && cargo build --release`. `RETAIL_API=127.0.0.1:PORT` points it at another daemon. On Linux it needs `libxkbcommon-x11-dev libwayland-dev libxcb1-dev libfontconfig-dev`. Its version must be the workspace's |

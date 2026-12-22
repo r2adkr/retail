@@ -4,7 +4,9 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use retail_proto::api::{RouterState, ServerInvite, ServerNotice, ServerStatus};
+use retail_client::server;
+use retail_client::words::Tone;
+use retail_proto::api::{ServerInvite, ServerStatus};
 use tiny_skia::{Color, Pixmap, Rect};
 
 use crate::draw::{Canvas, Theme, contains, shade, with_alpha};
@@ -23,15 +25,6 @@ const MAX_ROWS: usize = 6;
 const MAX_INVITES: usize = 4;
 const FIELD_H: f32 = 36.0;
 const MENU_ITEM_H: f32 = 34.0;
-/// Systems an installer can be made for: (`<os>-<arch>`, label)
-pub const CLIENTS: [(&str, &str); 5] = [
-    ("windows-x86_64", "Windows"),
-    ("linux-x86_64", "Linux"),
-    ("linux-aarch64", "Linux ARM64"),
-    ("macos-aarch64", "macOS (Apple silicon)"),
-    ("macos-x86_64", "macOS (Intel)"),
-];
-
 #[derive(Clone, Debug, PartialEq)]
 pub enum DashAction {
     Start,
@@ -192,24 +185,10 @@ impl Dashboard {
     }
 
     fn invites(&self) -> Vec<ServerInvite> {
-        let Some(Ok(s)) = &self.status else {
-            return Vec::new();
-        };
-        let now = unix_now();
-        // Named ones first, then one-time ones still open, newest first
-        let mut list: Vec<ServerInvite> = s
-            .invites
-            .iter()
-            .filter(|i| i.name.is_some() || (i.expires_at > now && (!i.used || i.reusable)))
-            .cloned()
-            .collect();
-        list.sort_by(|a, b| {
-            b.name
-                .is_some()
-                .cmp(&a.name.is_some())
-                .then(b.id.cmp(&a.id))
-        });
-        list
+        match &self.status {
+            Some(Ok(s)) => server::invites(s),
+            _ => Vec::new(),
+        }
     }
 
     fn hovered(&self, r: &Rect) -> bool {
@@ -339,90 +318,26 @@ impl Dashboard {
     fn running(&mut self, c: &mut Canvas, t: &Theme, s: &ServerStatus, y: f32) -> f32 {
         let w = WIDTH - 2.0 * PAD;
         let (x, ix) = (PAD, PAD + 16.0);
-        let mut rows: Vec<(&str, String, Color)> = Vec::new();
-        let tunnel_url = s.tunnel.as_ref().and_then(|t| t.url.clone());
-        rows.push(match (&s.public, &tunnel_url) {
-            (Some(p), _) => (tr("Address"), p.clone(), t.text),
-            (None, Some(_)) => (
-                tr("Address"),
-                tr("Through the internet tunnel").into(),
-                t.text,
-            ),
-            (None, None) => (
-                tr("Address"),
-                tr("Not reachable from other networks").into(),
-                t.amber,
-            ),
-        });
-        if let Some(lan) = s.lan.first() {
-            rows.push((tr("This network"), lan.clone(), t.text));
-        }
-        match &s.router {
-            Some(RouterState::Opened {
-                method,
-                tcp,
-                udp,
-                alt,
-                wg,
-            }) => {
-                let (tcp, udp) = (tcp_ports(*tcp, *alt), tcp_ports(*udp, *wg));
-                rows.push((
-                    tr("Router ports"),
-                    trf(
-                        "Opened with {method} (TCP {tcp}, UDP {udp})",
-                        &[("method", method), ("tcp", &tcp), ("udp", &udp)],
-                    ),
-                    t.text,
-                ));
-            }
-            Some(RouterState::Unavailable) => rows.push((
-                tr("Router ports"),
-                tr("Could not open automatically").into(),
-                t.amber,
-            )),
-            None => {}
-        }
-        if let Some(site) = &s.reality {
-            rows.push((
-                "REALITY",
-                trf("On · looks like {site}", &[("site", site)]),
-                t.text,
-            ));
-        }
-        if let Some(helper) = &s.helper {
-            let (state, color) = if s.helper_linked {
-                (tr("Connected"), t.text)
-            } else {
-                (tr("Not connected"), t.amber)
-            };
-            rows.push((tr("Helper node"), format!("{helper} · {state}"), color));
-        }
-        if !s.fronts.is_empty() {
-            rows.push(("CDN", s.fronts.join(", "), t.text));
-        }
-        // Last, with its switch on the right
-        let (tunnel_value, tunnel_color, tunnel_switch) = match &s.tunnel {
-            None => (
-                tr("Off · through Cloudflare, from any network").to_string(),
-                t.dim,
-                (tr("Turn on"), DashAction::Tunnel(true)),
-            ),
-            Some(tun) => {
-                let (v, col) = match (&tun.url, &tun.error) {
-                    (Some(u), _) => (u.trim_start_matches("https://").to_string(), t.text),
-                    (None, Some(e)) => (e.clone(), t.amber),
-                    (None, None) => (tr("Starting…").to_string(), t.dim),
-                };
-                (v, col, (tr("Turn off"), DashAction::Tunnel(false)))
-            }
+        let color = |tone| match tone {
+            Tone::Good => t.text,
+            Tone::Fair => t.amber,
+            Tone::Off => t.dim,
+            Tone::Bad => t.red,
         };
-        rows.push((tr("Internet tunnel"), tunnel_value, tunnel_color));
+        let mut rows = server::facts(s);
+        // Last, with its switch on the right
+        rows.push(server::tunnel(s));
+        let tunnel_switch = if s.tunnel.is_none() {
+            (tr("Turn on"), DashAction::Tunnel(true))
+        } else {
+            (tr("Turn off"), DashAction::Tunnel(false))
+        };
         let card_h = 16.0 + rows.len() as f32 * 42.0;
         let cy = y + 18.0;
         c.fill_rrect(x, cy, w, card_h, 12.0, t.surface);
         let mut ry = cy + 8.0;
         let last = rows.len() - 1;
-        for (i, (label, value, color)) in rows.into_iter().enumerate() {
+        for (i, server::Fact { label, value, tone }) in rows.into_iter().enumerate() {
             let mut value_w = w - 32.0;
             if i == last {
                 let (switch, action) = tunnel_switch.clone();
@@ -450,7 +365,7 @@ impl Dashboard {
                 ry + 34.0,
                 13.5,
                 Weight::Regular,
-                color,
+                color(tone),
                 Some(value_w),
             );
             ry += 42.0;
@@ -459,7 +374,7 @@ impl Dashboard {
         if let Some(notice) = &s.notice {
             y = paragraph(
                 c,
-                &notice_text(notice),
+                &server::notice_text(notice),
                 x + 4.0,
                 y + 18.0,
                 w - 8.0,
@@ -559,7 +474,7 @@ impl Dashboard {
             let seen = if n.online {
                 tr("Connected").to_string()
             } else {
-                last_seen(n.last_seen)
+                server::last_seen(n.last_seen)
             };
             c.text(
                 &format!("{} · {} · {seen}", n.ip, n.os),
@@ -715,8 +630,7 @@ impl Dashboard {
                 t.dim,
             );
             if let Some(at) = shown.expires_at {
-                let hours = ((at - unix_now()).max(0) + 1800) / 3600;
-                let expiry = trf("One-time · expires in {hours} h", &[("hours", &hours)]);
+                let expiry = server::one_time_left(at);
                 c.text(
                     &expiry,
                     tx,
@@ -780,18 +694,7 @@ impl Dashboard {
                 c.fill_rrect(x + w - 6.0, ty, 3.0, thumb_h, 1.5, with_alpha(t.dim, 0.5));
             }
             for inv in invites.iter().skip(self.invite_scroll).take(MAX_INVITES) {
-                let title = match &inv.name {
-                    Some(n) => n.clone(),
-                    None => format!(
-                        "{} #{}",
-                        tr(if inv.reusable {
-                            "Reusable invite"
-                        } else {
-                            "One-time invite"
-                        }),
-                        inv.id
-                    ),
-                };
+                let title = server::invite_title(inv);
                 c.text(
                     &title,
                     x + 16.0,
@@ -801,20 +704,7 @@ impl Dashboard {
                     t.text,
                     Some(w - 80.0),
                 );
-                let meta = match &inv.name {
-                    Some(_) => format!(
-                        "{} · {} · {}",
-                        tr("Multi-device"),
-                        trf("{n} joined", &[("n", &inv.uses)]),
-                        expires(inv.expires_at)
-                    ),
-                    None if inv.reusable => format!(
-                        "{} · {}",
-                        trf("{n} joined", &[("n", &inv.uses)]),
-                        expires(inv.expires_at)
-                    ),
-                    None => format!("{} · {}", tr("Not used yet"), expires(inv.expires_at)),
-                };
+                let meta = server::invite_state(inv);
                 c.text(
                     &meta,
                     x + 16.0,
@@ -1090,7 +980,7 @@ impl Dashboard {
             ));
             items.push((tr("Copy code").into(), DashAction::CopyCode(id), false));
             items.push((tr("New code").into(), DashAction::NewCode(id), false));
-            for (variant, label) in CLIENTS {
+            for (variant, label) in server::CLIENTS {
                 items.push((
                     trf("Installer for {os}", &[("os", &label)]),
                     DashAction::Download(id, variant),
@@ -1293,60 +1183,4 @@ fn draw_qr(c: &mut Canvas, data: &str, x: f32, y: f32, size: f32) {
             );
         }
     }
-}
-
-/// The same wording as the web admin page
-fn notice_text(n: &ServerNotice) -> String {
-    match n {
-        ServerNotice::Cgnat { router_ip } => trf(
-            "The router's external address ({router_ip}) is private (CGNAT), so devices on other networks can't reach this server directly. Make a device they can reach the helper node: Manage on the web, then that device's ⋯ menu. Devices on the same network can join as they are.",
-            &[("router_ip", router_ip)],
-        ),
-        ServerNotice::ForwardPorts { tcp, udp, alt, wg } => trf(
-            "The router did not open ports automatically. For devices on other networks to connect, forward TCP {tcp} and UDP {udp} to this computer on the router, or set a domain.",
-            &[
-                ("tcp", &tcp_ports(*tcp, *alt)),
-                ("udp", &tcp_ports(*udp, *wg)),
-            ],
-        ),
-    }
-}
-
-/// `443` or `443, 24581`: the server port and the second one
-fn tcp_ports(tcp: u16, alt: Option<u16>) -> String {
-    match alt {
-        Some(a) => format!("{tcp}, {a}"),
-        None => tcp.to_string(),
-    }
-}
-
-fn expires(at: i64) -> String {
-    if at >= i64::MAX / 2 {
-        return tr("Never expires").into();
-    }
-    let h = (at - unix_now()) as f64 / 3600.0;
-    match h.round() as i64 {
-        ..=0 => tr("Expired").into(),
-        h @ 1..48 => trf("Expires in {n} h", &[("n", &h)]),
-        h => trf("Expires in {n} d", &[("n", &((h + 12) / 24))]),
-    }
-}
-
-fn last_seen(at: Option<i64>) -> String {
-    let Some(at) = at else {
-        return tr("Never connected").into();
-    };
-    let m = (unix_now() - at).max(0) / 60;
-    match m {
-        0 => tr("Seen just now").into(),
-        1..60 => trf("Seen {n} min ago", &[("n", &m)]),
-        60..1440 => trf("Seen {n} h ago", &[("n", &(m / 60))]),
-        _ => trf("Seen {n} d ago", &[("n", &(m / 1440))]),
-    }
-}
-
-fn unix_now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs() as i64)
 }

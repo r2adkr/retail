@@ -11,8 +11,8 @@ use tiny_skia::{Color, Pixmap, Rect};
 
 use crate::draw::{Canvas, Theme, contains, shade};
 use crate::i18n::{tr, trf};
-use crate::settings::bytes;
 use crate::text::{Fonts, Weight};
+use retail_client::words::bytes;
 
 pub const WIDTH: f32 = 360.0;
 const PAD: f32 = 16.0;

@@ -1,8 +1,8 @@
 //! retail in the system's list of apps, the same way on every system:
 //! Windows gets a Start menu entry and an entry in Settings → Installed apps
 //! (which removes it), macOS `retail.app` in Applications, Linux an entry in
-//! the app menu. Each opens the tray app's popup (`retail-tray --show`): the
-//! running one's, or a new tray app's.
+//! the app menu. Each has the tray app open the main app (`retail-tray
+//! --show`): the running one, or a new tray app.
 
 use std::path::Path;
 
@@ -140,69 +140,110 @@ mod imp {
 
 #[cfg(target_os = "macos")]
 mod imp {
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
 
     pub const APP: &str = "/Applications/retail.app";
+    /// The main app, inside so there is one retail in Applications. An app of
+    /// its own, since it has a Dock icon and the menu bar app has none.
+    pub const MAIN_APP: &str = "/Applications/retail.app/Contents/Helpers/retail.app";
+
+    /// Where the programs of `dir` go
+    const PROGRAMS: [(&str, &str); 2] = [("retail-tray", APP), ("retail-app", MAIN_APP)];
 
     pub fn add(dir: &Path, version: &str) -> Result<(), String> {
         let app = Path::new(APP);
         let err = |e: std::io::Error| format!("writing {APP}: {e}");
         // Made anew each time (an update may change it)
         let _ = std::fs::remove_dir_all(app);
-        std::fs::create_dir_all(app.join("Contents/MacOS")).map_err(err)?;
-        std::fs::create_dir_all(app.join("Contents/Resources")).map_err(err)?;
         // LSUIElement: no Dock icon, as the menu bar app has none
+        bundle(
+            app,
+            &dir.join("retail-tray"),
+            "dev.retail.app",
+            version,
+            "<key>LSUIElement</key><true/>",
+        )
+        .map_err(err)?;
+        // Signed from the inside out: the outer seal covers the inner one
+        if dir.join("retail-app").is_file() {
+            bundle(
+                Path::new(MAIN_APP),
+                &dir.join("retail-app"),
+                "dev.retail.window",
+                version,
+                "<key>NSHighResolutionCapable</key><true/>",
+            )
+            .map_err(err)?;
+            sign(MAIN_APP);
+        }
+        sign(APP);
+        // Finder and Launchpad pick up the new app
+        let _ = std::process::Command::new("/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister")
+            .args(["-f", APP])
+            .output();
+        Ok(())
+    }
+
+    /// An app at `app` whose program is a copy of `program`, not a script that
+    /// starts it: macOS shows menu bar icons only of programs inside an app
+    /// (27). The daemon copies them again after each update (`refresh`).
+    fn bundle(
+        app: &Path,
+        program: &Path,
+        id: &str,
+        version: &str,
+        more: &str,
+    ) -> std::io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let name = program
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        std::fs::create_dir_all(app.join("Contents/MacOS"))?;
+        std::fs::create_dir_all(app.join("Contents/Resources"))?;
         let plist = format!(
             "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
              <!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n\
              <plist version=\"1.0\"><dict>\n\
-             <key>CFBundleExecutable</key><string>retail-tray</string>\n\
-             <key>CFBundleIdentifier</key><string>dev.retail.app</string>\n\
+             <key>CFBundleExecutable</key><string>{name}</string>\n\
+             <key>CFBundleIdentifier</key><string>{id}</string>\n\
              <key>CFBundleName</key><string>retail</string>\n\
              <key>CFBundleDisplayName</key><string>retail</string>\n\
              <key>CFBundlePackageType</key><string>APPL</string>\n\
              <key>CFBundleIconFile</key><string>retail</string>\n\
              <key>CFBundleShortVersionString</key><string>{version}</string>\n\
              <key>CFBundleVersion</key><string>{version}</string>\n\
-             <key>LSUIElement</key><true/>\n\
+             {more}\n\
              </dict></plist>\n"
         );
-        std::fs::write(app.join("Contents/Info.plist"), plist).map_err(err)?;
-        // The tray app itself, not a script that starts the one in `dir`:
-        // macOS shows menu bar icons only of programs inside an app (27).
-        // The daemon copies it again after each update (`refresh`).
-        let exe = app.join("Contents/MacOS/retail-tray");
+        std::fs::write(app.join("Contents/Info.plist"), plist)?;
+        let exe = app.join("Contents/MacOS").join(&name);
         let staged = exe.with_extension("new");
-        std::fs::copy(dir.join("retail-tray"), &staged).map_err(err)?;
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))
-                .map_err(err)?;
-        }
-        std::fs::rename(&staged, &exe).map_err(err)?;
+        std::fs::copy(program, &staged)?;
+        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o755))?;
+        std::fs::rename(&staged, &exe)?;
         if let Some(png) = crate::icon::app_png(256) {
             std::fs::write(
                 app.join("Contents/Resources/retail.icns"),
                 super::icns(&png),
-            )
-            .map_err(err)?;
+            )?;
         }
+        Ok(())
+    }
+
+    fn sign(app: &str) {
         match std::process::Command::new("/usr/bin/codesign")
-            .args(["--force", "--sign", "-", APP])
+            .args(["--force", "--sign", "-", app])
             .output()
         {
             Ok(o) if o.status.success() => {}
             Ok(o) => eprintln!(
-                "retail: signing {APP}: {}",
+                "retail: signing {app}: {}",
                 String::from_utf8_lossy(&o.stderr).trim()
             ),
-            Err(e) => eprintln!("retail: signing {APP}: {e}"),
+            Err(e) => eprintln!("retail: signing {app}: {e}"),
         }
-        // Finder and Launchpad pick up the new app
-        let _ = std::process::Command::new("/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister")
-            .args(["-f", APP])
-            .output();
-        Ok(())
     }
 
     pub fn remove(_dir: &Path) {
@@ -213,17 +254,24 @@ mod imp {
         std::fs::metadata(p).and_then(|m| m.modified()).ok()
     }
 
-    /// The tray app in retail.app, when it is not older than the one in `dir`
-    pub fn bundled(dir: &Path) -> Option<PathBuf> {
-        let exe = Path::new(APP).join("Contents/MacOS/retail-tray");
-        (modified(&exe)? >= modified(&dir.join("retail-tray"))?).then_some(exe)
+    /// Whether `app` has the program `name` of `dir`, not an older one
+    fn current(dir: &Path, name: &str, app: &str) -> bool {
+        let inside = modified(&Path::new(app).join("Contents/MacOS").join(name));
+        inside.is_some() && inside >= modified(&dir.join(name))
+    }
+
+    /// Whether retail.app has the tray app of `dir`, not an older one
+    pub fn bundled(dir: &Path) -> bool {
+        dir.join("retail-tray").is_file() && current(dir, "retail-tray", APP)
     }
 
     /// Run by the daemon (as root) when it starts: retail.app gets the
-    /// updated tray app, and one made before 1.1.1 its own copy
+    /// updated programs, and one made before 1.1.1 its own copy
     pub fn refresh(dir: &Path, version: &str) {
+        let old =
+            |&(name, app): &(&str, &str)| dir.join(name).is_file() && !current(dir, name, app);
         if Path::new(APP).is_dir()
-            && bundled(dir).is_none()
+            && PROGRAMS.iter().any(old)
             && let Err(e) = add(dir, version)
         {
             eprintln!("retail-tray: {e}");
@@ -249,7 +297,7 @@ mod imp {
 }
 
 #[cfg(target_os = "macos")]
-pub use imp::{APP, bundled, in_app, open, refresh};
+pub use imp::{APP, MAIN_APP, bundled, in_app, open, refresh};
 
 #[cfg(target_os = "linux")]
 mod imp {

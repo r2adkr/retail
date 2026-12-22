@@ -59,6 +59,13 @@ jobs:
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           [ "v$version" = "$GITHUB_REF_NAME" ] || { echo "tag $GITHUB_REF_NAME, Cargo.toml $version"; exit 1; }
+      # The main app has a workspace of its own
+      - name: The main app has the same version
+        shell: bash
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
+          app=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/retail-app/Cargo.toml | head -1)
+          [ "$version" = "$app" ] || { echo "Cargo.toml $version, crates/retail-app/Cargo.toml $app"; exit 1; }
       - run: rustup show active-toolchain || rustup toolchain install
       - name: Cross toolchain
         if: matrix.target
@@ -75,10 +82,26 @@ jobs:
         run: |
           target="${{ matrix.target }}"
           cargo build --release --locked -p retail-tray -p retail-daemon -p retail-cli ${target:+--target $target}
+      # The main app (gpui), with its own compiler and lock file. Not for
+      # 32-bit ARM: those machines are routers and small boards
+      - name: Main app
+        if: "!matrix.target"
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq libxkbcommon-x11-dev libwayland-dev libxcb1-dev libfontconfig-dev
+          fi
+          cd crates/retail-app
+          rustup show active-toolchain || rustup toolchain install
+          cargo build --release --locked
       - name: Collect
         shell: bash
         run: |
           mkdir dist
+          if [ -z "${{ matrix.target }}" ]; then
+            cp "crates/retail-app/target/release/retail-app${{ matrix.ext }}" "dist/retail-app-${{ matrix.variant }}${{ matrix.ext }}"
+          fi
           out=target/${{ matrix.target || '' }}/release
           for b in retail-tray retaild retail; do
             cp "$out/$b${{ matrix.ext }}" "dist/$b-${{ matrix.variant }}${{ matrix.ext }}"
@@ -120,13 +143,15 @@ jobs:
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           for pair in linux-x86_64:amd64 linux-aarch64:arm64 linux-arm:armhf; do
             v=${pair%%:*}; arch=${pair##*:}
-            python3 scripts/bundle.py "inst/retail-$v" "dist/retail-tray-$v" "retaild=dist/retaild-$v" "retail=dist/retail-$v"
+            app=; [ ! -f "dist/retail-app-$v" ] || app="retail-app=dist/retail-app-$v"
+            [ -n "$app" ] || [ $v = linux-arm ] || { echo "no retail-app-$v"; exit 1; }
+            python3 scripts/bundle.py "inst/retail-$v" "dist/retail-tray-$v" "retaild=dist/retaild-$v" "retail=dist/retail-$v" $app
             python3 scripts/bundle.py --deb "out/retail-$v.deb" "inst/retail-$v" "$arch" "$version"
             dpkg-deb --info "out/retail-$v.deb" | sed -n '1,12p'
           done
           v=windows-x86_64
           python3 scripts/bundle.py "out/retail-$v.exe" "dist/retail-tray-$v.exe" \
-            "retaild.exe=dist/retaild-$v.exe" "retail.exe=dist/retail-$v.exe" "wintun.dll=dist/wintun-$v.dll"
+            "retaild.exe=dist/retaild-$v.exe" "retail.exe=dist/retail-$v.exe" "retail-app.exe=dist/retail-app-$v.exe" "wintun.dll=dist/wintun-$v.dll"
           ls -l out
       - name: The daemon's reader finds the installer in the .deb
         run: |
@@ -143,6 +168,15 @@ jobs:
           test -f /usr/share/applications/retail.desktop
           test -f /usr/local/share/icons/hicolor/256x256/apps/retail.png
           file /usr/local/share/icons/hicolor/256x256/apps/retail.png | grep -q PNG
+          # The main app finds its libraries and opens its window (drawn by the
+          # processor here), where nothing of it ran before
+          if pgrep -x retail-app; then echo "retail-app runs without being opened"; exit 1; fi
+          sudo apt-get install -y -qq xvfb x11-utils mesa-vulkan-drivers
+          ldd /usr/local/bin/retail-app
+          xvfb-run -a -s '-screen 0 1280x800x24' sh -c '
+            /usr/local/bin/retail-app & app=$!
+            for i in $(seq 30); do xwininfo -root -tree | grep "\"retail\"" && break; sleep 1; done
+            xwininfo -root -tree | grep -q "\"retail\"" && kill $app'
           getent group retail
           retail status
           # Root may change settings, and members of the retail group without
@@ -156,7 +190,7 @@ jobs:
           echo "$out" | grep -q "not allowed"
           sudo apt-get remove -y retail
           if systemctl is-active --quiet retaild; then echo "still running after removal"; exit 1; fi
-          test ! -e /usr/local/bin/retaild
+          test ! -e /usr/local/bin/retaild && test ! -e /usr/local/bin/retail-app
           mkdir rel && cp out/retail-linux-x86_64.deb rel/ && (cd rel && sha256sum * > SHA256SUMS)
           RETAIL_RELEASES="file://$PWD/rel" RETAIL_NO_APT=1 sh scripts/install.sh
           systemctl is-active retaild
@@ -193,11 +227,11 @@ jobs:
       - name: Universal programs, the app and the disk image
         run: |
           mkdir uni out image
-          for b in retail-tray retaild retail; do
+          for b in retail-tray retaild retail retail-app; do
             lipo -create "dist/$b-macos-aarch64" "dist/$b-macos-x86_64" -output "uni/$b"
             lipo -info "uni/$b"
           done
-          python3 scripts/bundle.py uni/installer uni/retail-tray retaild=uni/retaild retail=uni/retail
+          python3 scripts/bundle.py uni/installer uni/retail-tray retaild=uni/retaild retail=uni/retail retail-app=uni/retail-app
           chmod +x uni/retail-tray
           uni/retail-tray --write-icns uni/retail.icns
           installer='image/Install retail.app'
@@ -270,6 +304,14 @@ jobs:
           test -x /Applications/retail.app/Contents/MacOS/retail-tray
           ls -laR /Applications/retail.app
           codesign --verify --deep --strict --verbose=2 /Applications/retail.app
+          # The main app inside it: not in memory until opened, then it stays up
+          main=/Applications/retail.app/Contents/Helpers/retail.app
+          plutil -lint "$main/Contents/Info.plist"
+          if pgrep -x retail-app; then echo "retail-app runs without being opened"; exit 1; fi
+          open -a "$main"
+          sleep 8
+          pgrep -x retail-app
+          pkill -x retail-app
           # Leave a process running from the installed app's path during a DMG update.
           # A plain executable keeps this check independent of the runner's GUI session.
           tray=/Applications/retail.app/Contents/MacOS/retail-tray
@@ -393,7 +435,17 @@ jobs:
           if (-not (Test-Path $lnk)) { throw "no Start menu entry" }
           $s = (New-Object -ComObject WScript.Shell).CreateShortcut($lnk)
           "$($s.TargetPath) $($s.Arguments) $($s.IconLocation)"
-          if ($s.Arguments -ne '--show') { throw "the Start menu entry does not open the popup" }
+          if ($s.Arguments -ne '--show') { throw "the Start menu entry does not open retail" }
+          # The main app: not in memory until opened, and gone with its window
+          if (Get-Process retail-app -ErrorAction SilentlyContinue) { throw "retail-app runs without being opened" }
+          $app = Start-Process "C:\Program Files\retail\retail-app.exe" -PassThru
+          $t = [Diagnostics.Stopwatch]::StartNew()
+          while ($t.Elapsed.TotalSeconds -lt 30 -and -not $app.HasExited -and $app.MainWindowTitle -ne 'retail') { Start-Sleep 1; $app.Refresh() }
+          if ($app.HasExited) { throw "retail-app ended: exit $($app.ExitCode)" }
+          if ($app.MainWindowTitle -ne 'retail') { throw "retail-app shows no window" }
+          "retail-app uses $([int]($app.PrivateMemorySize64 / 1MB)) MB"
+          $null = $app.CloseMainWindow()
+          if (-not $app.WaitForExit(10000)) { throw "retail-app stays after its window is closed" }
           $key = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\retail'
           Get-ItemProperty $key | Format-List DisplayName,DisplayVersion,UninstallString,DisplayIcon,EstimatedSize
           if ((Get-ItemProperty $key).DisplayName -ne 'retail') { throw "not in Installed apps" }
