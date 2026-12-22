@@ -170,6 +170,10 @@ const TABLE: &[[&str; 5]] = &[
     ["Devices", "기기", "デバイス", "设备", "Dispositivos"],
     ["{online} of {total} connected", "{total}대 중 {online}대 연결", "{total} 台中 {online} 台が接続中", "{online}/{total} 台已连接", "{online} de {total} conectados"],
     ["Copied {text}", "{text} 복사함", "{text} をコピーしました", "已复制 {text}", "{text} copiado"],
+    ["Cut", "오려두기", "切り取り", "剪切", "Cortar"],
+    ["Copy", "복사", "コピー", "复制", "Copiar"],
+    ["Paste", "붙여넣기", "貼り付け", "粘贴", "Pegar"],
+    ["Select all", "모두 선택", "すべて選択", "全选", "Seleccionar todo"],
     ["Can't use the clipboard", "클립보드를 쓸 수 없습니다", "クリップボードを使用できません", "无法使用剪贴板", "No se puede usar el portapapeles"],
 
     // Daemon state
@@ -472,6 +476,12 @@ const TABLE: &[[&str; 5]] = &[
     ["Seen {n} min ago", "{n}분 전 접속", "{n} 分前に接続", "{n} 分钟前在线", "Visto hace {n} min"],
     ["Seen {n} h ago", "{n}시간 전 접속", "{n} 時間前に接続", "{n} 小时前在线", "Visto hace {n} h"],
     ["Seen {n} d ago", "{n}일 전 접속", "{n} 日前に接続", "{n} 天前在线", "Visto hace {n} d"],
+
+    // Another VPN on the same addresses
+    ["another VPN", "다른 VPN", "別の VPN", "其他 VPN", "otra VPN"],
+    ["Some devices may be unreachable", "일부 기기에 연결되지 않을 수 있습니다", "一部デバイスに接続できない可能性", "部分设备可能无法连接", "Algunos dispositivos podrían fallar"],
+    ["Try pausing {program}.", "{program} 연결을 잠시 꺼 보세요.", "{program} の接続を一時的にオフにしてみてください。", "请尝试暂时断开 {program}。", "Prueba a pausar {program}."],
+    ["retail shares its addresses with {program}. Pausing {program} while you use retail should help.", "{program}에서 retail과 같은 주소를 사용하고 있습니다. retail을 쓰는 동안 {program} 연결을 잠시 꺼 보세요.", "{program} が retail と同じアドレスを使用しています。retail の使用中は {program} の接続を一時的にオフにしてみてください。", "{program} 与 retail 使用了相同的地址。使用 retail 时，请尝试暂时断开 {program}。", "retail comparte direcciones con {program}. Prueba a pausar {program} mientras usas retail."],
 
     // Errors from retaild, by their English wording
     ["The invite code or auth key is wrong, already used, or expired.", "초대 코드나 인증 키가 잘못됐거나, 이미 쓰였거나, 만료됐습니다.", "招待コードまたは認証キーが間違っているか、使用済みか、期限切れです。", "邀请码或认证密钥错误、已被使用或已过期。", "El código de invitación o la clave no es válido, ya se usó o caducó."],

@@ -1445,6 +1445,10 @@ fn print_status(st: &StatusResponse) {
             human_secs(u.connected_secs)
         );
     }
+    if let Some(c) = &st.conflict {
+        println!("note:    {c}");
+        println!("         try pausing that VPN while you use retail");
+    }
     if let Some(e) = &st.last_error {
         println!("error:   {e}");
     }

@@ -19,6 +19,7 @@ mod chrome;
 mod config;
 mod dashboard;
 mod draw;
+mod edit;
 mod files;
 mod i18n;
 mod icon;
@@ -150,6 +151,8 @@ struct App {
     notices: Vec<NoticeWin>,
     /// Devices dropping to the relay and coming back, for notices
     path_watch: pathwatch::PathWatch,
+    /// The notice about another VPN was shown for this conflict
+    conflict_told: bool,
     tray: Option<Tray>,
     commands: mpsc::Sender<Command>,
     api: SocketAddr,
@@ -833,11 +836,6 @@ impl App {
     }
 
     fn dashboard_key(&mut self, event: &KeyEvent) {
-        let shortcut = if cfg!(target_os = "macos") {
-            self.mods.super_key()
-        } else {
-            self.mods.control_key()
-        };
         let d = &mut self.dashboard;
         if event.logical_key == Key::Named(NamedKey::Escape) {
             if d.invite_menu.take().is_none() && d.draft.take().is_none() {
@@ -852,7 +850,7 @@ impl App {
             self.create_invite();
             return;
         }
-        edit_input(&mut draft.name, event, shortcut);
+        edit::key(&mut draft.name, event, self.mods);
     }
 
     /// Host of the server this device uses, unless it is the network hosted here
@@ -1054,11 +1052,6 @@ impl App {
     }
 
     fn settings_key(&mut self, event: &KeyEvent) {
-        let shortcut = if cfg!(target_os = "macos") {
-            self.mods.super_key()
-        } else {
-            self.mods.control_key()
-        };
         let form = self.settings.show_form();
         let st = &mut self.settings;
         match &event.logical_key {
@@ -1092,7 +1085,7 @@ impl App {
             _ => {}
         }
         let Some(i) = st.focus else { return };
-        edit_input(&mut st.inputs[i], event, shortcut);
+        edit::key(&mut st.inputs[i], event, self.mods);
         st.message = None;
     }
 
@@ -1116,6 +1109,8 @@ impl App {
             }
             let update = s.update.clone();
             let auto = s.prefs.auto_update;
+            let conflict = s.conflict.clone();
+            self.tell_conflict(conflict);
             self.after_update();
             // Tell the user about each new release once, unless it installs itself
             if update.available
@@ -1151,6 +1146,25 @@ impl App {
                 _ => "retail: daemon not running".into(),
             };
             tray.set_state(self.ui.is_running(), &tooltip);
+        }
+    }
+
+    /// A notice when another VPN takes the devices' addresses, gone again with
+    /// the conflict. Closed by the user, it stays closed until the next one.
+    fn tell_conflict(&mut self, conflict: Option<retail_proto::api::AddressConflict>) {
+        const KEY: &str = "conflict";
+        let Some(c) = conflict else {
+            if std::mem::take(&mut self.conflict_told)
+                && let Some(i) = self.notices.iter().position(|w| w.n.key == KEY)
+            {
+                self.close_notice(i);
+            }
+            return;
+        };
+        if !std::mem::replace(&mut self.conflict_told, true) {
+            let _ = self
+                .proxy
+                .send_event(UserEvent::Notice(KEY.into(), conflict_notice(&c)));
         }
     }
 
@@ -1492,6 +1506,24 @@ impl ApplicationHandler<UserEvent> for App {
                 }
                 WindowEvent::MouseInput {
                     state: ElementState::Pressed,
+                    button,
+                    ..
+                } if edit::opens_menu(button, self.mods) => {
+                    if let Some((x, y)) = self.dashboard.cursor
+                        && self.dashboard.action_at(x, y) == Some(DashAction::FocusName)
+                    {
+                        self.run_dashboard_action(DashAction::FocusName);
+                        self.redraw_dashboard();
+                        if let (Some(c), Some(draft)) =
+                            (&self.dashboard_win, &mut self.dashboard.draft)
+                        {
+                            edit::menu(&c.window, &mut draft.name);
+                        }
+                        self.redraw_dashboard();
+                    }
+                }
+                WindowEvent::MouseInput {
+                    state: ElementState::Pressed,
                     button: MouseButton::Left,
                     ..
                 } => {
@@ -1574,6 +1606,23 @@ impl ApplicationHandler<UserEvent> for App {
                 WindowEvent::CursorLeft { .. } => {
                     self.settings.cursor = None;
                     self.redraw_settings();
+                }
+                WindowEvent::MouseInput {
+                    state: ElementState::Pressed,
+                    button,
+                    ..
+                } if edit::opens_menu(button, self.mods) => {
+                    if let Some((x, y)) = self.settings.cursor
+                        && let Some(SettingsAction::Focus(i)) = self.settings.action_at(x, y)
+                    {
+                        self.settings.focus = Some(i);
+                        self.redraw_settings();
+                        if let Some(c) = &self.settings_win {
+                            edit::menu(&c.window, &mut self.settings.inputs[i]);
+                        }
+                        self.settings.message = None;
+                        self.redraw_settings();
+                    }
                 }
                 WindowEvent::MouseInput {
                     state: ElementState::Pressed,
@@ -1914,35 +1963,6 @@ fn round_corners(window: &Window) {
     }
 }
 
-/// Typing into a text field: editing keys, clipboard shortcuts, text
-fn edit_input(input: &mut crate::input::TextInput, event: &KeyEvent, shortcut: bool) {
-    match &event.logical_key {
-        Key::Named(NamedKey::Backspace) => input.backspace(),
-        Key::Named(NamedKey::Delete) => input.delete(),
-        Key::Named(NamedKey::ArrowLeft) => input.left(),
-        Key::Named(NamedKey::ArrowRight) => input.right(),
-        Key::Named(NamedKey::Home) => input.home(),
-        Key::Named(NamedKey::End) => input.end(),
-        Key::Character(c) if shortcut => match c.to_lowercase().as_str() {
-            "a" => input.select_all(),
-            "v" => {
-                if let Ok(text) = arboard::Clipboard::new().and_then(|mut c| c.get_text()) {
-                    input.insert(text.trim());
-                }
-            }
-            "c" if !input.secret => {
-                let _ = arboard::Clipboard::new().and_then(|mut c| c.set_text(input.value.clone()));
-            }
-            _ => {}
-        },
-        _ => {
-            if !shortcut && let Some(text) = &event.text {
-                input.insert(text);
-            }
-        }
-    }
-}
-
 fn main() {
     // Before any thread starts
     #[cfg(target_os = "macos")]
@@ -2092,6 +2112,7 @@ fn main() {
         dashboard_win: None,
         notices: Vec::new(),
         path_watch: Default::default(),
+        conflict_told: false,
         tray: None,
         commands,
         api,
@@ -2227,6 +2248,17 @@ mod single {
                 }
             }
         });
+    }
+}
+
+fn conflict_notice(c: &retail_proto::api::AddressConflict) -> notice::Body {
+    let program = c.program().unwrap_or_else(|| tr("another VPN").into());
+    notice::Body::Advice {
+        title: tr("Some devices may be unreachable").into(),
+        text: trf(
+            "retail shares its addresses with {program}. Pausing {program} while you use retail should help.",
+            &[("program", &program)],
+        ),
     }
 }
 
@@ -2446,6 +2478,10 @@ mod preview {
             },
             file_offers: Vec::new(),
             last_error: None,
+            conflict: (state == "conflict").then(|| retail_proto::api::AddressConflict {
+                programs: vec!["Tailscale".into()],
+                range: "100.64.0.0/10".into(),
+            }),
             exit_routes_active: None,
             prefs: retail_proto::api::Prefs {
                 // `exit` routes internet traffic through desktop-home
@@ -2853,6 +2889,10 @@ mod preview {
                 error: false,
                 file: Some("holiday-photos.zip".into()),
             },
+            "conflict" => super::conflict_notice(&retail_proto::api::AddressConflict {
+                programs: vec!["Tailscale".into()],
+                range: "100.64.0.0/10".into(),
+            }),
             "relayed" => Body::Path {
                 device: "gaming-pc".into(),
                 text: "Now going through the relay, which is slower. A router or firewall blocked direct UDP".into(),

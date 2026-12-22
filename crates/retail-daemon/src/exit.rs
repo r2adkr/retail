@@ -661,55 +661,22 @@ fn macos_route_interface(ip: std::net::Ipv4Addr) -> Option<String> {
     (!name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric())).then_some(name)
 }
 
-/// Puts the mesh's own route back when it is gone. Tailscale uses the same
-/// range, and removes the route when it is turned off, ours or not: the
-/// tunnel then stays up with nothing sent into it. A route another program
-/// has there now is left alone and reported through `problem`.
+/// Puts the mesh's own route back. Fails quietly when there is one, ours or
+/// another program's, which is left alone.
 #[cfg(target_os = "macos")]
-pub async fn keep_mesh_route(
-    tun: String,
-    mesh: Ipv4Net,
-    self_ip: std::net::Ipv4Addr,
-    problem: impl Fn(Option<String>),
-) {
-    let first = u32::from(mesh.addr()) + 1;
-    let probe = [first, first + 1]
-        .map(std::net::Ipv4Addr::from)
-        .into_iter()
-        .find(|ip| *ip != self_ip)
-        .unwrap_or(self_ip);
-    // Only looks the route up; nothing is sent and no program is run
-    let routed = || crate::portmap::local_ipv4_towards(probe.into()) == Some(self_ip);
-    let mut reported = false;
-    loop {
-        tokio::time::sleep(std::time::Duration::from_secs(10)).await;
-        if !routed() {
-            let (dev, net) = (tun.clone(), mesh.to_string());
-            let _ = tokio::task::spawn_blocking(move || {
-                run_quiet(
-                    "route",
-                    &["-q", "-n", "add", "-inet", &net, "-interface", &dev],
-                );
-            })
-            .await;
-            if !routed() {
-                if !reported {
-                    let message = format!(
-                        "another program (Tailscale?) took over the route to {mesh}: \
-                         other devices cannot be reached until it is turned off"
-                    );
-                    tracing::warn!("{message}");
-                    problem(Some(message));
-                    reported = true;
-                }
-                continue;
-            }
-            tracing::info!(route = %mesh, "the route into the mesh was gone; put back");
-        }
-        if std::mem::take(&mut reported) {
-            problem(None);
-        }
-    }
+pub fn restore_mesh_route(tun: &str, mesh: Ipv4Net) {
+    run_quiet(
+        "route",
+        &[
+            "-q",
+            "-n",
+            "add",
+            "-inet",
+            &mesh.to_string(),
+            "-interface",
+            tun,
+        ],
+    );
 }
 
 #[cfg(target_os = "macos")]

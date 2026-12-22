@@ -77,6 +77,8 @@ pub struct Backend {
     persisted: Arc<Mutex<Persisted>>,
     session: Mutex<Option<Session>>,
     last_error: Arc<std::sync::Mutex<Option<String>>>,
+    /// Another VPN has the mesh's addresses (`route_watch.rs`)
+    conflict: Arc<std::sync::Mutex<Option<retail_proto::api::AddressConflict>>>,
     /// Session failures and address changes that require a new tunnel.
     events: mpsc::UnboundedSender<SessionEvent>,
     events_rx: Mutex<Option<mpsc::UnboundedReceiver<SessionEvent>>>,
@@ -142,6 +144,7 @@ impl Backend {
             persisted: Arc::new(Mutex::new(persisted)),
             session: Mutex::new(None),
             last_error: Arc::default(),
+            conflict: Arc::default(),
             events,
             events_rx: Mutex::new(Some(events_rx)),
             host,
@@ -983,23 +986,15 @@ impl Backend {
         .await
         .ok()
         .flatten();
-        #[cfg(target_os = "macos")]
-        {
-            let last_error = self.last_error.clone();
-            let shown = std::sync::Mutex::new(None);
-            tasks.spawn(crate::exit::keep_mesh_route(
-                tun.clone(),
-                mesh,
-                engine.self_ip(),
-                move |message| {
-                    let mut error = last_error.lock().unwrap();
-                    let previous = std::mem::replace(&mut *shown.lock().unwrap(), message.clone());
-                    if message.is_some() || *error == previous {
-                        *error = message;
-                    }
-                },
-            ));
-        }
+        *self.conflict.lock().unwrap() = None;
+        let (conflict, peers) = (self.conflict.clone(), Arc::downgrade(&engine));
+        tasks.spawn(crate::route_watch::watch(
+            tun.clone(),
+            mesh,
+            engine.self_ip(),
+            move || peers.upgrade().map_or_else(Vec::new, |e| e.peer_ips()),
+            move |c| *conflict.lock().unwrap() = c,
+        ));
         // Routes and forwarding follow the netmap: what peers route, and what
         // the server approved for this device
         let mut routes = engine.subscribe_routes();
@@ -1246,6 +1241,7 @@ impl Backend {
                 peers
             }),
             last_error: self.last_error.lock().unwrap().clone(),
+            conflict: engine.and_then(|_| self.conflict.lock().unwrap().clone()),
             exit_routes_active: Some(session.is_some_and(|s| s.exit_routes.is_some())),
             prefs: Prefs {
                 // Without the password: status needs no token

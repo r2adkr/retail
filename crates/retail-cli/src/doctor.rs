@@ -100,6 +100,17 @@ pub fn diagnose(st: &StatusResponse, server: Option<&ServerStatus>, now: i64) ->
         });
     }
 
+    if let Some(c) = &st.conflict {
+        out.push(check(
+            Level::Fail,
+            c.to_string(),
+            Some("try pausing that VPN while you use retail, or choose another VPN address range in the server's web settings"),
+        ));
+    }
+    if let Some(e) = &st.last_error {
+        out.push(check(Level::Warn, e.clone(), None));
+    }
+
     // This device's key
     if st.key_expired {
         out.push(check(
@@ -464,6 +475,26 @@ mod tests {
 
     fn levels(c: &[Check]) -> Vec<Level> {
         c.iter().map(|c| c.level).collect()
+    }
+
+    #[test]
+    fn another_vpn_on_the_same_addresses_is_a_problem() {
+        let mut st = running();
+        st.conflict = Some(retail_proto::api::AddressConflict {
+            programs: vec!["Tailscale".into()],
+            range: "100.64.0.0/10".into(),
+        });
+        let c = diagnose(&st, None, 0);
+        let c = c.iter().find(|c| c.level == Level::Fail).unwrap();
+        assert!(
+            c.what
+                .starts_with("Tailscale uses the same addresses (100.64.0.0/10)")
+        );
+        assert!(c.advice.is_some());
+        // Whatever else went wrong is not hidden either
+        let mut st = running();
+        st.last_error = Some("adding the route failed".into());
+        assert!(levels(&diagnose(&st, None, 0)).contains(&Level::Warn));
     }
 
     #[test]

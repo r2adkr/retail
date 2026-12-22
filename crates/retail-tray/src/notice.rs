@@ -53,6 +53,8 @@ pub enum Body {
         text: String,
         slow: bool,
     },
+    /// What the user can do about something; stays until it is over
+    Advice { title: String, text: String },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -138,6 +140,7 @@ impl Notice {
         match &self.body {
             Body::Offer { from, .. } => trf("File from {device}", &[("device", from)]),
             Body::Path { device, .. } => trf("Connection to {device}", &[("device", device)]),
+            Body::Advice { title, .. } => title.clone(),
             _ => "retail".into(),
         }
     }
@@ -145,9 +148,10 @@ impl Notice {
     fn text(&self) -> String {
         match &self.body {
             Body::Offer { name, size, .. } => format!("{name} · {}", bytes(*size)),
-            Body::Busy { text, .. } | Body::Done { text, .. } | Body::Path { text, .. } => {
-                text.clone()
-            }
+            Body::Busy { text, .. }
+            | Body::Done { text, .. }
+            | Body::Path { text, .. }
+            | Body::Advice { text, .. } => text.clone(),
         }
     }
 
@@ -308,7 +312,7 @@ impl Notice {
                     Action::Show(file),
                 );
             }
-            Body::Done { .. } | Body::Path { .. } => {}
+            Body::Done { .. } | Body::Path { .. } | Body::Advice { .. } => {}
         }
     }
 

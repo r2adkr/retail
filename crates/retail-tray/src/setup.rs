@@ -1320,6 +1320,23 @@ mod window {
                 }
                 WindowEvent::MouseInput {
                     state: ElementState::Pressed,
+                    button,
+                    ..
+                } if crate::edit::opens_menu(button, self.mods) => {
+                    if let Some((x, y)) = self.setup.cursor
+                        && self.setup.action_at(x, y) == Some(SetupAction::Focus)
+                    {
+                        self.setup.focus = true;
+                        self.redraw();
+                        if let Some(c) = &self.canvas {
+                            crate::edit::menu(&c.window, &mut self.setup.input);
+                        }
+                        self.setup.error = None;
+                        self.redraw();
+                    }
+                }
+                WindowEvent::MouseInput {
+                    state: ElementState::Pressed,
                     button: MouseButton::Left,
                     ..
                 } => {
@@ -1367,12 +1384,7 @@ mod window {
                         Key::Named(NamedKey::Escape) => self.setup.focus = false,
                         _ => {
                             self.setup.focus = true;
-                            let shortcut = if cfg!(target_os = "macos") {
-                                self.mods.super_key()
-                            } else {
-                                self.mods.control_key()
-                            };
-                            crate::edit_input(&mut self.setup.input, &event, shortcut);
+                            crate::edit::key(&mut self.setup.input, &event, self.mods);
                             self.setup.error = None;
                         }
                     }

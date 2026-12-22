@@ -327,7 +327,7 @@ impl Ui {
             Some(s) if s.state == BackendState::Stopped => CARD_H + 12.0 + NOTE_H,
             Some(s) if s.state != BackendState::NeedsLogin => {
                 let rows = s.peers.len().clamp(1, MAX_ROWS) as f32;
-                let error = match error_text(s) {
+                let error = match error_text(s).or_else(|| conflict_text(s)) {
                     Some((_, Some(_))) => 60.0,
                     Some(_) => 44.0,
                     None => 0.0,
@@ -492,7 +492,11 @@ impl Ui {
             View::Status(s) => {
                 y = self.device_card(&mut c, &t, &s, y + 4.0);
                 y = self.devices(&mut c, &t, &s, y + 8.0, menu_offset);
-                if let Some((err, hint)) = &error_text(&s) {
+                let (problem, color, fill) = match error_text(&s) {
+                    Some(e) => (Some(e), t.red, t.red),
+                    None => (conflict_text(&s), t.text, t.amber),
+                };
+                if let Some((err, hint)) = &problem {
                     let h = if hint.is_some() { 52.0 } else { 36.0 };
                     c.fill_rrect(
                         PAD,
@@ -500,7 +504,7 @@ impl Ui {
                         WIDTH - 2.0 * PAD,
                         h,
                         8.0,
-                        with_alpha(t.red, 0.12),
+                        with_alpha(fill, 0.12),
                     );
                     c.text(
                         err,
@@ -508,7 +512,7 @@ impl Ui {
                         y + 26.0,
                         12.0,
                         Weight::Regular,
-                        t.red,
+                        color,
                         Some(WIDTH - 2.0 * PAD - 24.0),
                     );
                     if let Some(hint) = hint {
@@ -1198,6 +1202,17 @@ fn error_text(s: &StatusResponse) -> Option<(String, Option<String>)> {
         });
     }
     s.last_error.clone().map(|e| (e, None))
+}
+
+/// In the same place, as advice rather than an error: another VPN uses the
+/// same addresses
+fn conflict_text(s: &StatusResponse) -> Option<(String, Option<String>)> {
+    let c = s.conflict.as_ref()?;
+    let program = c.program().unwrap_or_else(|| tr("another VPN").into());
+    Some((
+        tr("Some devices may be unreachable").to_string(),
+        Some(trf("Try pausing {program}.", &[("program", &program)])),
+    ))
 }
 
 /// Why the server cannot be reached, and what to do: a line each

@@ -33,6 +33,7 @@ mod proxy;
 mod reality;
 mod releases;
 mod roam;
+mod route_watch;
 mod service;
 mod shaper;
 mod sspi;

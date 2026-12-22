@@ -1117,6 +1117,10 @@ impl Engine {
         (name, index)
     }
 
+    pub fn peer_ips(&self) -> Vec<Ipv4Addr> {
+        self.peers.read().unwrap().by_ip.keys().copied().collect()
+    }
+
     pub fn self_ip(&self) -> Ipv4Addr {
         self.self_ip
     }

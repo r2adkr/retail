@@ -384,6 +384,10 @@ impl App {
             {
                 ("● connected, Exit Node routing failed", Color::Yellow)
             }
+            BackendState::Running if s.conflict.is_some() => (
+                "● connected, another VPN uses the same addresses",
+                Color::Yellow,
+            ),
             BackendState::Running if s.control_connected => ("● connected", Color::Green),
             BackendState::Running => ("● connected, server unreachable", Color::Yellow),
             BackendState::Stopped => ("○ disconnected", Color::Gray),

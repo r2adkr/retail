@@ -507,6 +507,36 @@ pub struct StatusResponse {
     /// Files other devices want to send, waiting for an answer
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub file_offers: Vec<FileOffer>,
+    /// Another VPN has the mesh's addresses: devices cannot be reached
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflict: Option<AddressConflict>,
+}
+
+/// Another program receives what is sent to the mesh's addresses
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddressConflict {
+    /// VPNs running here that may be the one; empty if none is known
+    #[serde(default)]
+    pub programs: Vec<String>,
+    pub range: String,
+}
+
+impl AddressConflict {
+    /// "Tailscale", "Tailscale / NetBird", or `None` if none is known
+    pub fn program(&self) -> Option<String> {
+        (!self.programs.is_empty()).then(|| self.programs.join(" / "))
+    }
+}
+
+impl std::fmt::Display for AddressConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let program = self.program().unwrap_or_else(|| "another VPN".into());
+        write!(
+            f,
+            "{program} uses the same addresses ({}), so other devices may be unreachable",
+            self.range
+        )
+    }
 }
 
 impl StatusResponse {
