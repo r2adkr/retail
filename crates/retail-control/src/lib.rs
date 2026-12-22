@@ -15,6 +15,7 @@ mod stun;
 mod tls;
 mod tunnel;
 
+pub use slots::open_files;
 pub use tls::{BoxIo, Injector, Prefixed};
 
 use std::net::SocketAddr;

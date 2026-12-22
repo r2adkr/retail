@@ -224,7 +224,7 @@ impl AsyncWrite for Guarded {
 }
 
 /// Open files this process may have, raised to what the server wants first
-fn open_files() -> usize {
+pub fn open_files() -> usize {
     static LIMIT: OnceLock<usize> = OnceLock::new();
     *LIMIT.get_or_init(raise_open_files)
 }

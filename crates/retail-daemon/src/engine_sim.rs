@@ -36,6 +36,11 @@ impl Side {
             .unwrap();
         // SAFETY: an open descriptor whose ownership passes to the device
         let tun = unsafe { AsyncDevice::from_raw_fd(dev.into_raw_fd()) };
+        Self::with(n, app, Some(tun))
+    }
+
+    /// Without a `tun`, a real one, which needs root
+    fn with(n: u8, app: UnixDatagram, tun: Option<AsyncDevice>) -> Self {
         let cfg = EngineConfig {
             private_key: StaticSecret::from([n; 32]),
             ip: addr(n),
@@ -44,6 +49,7 @@ impl Side {
             tun_name: None,
             memory_limit_mb: None,
         };
+        let tun = tun.unwrap_or_else(|| Engine::open_tun(&cfg).unwrap());
         let engine = Arc::new(Engine::with_tun(cfg, tun).unwrap());
         let (stop, stopped) = watch::channel(false);
         let threads = engine
@@ -298,6 +304,124 @@ async fn a_doubted_control_connection_is_checked() {
         assert_eq!(ended.is_err(), alive);
         server.abort();
     }
+}
+
+/// TCP, UDP and ping from one device to the internet through another one's
+/// real TUN device and network stack
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs root and the internet"]
+async fn system_exit_reaches_the_internet() {
+    use crate::forward::{checksum, ipv4_packets, l4_checksum, udp_datagram};
+    use std::net::SocketAddrV4;
+
+    const WEB: Ipv4Addr = Ipv4Addr::new(1, 1, 1, 1);
+    let a = Side::new(1);
+    let b = Side::with(2, UnixDatagram::unbound().unwrap(), None);
+    let mut exit = b.node(2);
+    exit.exit_node = true;
+    a.meet(a.node(1), exit);
+    b.meet(b.node(2), a.node(1));
+    a.engine
+        .set_exit_node(Some(Key(b.engine.public.to_bytes())));
+    b.engine.set_advertise_exit(true);
+    b.engine.set_userspace_forwarding(true).unwrap();
+
+    let send = |dst: Ipv4Addr, proto: u8, l4: &[u8]| {
+        for ip in ipv4_packets(addr(1), dst, proto, 7, l4) {
+            let mut p = vec![0, 0, 0, libc::AF_INET as u8];
+            p.extend_from_slice(&ip);
+            a.app.send(&p).unwrap();
+        }
+    };
+    // The transport part of the next answer of this kind, checksums verified
+    let answer = |proto: u8, within: Duration| -> Option<Vec<u8>> {
+        let mut buf = [0u8; 4096];
+        let t = Instant::now();
+        while t.elapsed() < within {
+            let Ok(n) = a.app.recv(&mut buf) else {
+                continue;
+            };
+            let p = &buf[HEAD..n];
+            if p[9] == proto && p[12..16] == WEB.octets() && p[16..20] == addr(1).octets() {
+                let l4 = &p[(p[0] & 15) as usize * 4..];
+                if proto != 1 {
+                    assert_eq!(l4_checksum(WEB, addr(1), proto, l4), 0, "bad checksum");
+                }
+                return Some(l4.to_vec());
+            }
+        }
+        None
+    };
+    let segment = |flags: u8, seq: u32, ack: u32, data: &[u8]| {
+        let mut t = vec![0u8; 20];
+        t[..2].copy_from_slice(&40000u16.to_be_bytes());
+        t[2..4].copy_from_slice(&80u16.to_be_bytes());
+        t[4..8].copy_from_slice(&seq.to_be_bytes());
+        t[8..12].copy_from_slice(&ack.to_be_bytes());
+        t[12] = 5 << 4;
+        t[13] = flags;
+        t[14..16].copy_from_slice(&60000u16.to_be_bytes());
+        t.extend_from_slice(data);
+        let sum = l4_checksum(addr(1), WEB, 6, &t);
+        t[16..18].copy_from_slice(&sum.to_be_bytes());
+        t
+    };
+    tokio::task::block_in_place(|| {
+        // A name lookup; retried, as the first one also brings the tunnel up
+        let mut query = vec![0x12, 0x34, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0];
+        query.extend_from_slice(b"\x03one\x03one\x03one\x03one\0\0\x01\0\x01");
+        let query = udp_datagram(
+            SocketAddrV4::new(addr(1), 40001),
+            SocketAddrV4::new(WEB, 53),
+            &query,
+        );
+        let reply = (0..4)
+            .find_map(|_| {
+                send(WEB, 17, &query);
+                answer(17, Duration::from_secs(3))
+            })
+            .expect("no answer over UDP");
+        assert_eq!(reply[8..10], [0x12, 0x34]);
+
+        send(WEB, 6, &segment(0x02, 1000, 0, &[]));
+        let syn = answer(6, Duration::from_secs(8)).expect("no answer to a TCP SYN");
+        assert_eq!(syn[13] & 0x17, 0x12, "refused");
+        let theirs = u32::from_be_bytes(syn[4..8].try_into().unwrap()).wrapping_add(1);
+        send(
+            WEB,
+            6,
+            &segment(
+                0x18,
+                1001,
+                theirs,
+                b"GET / HTTP/1.1\r\nHost: 1.1.1.1\r\nConnection: close\r\n\r\n",
+            ),
+        );
+        let page = (0..20)
+            .filter_map(|_| answer(6, Duration::from_secs(1)))
+            .find_map(|t| {
+                let data = t[(t[12] >> 4) as usize * 4..].to_vec();
+                (!data.is_empty()).then_some(data)
+            })
+            .expect("no data over TCP");
+        assert!(page.starts_with(b"HTTP/1.1 "));
+
+        // Some networks drop pings, so this one only reports
+        let mut ping = vec![8, 0, 0, 0, 0, 9, 0, 1, b'h', b'i'];
+        let sum = checksum(&ping, 0);
+        ping[2..4].copy_from_slice(&sum.to_be_bytes());
+        send(WEB, 1, &ping);
+        let pong = answer(1, Duration::from_secs(4));
+        println!(
+            "TCP and UDP work; ping {}",
+            if pong.is_some() {
+                "works"
+            } else {
+                "got no answer"
+            }
+        );
+    });
+    b.engine.set_userspace_forwarding(false).unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

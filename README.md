@@ -85,6 +85,7 @@ retail tui               # the same in a terminal UI
 Then, for example:
 
 ```sh
+retail set --advertise-exit-node                                      # offer this device as the way to the internet
 retail set --exit-node <device>                                       # send internet traffic through another device
 retail server acl allow --from '*' --to tag:server --ports tcp:443    # access rules
 retail server helper-device <device>                                  # helper node behind CGNAT

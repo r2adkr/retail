@@ -116,17 +116,7 @@ fn default_hostname() -> String {
 impl Backend {
     pub fn new(opts: Options) -> Result<Self> {
         let state_path = opts.state_dir.join("state.json");
-        let mut persisted = Persisted::load(&state_path)?;
-        // 1.0.2 and earlier saved it even where it cannot work
-        if persisted.prefs.advertise_exit_node
-            && let Err(e) = crate::exit::can_offer_exit()
-        {
-            tracing::warn!("no longer offering this device as an exit node: {e:#}");
-            persisted.prefs.advertise_exit_node = false;
-            if let Err(e) = persisted.save(&state_path) {
-                tracing::warn!("saving settings: {e:#}");
-            }
-        }
+        let persisted = Persisted::load(&state_path)?;
         crate::proxy::set_preference(
             persisted.prefs.proxy.as_deref(),
             persisted.prefs.proxy_sign_in,
@@ -567,10 +557,6 @@ impl Backend {
         }
         if prefs.exit_node.is_some() && prefs.advertise_exit_node {
             anyhow::bail!("a device cannot use an exit node and be one at the same time");
-        }
-        // Refused before it is saved, so the switch does not stay on
-        if prefs.advertise_exit_node && !p.prefs.advertise_exit_node {
-            crate::exit::can_offer_exit().context("offering this device as an exit node")?;
         }
         let restart = prefs.memory_limit_mb != p.prefs.memory_limit_mb;
         let start_update = prefs.auto_update && !p.prefs.auto_update;

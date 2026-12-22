@@ -1,5 +1,6 @@
 //! Forwarding for the mesh through this device's own TCP/IP stack, where the
-//! system has no NAT to do it (Windows Home has no WinNAT). Packets from
+//! system has no NAT to do it (Windows Home has no WinNAT), and for an exit
+//! node on macOS. Packets from
 //! peers to the internet or a routed network never leave as they are:
 //! - TCP: the destination is dialled first. Then the peer's packets get a
 //!   listener on this device's mesh address as their destination (and a port
@@ -257,6 +258,8 @@ impl Forward {
             ip_id: AtomicU16::new(rand::random()),
             epoch: Instant::now(),
         });
+        // Every connection takes two; macOS starts services with 256
+        retail_control::open_files();
         // The system's firewall would turn the readdressed connections away
         crate::firewall::allow_inbound();
         shared.spawn(accept_loop(shared.clone(), listener));
@@ -804,7 +807,7 @@ fn adjust(sum: u16, old: &[u8], new: &[u8]) -> u16 {
     !(acc as u16)
 }
 
-fn checksum(data: &[u8], initial: u32) -> u16 {
+pub(crate) fn checksum(data: &[u8], initial: u32) -> u16 {
     let mut acc = initial;
     for c in data.chunks(2) {
         acc += u32::from(u16::from_be_bytes([c[0], *c.get(1).unwrap_or(&0)]));
@@ -815,7 +818,7 @@ fn checksum(data: &[u8], initial: u32) -> u16 {
     !(acc as u16)
 }
 
-fn l4_checksum(src: Ipv4Addr, dst: Ipv4Addr, proto: u8, l4: &[u8]) -> u16 {
+pub(crate) fn l4_checksum(src: Ipv4Addr, dst: Ipv4Addr, proto: u8, l4: &[u8]) -> u16 {
     let mut pseudo = 0u32;
     for c in src.octets().chunks(2).chain(dst.octets().chunks(2)) {
         pseudo += u32::from(u16::from_be_bytes([c[0], c[1]]));
@@ -824,7 +827,7 @@ fn l4_checksum(src: Ipv4Addr, dst: Ipv4Addr, proto: u8, l4: &[u8]) -> u16 {
     checksum(l4, pseudo)
 }
 
-fn udp_datagram(from: SocketAddrV4, to: SocketAddrV4, data: &[u8]) -> Vec<u8> {
+pub(crate) fn udp_datagram(from: SocketAddrV4, to: SocketAddrV4, data: &[u8]) -> Vec<u8> {
     let len = 8 + data.len();
     let mut udp = Vec::with_capacity(len);
     udp.extend_from_slice(&from.port().to_be_bytes());
@@ -841,7 +844,13 @@ fn udp_datagram(from: SocketAddrV4, to: SocketAddrV4, data: &[u8]) -> Vec<u8> {
 }
 
 /// IPv4 packets carrying `l4`, fragmented to fit the tunnel
-fn ipv4_packets(src: Ipv4Addr, dst: Ipv4Addr, proto: u8, id: u16, l4: &[u8]) -> Vec<Vec<u8>> {
+pub(crate) fn ipv4_packets(
+    src: Ipv4Addr,
+    dst: Ipv4Addr,
+    proto: u8,
+    id: u16,
+    l4: &[u8],
+) -> Vec<Vec<u8>> {
     if 20 + l4.len() > u16::MAX as usize {
         return Vec::new();
     }

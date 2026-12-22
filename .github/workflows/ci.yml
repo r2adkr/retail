@@ -30,6 +30,11 @@ jobs:
       # Changes the system's routes and DNS policy, so only on a throwaway runner
       - if: runner.os == 'Windows'
         run: cargo test --locked -p retail-daemon system_ -- --ignored
+      # A real utun device, which needs root
+      - if: runner.os == 'macOS'
+        env:
+          CARGO_TARGET_X86_64_APPLE_DARWIN_RUNNER: sudo -E
+        run: cargo test --locked -p retail-daemon system_exit_reaches -- --ignored --nocapture
 
   # The small-machine builds the release ships: 64-bit ARM natively, 32-bit ARM
   # cross-compiled; all three programs, since the installer is the tray app

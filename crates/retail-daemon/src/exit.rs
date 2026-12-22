@@ -17,7 +17,8 @@
 //! The tunnel carries IPv4 only, so IPv6 to the internet is blocked while an
 //! exit node is in use instead of leaking around it.
 //!
-//! The Windows and macOS paths have not been exercised on real machines.
+//! The Windows paths and the macOS client side have not been exercised on real
+//! machines.
 
 use std::io;
 use std::process::Command;
@@ -147,18 +148,14 @@ fn decode(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-/// Whether this device can be an exit node, checked before anything changes
-pub fn can_offer_exit() -> Result<()> {
-    #[cfg(target_os = "macos")]
-    bail!("offering an exit node is supported on Linux and Windows only");
-    #[cfg(not(target_os = "macos"))]
-    Ok(())
-}
-
 /// Forwarding through our own network stack (`forward`) instead of the
-/// system's NAT: where there is none (Windows Home has no WinNAT), or when
-/// `RETAIL_USERSPACE_NAT=1` asks for it (tests)
-fn userspace() -> bool {
+/// system's NAT: where there is none (Windows Home has no WinNAT), for an
+/// exit node on macOS (a pf rule names one interface, and the way out changes
+/// with the network), or when `RETAIL_USERSPACE_NAT=1` asks for it (tests)
+fn userspace(exit: bool) -> bool {
+    if cfg!(target_os = "macos") && exit {
+        return true;
+    }
     if std::env::var("RETAIL_USERSPACE_NAT").is_ok_and(|v| v == "1") {
         return true;
     }
@@ -397,15 +394,11 @@ impl Gateway {
         if self.exit == exit && self.routes == routes {
             return Ok(());
         }
-        // Before anything changes; nothing was set up where it cannot work
-        if exit {
-            can_offer_exit()?;
-        }
         self.cleanup();
         self.exit = exit;
         self.routes = routes.to_vec();
         let wanted = exit || !routes.is_empty();
-        let userspace = wanted && userspace();
+        let userspace = wanted && userspace(exit);
         if let Err(e) = (self.userspace)(userspace) {
             self.exit = false;
             self.routes.clear();

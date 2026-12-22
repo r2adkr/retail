@@ -191,7 +191,7 @@ Nothing changes until the server's administrator approves it, since a route send
 - A device on the routed LAN itself keeps using its own LAN directly.
 - Access rules: a device reaches routed networks only if it has full access (all ports) to the router device.
 - `0.0.0.0/0` is what an exit node is for.
-- The router device turns on IP forwarding and NAT for the approved networks: iptables on Linux, `New-NetNat` on Windows, pf (anchor `com.apple/retail`) on macOS. Windows Home has no `New-NetNat` (WinNAT comes with Hyper-V), so there retail forwards through its own connections instead and adds a Windows Firewall rule for itself; a third-party firewall may still need to allow `retaild.exe`.
+- The router device turns on IP forwarding and NAT for the approved networks: iptables on Linux, `New-NetNat` on Windows, pf (anchor `com.apple/retail`) on macOS. Windows Home has no `New-NetNat` (WinNAT comes with Hyper-V), so there retail forwards through its own connections instead and adds a Windows Firewall rule for itself; a third-party firewall may still need to allow `retaild.exe`. A Mac that is also an exit node forwards both through retail itself, without pf.
 
 ## Lost devices and old devices
 
