@@ -3540,7 +3540,7 @@ dependencies = [
 
 [[package]]
 name = "retail-cli"
-version = "1.2.3"
+version = "1.2.4"
 dependencies = [
  "anyhow",
  "clap",
@@ -3554,7 +3554,7 @@ dependencies = [
 
 [[package]]
 name = "retail-control"
-version = "1.2.3"
+version = "1.2.4"
 dependencies = [
  "anyhow",
  "axum",
@@ -3578,7 +3578,7 @@ dependencies = [
 
 [[package]]
 name = "retail-daemon"
-version = "1.2.3"
+version = "1.2.4"
 dependencies = [
  "anyhow",
  "axum",
@@ -3613,7 +3613,7 @@ dependencies = [
 
 [[package]]
 name = "retail-proto"
-version = "1.2.3"
+version = "1.2.4"
 dependencies = [
  "base64 0.22.1",
  "libc",
@@ -3625,7 +3625,7 @@ dependencies = [
 
 [[package]]
 name = "retail-tray"
-version = "1.2.3"
+version = "1.2.4"
 dependencies = [
  "ab_glyph",
  "arboard",
@@ -3649,7 +3649,7 @@ dependencies = [
 
 [[package]]
 name = "retail-web"
-version = "1.2.3"
+version = "1.2.4"
 dependencies = [
  "axum",
  "base64 0.22.1",
