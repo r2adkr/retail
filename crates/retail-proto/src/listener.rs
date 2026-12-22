@@ -24,6 +24,7 @@ pub fn peer_uid(client: SocketAddr, server: SocketAddr) -> Option<u32> {
     imp::socket_uid(&std::fs::read_to_string(table).ok()?, client, server)
 }
 
+#[cfg_attr(target_os = "android", allow(dead_code))]
 fn refuse(addr: SocketAddr, who: &str) -> String {
     format!("the program listening on {addr} is not retaild ({who}); not sending it anything")
 }

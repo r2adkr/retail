@@ -37,7 +37,7 @@ retail-tray --preview server.png --server --state running
 
 ## Releases
 
-Pushing a tag `vX.Y.Z` that matches the version in `Cargo.toml` runs `.github/workflows/release.yml`: it builds every platform, puts each system's programs into one installer (`scripts/bundle.py`; macOS gets universal programs, as `retail.app` in a disk image; Linux a `.deb` per processor), installs each on a runner of its system, writes `SHA256SUMS` and `VERSION`, and publishes the GitHub release that servers fetch clients from and daemons update from. A push to the `release-rehearsal` branch does all of it except publishing. The release page shows `docs/releases/vX.Y.Z.md` (write it before tagging; without it GitHub lists the changes) followed by the checksums.
+Pushing a tag `vX.Y.Z` that matches the version in `Cargo.toml` runs `.github/workflows/release.yml`: it builds every platform, puts each system's programs into one installer (`scripts/bundle.py`; macOS gets universal programs, as `retail.app` in a disk image; Linux a `.deb` per processor; Android an APK, tried in an emulator), installs each on a runner of its system, writes `SHA256SUMS` and `VERSION`, and publishes the GitHub release that servers fetch clients from and daemons update from. A push to the `release-rehearsal` branch does all of it except publishing. The release page shows `docs/releases/vX.Y.Z.md` (write it before tagging; without it GitHub lists the changes) followed by the checksums.
 
 ## Layout
 
@@ -52,4 +52,5 @@ The design, including the protocols, the data plane and the measurements, is in 
 | `retail-web` | The web admin page and installer packages |
 | `retail-client` | What the tray app and the main app share: the local API client, translations, wording, sending files |
 | `retail-tray` | The tray / menu bar app |
+| `retail-android` | The Android app: `retaild` as a library and a few Java files. `build.sh OUT.apk` needs the Android SDK, an NDK and a JDK; `sign.sh KEY.pem IN OUT` signs it with a key made from an Ed25519 key; `test.py` runs it in an emulator (it changes the computer's network: only on a throwaway machine) |
 | `retail-app` | The main app (gpui): a workspace of its own with a newer Rust, `cd crates/retail-app && cargo build --release`. `RETAIL_API=127.0.0.1:PORT` points it at another daemon. On Linux it needs `libxkbcommon-x11-dev libwayland-dev libxcb1-dev libfontconfig-dev`. Its version must be the workspace's |

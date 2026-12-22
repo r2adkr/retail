@@ -583,6 +583,18 @@ pub fn unregister() {
 #[cfg(target_os = "macos")]
 const PLIST: &str = "/Library/LaunchDaemons/dev.retail.retaild.plist";
 
+/// The app is the service there
+#[cfg(target_os = "android")]
+pub fn register(_daemon: &Path) -> Result<()> {
+    bail!("retail for Android runs in its app")
+}
+
+#[cfg(target_os = "android")]
+pub fn stop(_api: SocketAddr) {}
+
+#[cfg(target_os = "android")]
+pub fn unregister() {}
+
 /// Interactive: without it launchd throttles the job's CPU time and delays
 /// its timers as background work, which shows as latency in the tunnel
 #[cfg(target_os = "macos")]

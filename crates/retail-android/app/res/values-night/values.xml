@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="accent">#7aa7ff</color>
+    <color name="back">#101216</color>
+    <color name="card">#1b1e25</color>
+    <color name="line">#2c313b</color>
+    <color name="text">#eceff4</color>
+    <color name="dim">#9aa3b2</color>
+    <color name="good">#4ade80</color>
+    <color name="fair">#fbbf24</color>
+    <color name="off">#717a89</color>
+    <color name="bad">#f87171</color>
+    <bool name="light">false</bool>
+</resources>

@@ -1,0 +1,104 @@
+# Builds the Android app and runs it in an emulator, for ci and release.
+# The APK it keeps is unsigned; release.yml signs it.
+name: android
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  app:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - run: |
+          rustup show active-toolchain || rustup toolchain install
+          rustup target add aarch64-linux-android x86_64-linux-android
+      # The SDK, an NDK and a JDK are on the runner
+      - name: Build the app
+        run: |
+          export ANDROID_NDK_HOME=$ANDROID_NDK_LATEST_HOME
+          crates/retail-android/build.sh retail-android-unsigned.apk
+      - name: Lint for Android
+        run: |
+          bin=$(echo "$ANDROID_NDK_LATEST_HOME"/toolchains/llvm/prebuilt/*/bin)
+          export CC_aarch64_linux_android=$bin/aarch64-linux-android29-clang
+          export AR_aarch64_linux_android=$bin/llvm-ar
+          cargo clippy --locked -p retail-android --target aarch64-linux-android -- -D warnings
+      # As release.yml signs it, with a key made here
+      - name: Sign with a test key
+        run: |
+          openssl genpkey -algorithm ed25519 -out test.pem
+          crates/retail-android/sign.sh test.pem retail-android-unsigned.apk test.apk
+          crates/retail-android/sign.sh test.pem retail-android-unsigned.apk again.apk
+          # The same key both times, or phones would refuse the next version
+          apksigner=$(ls -d "$ANDROID_HOME"/build-tools/[0-9]*/apksigner | sort -V | tail -1)
+          [ "$("$apksigner" verify --print-certs test.apk)" = "$("$apksigner" verify --print-certs again.apk)" ]
+          rm test.pem again.apk
+      - name: Programs for this computer
+        run: cargo build --locked -p retail-daemon -p retail-cli
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: android-unsigned
+          path: retail-android-unsigned.apk
+      - run: mkdir try && mv test.apk target/debug/retaild target/debug/retail try/
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: android-try
+          path: try
+          retention-days: 1
+
+  # The oldest Android it supports and the one it is made for
+  emulator:
+    needs: app
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        api: [29, 35]
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: android-try
+          path: try
+      - name: Emulator
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules && sudo udevadm trigger --name-match=kvm
+          # avdmanager and the emulator look in different places by default
+          export ANDROID_AVD_HOME=$HOME/.android/avd
+          mkdir -p "$ANDROID_AVD_HOME"
+          sdk=$ANDROID_HOME/cmdline-tools/latest/bin
+          image='system-images;android-${{ matrix.api }};default;x86_64'
+          "$sdk/sdkmanager" --install emulator platform-tools "$image" > /dev/null
+          echo no | "$sdk/avdmanager" create avd -n phone -k "$image" -d pixel_6
+          echo "$ANDROID_HOME/platform-tools" >> "$GITHUB_PATH"
+          nohup "$ANDROID_HOME/emulator/emulator" -avd phone -no-window -no-audio -no-boot-anim \
+            -no-snapshot -gpu swiftshader_indirect -memory 3072 > emulator.log 2>&1 &
+          export PATH=$ANDROID_HOME/platform-tools:$PATH
+          sleep 5
+          pgrep -f 'avd phone' > /dev/null || { cat emulator.log; exit 1; }
+          timeout 300 adb wait-for-device
+          timeout 300 adb shell 'while [ "$(getprop sys.boot_completed)" != 1 ]; do sleep 1; done'
+      - name: Run the app
+        run: |
+          set -o pipefail
+          chmod +x try/retail try/retaild
+          python3 -u crates/retail-android/test.py try/test.apk try screens 2>&1 | tee test.log
+      - if: always()
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: android-test-${{ matrix.api }}
+          path: |
+            screens
+            test.log
+            emulator.log

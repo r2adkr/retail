@@ -96,7 +96,8 @@ impl Updater {
 
     /// Looks up the newest release
     pub async fn check(&self) -> Result<()> {
-        if !self.status().supported {
+        // The app for Android only says that there is one
+        if !self.status().supported && !cfg!(target_os = "android") {
             bail!("there are no official builds for {}", variant());
         }
         match releases::latest_version().await {

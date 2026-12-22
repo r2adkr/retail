@@ -134,6 +134,14 @@ mod imp {
     }
 }
 
+/// Android keeps its MAC addresses from apps, and a phone is not woken this way
+#[cfg(target_os = "android")]
+mod imp {
+    pub fn ports() -> Vec<super::LanPort> {
+        Vec::new()
+    }
+}
+
 #[cfg(windows)]
 mod imp {
     use super::*;

@@ -154,6 +154,14 @@ pub fn trf(en: &'static str, args: &[(&str, &dyn Display)]) -> String {
 #[rustfmt::skip]
 const TABLE: &[[&str; 5]] = &[
     // [English, 한국어, 日本語, 简体中文, Español]
+    // Android
+    ["Android did not allow the VPN. Press Connect and allow it.", "VPN 연결이 허용되지 않았습니다. 연결을 누르고 허용해 주세요.", "VPN 接続が許可されていません。「接続」を押して許可してください。", "未获得 VPN 权限。请点按“连接”并允许。", "Android no permitió la VPN. Pulsa Conectar y acéptala."],
+    ["This phone's name", "이 휴대폰의 이름", "このスマートフォンの名前", "此手机的名称", "Nombre de este teléfono"],
+    ["Files from other devices", "다른 기기에서 온 파일", "他のデバイスからのファイル", "来自其他设备的文件", "Archivos de otros dispositivos"],
+    ["Send to a device", "기기로 보내기", "デバイスに送る", "发送到设备", "Enviar a un dispositivo"],
+    ["Connect first to send files.", "파일을 보내려면 먼저 연결하세요.", "ファイルを送るには先に接続してください。", "请先连接再发送文件。", "Conéctate primero para enviar archivos."],
+    ["Send files…", "파일 보내기…", "ファイルを送る…", "发送文件…", "Enviar archivos…"],
+    ["Disconnect", "연결 끊기", "切断", "断开连接", "Desconectar"],
     // General
     ["System", "시스템", "システム", "跟随系统", "Sistema"],
     ["Light", "밝게", "ライト", "浅色", "Claro"],

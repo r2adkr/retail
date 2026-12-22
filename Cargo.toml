@@ -4,6 +4,7 @@ resolver = "2"
 # it has its own lock file and the other programs do not build them
 exclude = ["vendor", "crates/retail-app"]
 members = [
+    "crates/retail-android",
     "crates/retail-proto",
     "crates/retail-client",
     "crates/retail-control",

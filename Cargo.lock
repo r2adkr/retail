@@ -3549,6 +3549,41 @@ dependencies = [
 ]
 
 [[package]]
+name = "retail-android"
+version = "1.3.0"
+dependencies = [
+ "anyhow",
+ "axum",
+ "base64 0.22.1",
+ "boringtun",
+ "clap",
+ "futures-util",
+ "gethostname",
+ "if-addrs",
+ "jni-sys 0.4.1",
+ "libc",
+ "quinn-udp",
+ "rand 0.8.8",
+ "retail-client",
+ "retail-control",
+ "retail-proto",
+ "retail-web",
+ "ring",
+ "rustls",
+ "rustls-webpki",
+ "serde",
+ "serde_json",
+ "socket2",
+ "tokio",
+ "tokio-rustls",
+ "tokio-tungstenite 0.30.0",
+ "tracing",
+ "tracing-subscriber",
+ "tun-rs",
+ "webpki-roots 1.0.12",
+]
+
+[[package]]
 name = "retail-cli"
 version = "1.3.0"
 dependencies = [

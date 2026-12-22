@@ -228,6 +228,16 @@ fn run(program: &str, args: &[&str]) -> bool {
         .is_ok_and(|s| s.success())
 }
 
+/// Android sends either every lookup to a tunnel's resolver or none: none, so
+/// the phone's own lookups never depend on the mesh
+#[cfg(target_os = "android")]
+fn setup(_tun: &str, _dns_ip: Ipv4Addr) -> bool {
+    false
+}
+
+#[cfg(target_os = "android")]
+fn teardown(_tun: &str) {}
+
 /// Windows: a name resolution policy rule for the domain
 #[cfg(windows)]
 fn setup(_tun: &str, dns_ip: Ipv4Addr) -> bool {

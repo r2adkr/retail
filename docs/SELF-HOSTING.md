@@ -193,9 +193,23 @@ Nothing changes until the server's administrator approves it, since a route send
 - `0.0.0.0/0` is what an exit node is for.
 - The router device turns on IP forwarding and NAT for the approved networks: iptables on Linux, `New-NetNat` on Windows, pf (anchor `com.apple/retail`) on macOS. Windows Home has no `New-NetNat` (WinNAT comes with Hyper-V), so there retail forwards through its own connections instead and adds a Windows Firewall rule for itself; a third-party firewall may still need to allow `retaild.exe`. A Mac that is also an exit node forwards both through retail itself, without pf.
 
-## iPhone and Android
+## Phones
 
-Phones join with the official WireGuard app (free, in the App Store and Google Play).
+### Android: the retail app
+
+1. Download `retail-android.apk` from [Releases](https://github.com/r2adkr/retail/releases) on the phone (Android 10 or later) and open it. Android asks to allow installing from the browser, as the app is not in Google Play.
+2. Create an invite on the server and send its code to the phone. Paste it in retail, or share the message to retail from the app it arrived in.
+3. Tap **Join** and allow the VPN.
+
+The phone is then a device like the others: it connects directly or through the relay, sends and receives files (share a file to retail from any app; received files are in Downloads) and can use an exit node. Android runs one VPN at a time, so another VPN app stops while retail is on.
+
+- Reach devices by their addresses (`100.64.…`), which the app shows. Names such as `nas.retail.internal` do not work on phones.
+- The app does not scan QR codes, host a network, or offer itself as an exit node.
+- It says when a new version is out. Install it over the old one.
+
+### iPhone, or without the retail app: WireGuard
+
+Phones can also join with the official WireGuard app (free, in the App Store and Google Play).
 
 1. On the hosting device, open the main app → manage the network → **Devices** → **Add phone** and give it a name, or run `retail server phone my-iphone`.
 2. On the phone, install WireGuard, tap **+** → **Create from QR code**, scan the code and turn the tunnel on.

@@ -184,7 +184,7 @@ A device can route networks it is on (its LAN) for the others.
 
 ### 6.8 Phones (plain WireGuard)
 
-iPhones and Android phones join with the official WireGuard app instead of a retail app, so no app store account is needed.
+iPhones, and other phones without the Android app (6.9), join with the official WireGuard app instead of a retail app, so no app store account is needed.
 
 - **Adding one**: the hosting device (`POST /server/wireguard`) makes the phone's key pair, registers the public key as a node with `os: "wireguard"` and `via` = its own node key, and returns the app's configuration, shown once as a QR code. The private key is stored nowhere. Renewing replaces the key and keeps the node, its address and its name. The node has no usable token, so nobody can use the control connection as the phone.
 - **The path**: the configuration has one peer, the hosting device, with the whole mesh range as `AllowedIPs`. For the hosting device the phone is a *plain* peer: ordinary WireGuard on the usual UDP port, with none of retail's pings, relay, path choice or hole punching. Its address is learned from what it sends, so it may roam.
@@ -192,6 +192,18 @@ iPhones and Android phones join with the official WireGuard app instead of a ret
 - **Access rules**: a device filters what comes from the phone itself, as for any peer. The phone cannot filter, so the hosting device does it with `takes`, what the phone accepts from each device, which only its netmap carries. Where the rules let a device and the phone talk but not the device and the hosting device, those two still see each other, accepting replies only.
 - **Online** means a handshake in the last 180 seconds; the configuration asks for a keepalive every 25 seconds.
 - **Endpoint**: the server's domain or public address with the router's mapped WireGuard port. Without a mapping the answer says which port to forward, and behind CGNAT it names the LAN address.
+
+### 6.9 The Android app
+
+`crates/retail-android` is `retaild` built as a library, plus a small app on the system's own classes (no Gradle, no libraries).
+
+- **One process**: the engine starts in the app's process when the app or its `VpnService` does. The screen talks to it with JNI calls that carry JSON (`app.rs`, `view.rs`), so there is no local TCP API for other apps to reach. The words on the screen come from the shared translations.
+- **The tunnel**: Android gives the TUN device to a `VpnService`, and changing its routes means opening a new one. The engine therefore holds a device that can be swapped (`android.rs` in `retail-daemon`): choosing an exit node or getting a new subnet route opens a new device, and the session goes on.
+- **Sockets** of the engine are passed to `VpnService.protect`, so they never go through the tunnel, also with an exit node. The app itself is not excluded from the VPN, since it sends and receives files over the mesh.
+- **DNS**: MagicDNS is off. An Android VPN takes over every lookup or none, and retail leaves the phone's DNS alone.
+- **IPv6** goes around the tunnel, except with an exit node, where Android blocks it, as the mesh is IPv4 only.
+- **Signing**: Android takes an update only from the key that signed the installed app. `key.py` derives that key from the release signing key with HKDF, one-way, so there is one secret to keep. Changing the release key would mean that phones have to install the app anew.
+- **Tests**: CI installs the APK in an emulator and joins it to a network on the runner (`test.py`): traffic both ways, files both ways, an exit node, network changes, a restart.
 
 ## 7. Local API (daemon)
 
@@ -347,7 +359,7 @@ udp-recv --+-- decrypt[0..K] --+-- tun-write
 | Milestone | Content |
 |---|---|
 | Policy | Key rotation, admin approval of exit nodes, access rules for exit-node use and for hosts on routed networks |
-| Convenience | IPv6 inside the mesh, a mobile app of its own |
+| Convenience | IPv6 inside the mesh, names (MagicDNS) and QR scanning in the Android app, an iPhone app |
 | Releases | Code signing |
 | Performance | Measure the worker count (K) on real many-core hardware, the relay on lossy and high-latency lines (a UDP relay if needed), several relay servers, a faster first REALITY connection |
 | Verification | Exit node routing, NAT and firewall rules on real Windows machines, and using an exit node and routing networks on real macOS ones. Proxy integrated authentication (Kerberos, NTLM) and PAC on a real corporate network |
@@ -356,7 +368,8 @@ udp-recv --+-- decrypt[0..K] --+-- tun-write
 ## 14. Known limitations
 
 - Where no direct connection is possible (two symmetric NATs, blocked UDP, ...), traffic relays through the control server, whose line then limits throughput. The control server is the only relay.
-- Phones (6.8) need the hosting device's WireGuard UDP port reachable: there is no relay for them. The address is fixed in their configuration, so without a domain a new public address means a new QR code, as does a new mesh range. Names (MagicDNS), files and exit nodes do not work on them, and devices older than the version that added them cannot reach them.
+- Phones on the WireGuard app (6.8) need the hosting device's WireGuard UDP port reachable: there is no relay for them. The address is fixed in their configuration, so without a domain a new public address means a new QR code, as does a new mesh range. Names (MagicDNS), files and exit nodes do not work on them, and devices older than the version that added them cannot reach them.
+- The Android app (6.9) has no MagicDNS, cannot host and does not scan QR codes. It has been tested in emulators (Android 10 and 15), not on real phones yet.
 - Virtual (mesh) addresses are IPv4 only; the real paths between devices use IPv6 too. Windows and macOS have no TUN offload and may be slower than Linux (UDP batching applies there).
 - On Windows every user signed in to the computer can control retail (INTERACTIVE can read the local API token), and so can other programs running as those users.
 - Access rules cover traffic to a device itself; internet traffic through an exit node is not filtered by them, and offering an exit node needs no admin approval (the using side chooses).

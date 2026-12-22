@@ -13,6 +13,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "android")]
+use crate::android::Tun;
 use anyhow::{Context, Result};
 use boringtun::noise::errors::WireGuardError;
 use boringtun::noise::handshake::parse_handshake_anon;
@@ -27,14 +29,16 @@ use retail_proto::{Key, TUN_MTU, stun};
 use tokio::io::Interest;
 use tokio::net::UdpSocket;
 use tokio::sync::{mpsc, watch};
-use tun_rs::AsyncDevice;
+#[cfg(not(target_os = "android"))]
+use tun_rs::AsyncDevice as Tun;
 
 use crate::roam::{Fault, Faults};
 
 const KEEPALIVE_SECS: u16 = 25;
 /// After this long without an authenticated packet we stop trusting the
-/// learned endpoint and spray all candidates again.
-const ENDPOINT_STALE: Duration = Duration::from_secs(20);
+/// learned endpoint and spray all candidates again. Longer than a keepalive
+/// takes, or an idle path would look lost for a few seconds of every 25.
+const ENDPOINT_STALE: Duration = Duration::from_secs(KEEPALIVE_SECS as u64 + 4);
 /// The same for a plain WireGuard app, which has no other path to fall back
 /// on and may be quiet while its phone sleeps: as long as a session lasts
 const PLAIN_STALE: Duration = Duration::from_secs(180);
@@ -897,7 +901,7 @@ pub struct Engine {
     listen_port: u16,
     udp: UdpSocket,
     udp_state: UdpSocketState,
-    tun: AsyncDevice,
+    tun: Tun,
     _tun_guard: crate::happy::TunGuard,
     peers: RwLock<PeerTable>,
     next_index: AtomicU32,
@@ -988,7 +992,14 @@ impl Engine {
         Self::with_tun(cfg, tun)
     }
 
-    fn open_tun(cfg: &EngineConfig) -> Result<AsyncDevice> {
+    #[cfg(target_os = "android")]
+    fn open_tun(cfg: &EngineConfig) -> Result<Tun> {
+        let mesh = Ipv4Net::new(cfg.ip, cfg.prefix_len).context("invalid mesh prefix length")?;
+        Tun::open(cfg.ip, mesh, TUN_MTU).context("opening the tunnel")
+    }
+
+    #[cfg(not(target_os = "android"))]
+    fn open_tun(cfg: &EngineConfig) -> Result<Tun> {
         let mut builder = tun_rs::DeviceBuilder::new()
             .ipv4(cfg.ip, cfg.prefix_len, None)
             .mtu(TUN_MTU);
@@ -1018,7 +1029,7 @@ impl Engine {
         Ok(tun)
     }
 
-    fn with_tun(cfg: EngineConfig, tun: AsyncDevice) -> Result<Self> {
+    fn with_tun(cfg: EngineConfig, tun: Tun) -> Result<Self> {
         let mesh = Ipv4Net::new(cfg.ip, cfg.prefix_len).context("invalid mesh prefix length")?;
         let (std_udp, dual_stack) = match bind_udp(cfg.listen_port) {
             Ok(v) => v,
@@ -1063,12 +1074,16 @@ impl Engine {
         let vnet_hdr = tun.tcp_gso();
         #[cfg(not(target_os = "linux"))]
         let vnet_hdr = false;
-        let tun_guard = crate::happy::TunGuard::activate(
-            mesh,
-            cfg.ip,
+        // Android says neither, and may give the next device another name: the
+        // address tells it apart there
+        #[cfg(target_os = "android")]
+        let (name, index) = (String::new(), None);
+        #[cfg(not(target_os = "android"))]
+        let (name, index) = (
             tun.name().unwrap_or_default(),
             tun.if_index().ok().filter(|index| *index != 0),
         );
+        let tun_guard = crate::happy::TunGuard::activate(mesh, cfg.ip, name, index);
         Ok(Engine {
             stats: Stats::default(),
             vnet_hdr,
@@ -1253,6 +1268,9 @@ impl Engine {
 
     /// Name and interface index of the TUN device (index 0 where unknown)
     pub fn tun_device(&self) -> (String, u32) {
+        #[cfg(target_os = "android")]
+        let name = "tun".to_string();
+        #[cfg(not(target_os = "android"))]
         let name = self.tun.name().unwrap_or_default();
         #[cfg(target_os = "windows")]
         let index = self.tun.if_index().unwrap_or(0);

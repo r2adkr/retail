@@ -144,7 +144,18 @@ impl Drop for Zip {
 fn send(ip: Ipv4Addr, path: &Path, on: &mut dyn FnMut(u64, u64)) -> Result<bool, String> {
     let mut file = std::fs::File::open(path).map_err(|e| e.to_string())?;
     let size = file.metadata().map_err(|e| e.to_string())?.len();
-    let name = file_name(path);
+    send_from(ip, &file_name(path), &mut file, size, on)
+}
+
+/// Sends the `size` bytes `file` gives, as a file called `name`.
+/// `Ok(false)` when the other side said no.
+pub fn send_from(
+    ip: Ipv4Addr,
+    name: &str,
+    file: &mut impl Read,
+    size: u64,
+    on: &mut dyn FnMut(u64, u64),
+) -> Result<bool, String> {
     let addr = SocketAddr::from((ip, retail_proto::FILE_PORT));
     let mut conn = TcpStream::connect_timeout(&addr, Duration::from_secs(8))
         .map_err(|_| tr("the device does not answer (it may need a newer retail)").to_string())?;
@@ -166,7 +177,7 @@ fn send(ip: Ipv4Addr, path: &Path, on: &mut dyn FnMut(u64, u64)) -> Result<bool,
     conn.set_write_timeout(Some(Duration::from_secs(60))).ok();
     on(0, size);
     let sent =
-        copy(&mut file, &mut conn, size, &mut |done| on(done, size)).map_err(|e| e.to_string())?;
+        copy(file, &mut conn, size, &mut |done| on(done, size)).map_err(|e| e.to_string())?;
     if sent != size {
         return Err(tr("the file changed while it was sent").into());
     }

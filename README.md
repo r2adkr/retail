@@ -16,7 +16,8 @@ A self-hosted mesh VPN. Your devices reach each other directly over WireGuard, f
 - **No separate server to install**: any device hosts the network from the tray app. Invite others with a code, a QR code, or an installer that joins on its own.
 - **Works behind CGNAT** with a helper node (any member device that other networks can reach, or a VPS), or with no other machine at all through an opt-in Cloudflare quick tunnel.
 - **MagicDNS**: reach devices by name, such as `nas.retail.internal`.
-- **iPhone and Android** through the official WireGuard app: scan a QR code from the main app or `retail server phone NAME`. The hosting device must be reachable over UDP.
+- **Android app** with the same connections as on a computer: direct paths, the relay, files and exit nodes.
+- **iPhone** (and any other phone) through the official WireGuard app: scan a QR code from the main app or `retail server phone NAME`. The hosting device must be reachable over UDP.
 - **Access control** with device tags and rules.
 - **Subnet routes**: reach a whole LAN (printers, NAS, cameras) through one device in it.
 - **Lost devices** are cut off with one click; device keys can expire, and devices gone for long are cleaned up.
@@ -36,10 +37,13 @@ Download the installer for your system from [Releases](https://github.com/r2adkr
 | Ubuntu, Debian (PC) | `retail-linux-x86_64.deb` |
 | Ubuntu, Debian on 64-bit ARM (Raspberry Pi 3/4/5) | `retail-linux-aarch64.deb` |
 | 32-bit ARM (Raspberry Pi OS 32-bit) | `retail-linux-arm.deb` |
+| Android 10 or later | `retail-android.apk` |
 
 **Windows and macOS**: run it (on macOS, drag retail onto Applications in the disk image and open it there, or open it right in the image). A short setup in retail's own look installs everything (Windows asks for administrator rights as it opens, macOS for your password) and offers to join a network with an invite code, or skip and join later from the tray icon. It ends by showing where retail's icon lives. retail then appears with your other apps (the Start menu, Applications, the app menu on Linux): opening it shows retail's main window with your devices, while a click on its icon shows the small popup. On Windows, Settings → Installed apps removes it. The installers are not code-signed yet, so Windows asks to confirm (**More info → Run anyway**) and macOS wants **right-click → Open** the first time.
 
 **Ubuntu and Debian**: open the `.deb` (App Center installs it), then open **retail** from the app menu and paste an invite code. Administrators of the computer (the `sudo` group) may control retail from the tray app.
+
+**Android**: open `retail-android.apk` on the phone and allow installing from that source, since it is not in Google Play. Then paste or share an invite code to retail and allow the VPN. See [Phones](docs/SELF-HOSTING.md#phones).
 
 **Any Linux, or from a terminal** (also macOS):
 
@@ -107,7 +111,7 @@ retail server web                                                     # open the
 ## Notes
 
 - retail defaults to `100.64.0.0/10`. If another VPN uses that range, choose an unused private IPv4 range in the server's web settings. Update all devices before changing an existing network's range.
-- The programs are not code-signed yet, so Windows SmartScreen and macOS Gatekeeper may warn on first launch. There are no mobile apps yet.
+- The programs are not code-signed yet, so Windows SmartScreen and macOS Gatekeeper may warn on first launch. There is no iPhone app; iPhones use the WireGuard app.
 
 ## Contributing
 

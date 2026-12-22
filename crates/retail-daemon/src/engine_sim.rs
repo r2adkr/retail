@@ -35,12 +35,12 @@ impl Side {
         app.set_read_timeout(Some(Duration::from_millis(500)))
             .unwrap();
         // SAFETY: an open descriptor whose ownership passes to the device
-        let tun = unsafe { AsyncDevice::from_raw_fd(dev.into_raw_fd()) };
+        let tun = unsafe { Tun::from_raw_fd(dev.into_raw_fd()) };
         Self::with(n, app, Some(tun))
     }
 
     /// Without a `tun`, a real one, which needs root
-    fn with(n: u8, app: UnixDatagram, tun: Option<AsyncDevice>) -> Self {
+    fn with(n: u8, app: UnixDatagram, tun: Option<Tun>) -> Self {
         let cfg = EngineConfig {
             private_key: StaticSecret::from([n; 32]),
             ip: addr(n),

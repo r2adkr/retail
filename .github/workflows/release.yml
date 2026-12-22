@@ -1,7 +1,8 @@
 # Official releases, built when a version tag (v0.1.0, ...) is pushed. A
 # release holds one installer per system, with every program inside:
 #   retail-windows-x86_64.exe, retail-macos.dmg (Apple silicon and Intel),
-#   retail-linux-x86_64.deb, retail-linux-aarch64.deb, retail-linux-arm.deb
+#   retail-linux-x86_64.deb, retail-linux-aarch64.deb, retail-linux-arm.deb,
+#   retail-android.apk
 # plus `VERSION` and `SHA256SUMS`. Daemons update themselves from these, and
 # servers take other systems' programs out of them for their client packages.
 name: release
@@ -217,8 +218,9 @@ jobs:
   # data for daemons and servers to read (scripts/bundle.py --dmg)
   macos:
     needs: build
-    # Rehearse installation on macOS 27 using the same programs built on macOS 15.
-    runs-on: ${{ github.ref_name == 'release-rehearsal' && 'xcode-27' || 'macos-15' }}
+    # The programs hold both processors: a rehearsal tries them on Apple
+    # silicon, the release on Intel, where a runner is always free
+    runs-on: ${{ github.ref_type == 'tag' && 'macos-15-intel' || 'macos-15' }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -569,6 +571,10 @@ jobs:
 
   # The server image (retaild and retail, no tunnel of its own) for
   # 64-bit Intel and ARM, from the same programs as the release
+  # Built and tried in an emulator; signed in `publish`
+  android:
+    uses: ./.github/workflows/android.yml
+
   image:
     needs: build
     runs-on: ubuntu-latest
@@ -616,7 +622,7 @@ jobs:
 
   # Everything the release holds, checked; created only for a tag
   publish:
-    needs: [installers, macos, windows, image]
+    needs: [installers, macos, windows, android, image]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -627,13 +633,36 @@ jobs:
           path: dist
           pattern: installers-*
           merge-multiple: true
+      # Signed with a key made from the release signing key: Android takes an
+      # update only from the key that signed the installed app
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          path: android
+          name: android-unsigned
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          path: android-src
+          sparse-checkout: /crates/retail-android/
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - name: Sign the Android app
+        env:
+          RELEASE_SIGNING_KEY: ${{ secrets.RELEASE_SIGNING_KEY }}
+        run: |
+          [ -n "$RELEASE_SIGNING_KEY" ] || { echo "the RELEASE_SIGNING_KEY secret is not set"; exit 1; }
+          umask 077
+          key="$RUNNER_TEMP/release-signing.pem"
+          trap 'rm -f "$key"' EXIT
+          printf '%s\n' "$RELEASE_SIGNING_KEY" > "$key"
+          android-src/crates/retail-android/sign.sh "$key" android/retail-android-unsigned.apk dist/retail-android.apk
+          chmod 644 dist/retail-android.apk
       # VERSION lets daemons find the newest release through releases/latest/download/VERSION
       - run: |
           cd dist
           echo "${GITHUB_REF_NAME#v}" > VERSION
           sha256sum * > SHA256SUMS
           cat SHA256SUMS
-          [ "$(ls | wc -l)" = 7 ] || { echo "expected 5 installers, VERSION and SHA256SUMS"; ls; exit 1; }
+          [ "$(ls | wc -l)" = 8 ] || { echo "expected 6 installers, VERSION and SHA256SUMS"; ls; exit 1; }
       # The notes: docs/releases/<tag>.md where there is one (otherwise
       # GitHub's list of changes), and the checksums at the end. The release
       # keys come along to check the signature against.

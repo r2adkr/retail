@@ -34,6 +34,8 @@ struct Header {
 #[derive(Default)]
 pub struct Files {
     next: AtomicU64,
+    /// One came in, for a program in the same process (Android)
+    pub arrived: tokio::sync::Notify,
     pending: Mutex<Vec<Pending>>,
 }
 
@@ -164,6 +166,8 @@ async fn offer(
         conn,
         until: Instant::now() + WAIT,
     });
+    drop(pending);
+    files.arrived.notify_one();
     Ok(())
 }
 

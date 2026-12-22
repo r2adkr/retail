@@ -622,6 +622,12 @@ impl Backend {
         Ok(())
     }
 
+    /// Until another device offers a file
+    #[cfg(target_os = "android")]
+    pub async fn file_offered(&self) {
+        self.files.arrived.notified().await;
+    }
+
     pub fn decline_file(&self, id: u64) -> bool {
         self.files.decline(id)
     }
@@ -814,6 +820,8 @@ impl Backend {
         let Some(mut s) = self.session.lock().await.take() else {
             return;
         };
+        #[cfg(target_os = "android")]
+        crate::android::closing();
         self.usage.record(&s.engine.peer_status());
         self.usage.end_session();
         let _ = s.stop.send(true);

@@ -14,6 +14,9 @@
 //! - macOS: nonzero network prefixes cover public destinations while leaving
 //!   the physical default route available to sockets using `IP_BOUND_IF`.
 //!
+//! - Android: the system is asked for a tunnel with those routes
+//!   (`android`), and our sockets are kept out of it with `protect`.
+//!
 //! The tunnel carries IPv4 only, so IPv6 to the internet is blocked while an
 //! exit node is in use instead of leaking around it.
 //!
@@ -77,7 +80,16 @@ pub fn bypass(sock: socket2::SockRef<'_>, prefer_ipv6: bool) -> io::Result<()> {
             sock.bind_device_by_index_v6(interface)
         }
     }
-    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    #[cfg(target_os = "android")]
+    {
+        crate::android::protect(std::os::fd::AsRawFd::as_raw_fd(&*sock))
+    }
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "windows",
+        target_os = "macos",
+        target_os = "android"
+    )))]
     {
         let _ = sock;
         Ok(())
@@ -300,12 +312,34 @@ impl ClientRoutes {
         BYPASS_V6.store(0, Ordering::Relaxed);
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    #[cfg(target_os = "android")]
+    fn install(&self) -> Result<()> {
+        crate::android::set_exit(true).context("sending internet traffic through the tunnel")
+    }
+
+    #[cfg(target_os = "android")]
+    fn cleanup(&self) {
+        if let Err(e) = crate::android::set_exit(false) {
+            tracing::warn!("going back to direct internet: {e}");
+        }
+    }
+
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "windows",
+        target_os = "macos",
+        target_os = "android"
+    )))]
     fn install(&self) -> Result<()> {
         bail!("using an exit node is not supported on this system")
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "windows",
+        target_os = "macos",
+        target_os = "android"
+    )))]
     fn cleanup(&self) {}
 }
 
@@ -725,8 +759,19 @@ impl SubnetRoutes {
         }
     }
 
+    /// All at once, since the system gives a new tunnel for them
+    #[cfg(target_os = "android")]
+    pub fn set(&mut self, wanted: &[Ipv4Net]) -> Result<()> {
+        if self.installed != wanted {
+            crate::android::set_routes(wanted).context("adding the networks devices route")?;
+            self.installed = wanted.to_vec();
+        }
+        Ok(())
+    }
+
     /// Adds and removes routes to match `wanted`. A route that fails is
     /// reported and left out.
+    #[cfg(not(target_os = "android"))]
     pub fn set(&mut self, wanted: &[Ipv4Net]) -> Result<()> {
         let gone: Vec<Ipv4Net> = self
             .installed
@@ -822,15 +867,27 @@ impl SubnetRoutes {
         );
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "windows",
+        target_os = "macos",
+        target_os = "android"
+    )))]
     fn add(&self, _r: Ipv4Net) -> Result<()> {
         bail!("subnet routes are not supported on this system")
     }
 
-    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
+    #[cfg(not(any(
+        target_os = "linux",
+        target_os = "windows",
+        target_os = "macos",
+        target_os = "android"
+    )))]
     fn remove(&self, _r: Ipv4Net) {}
 }
 
+/// On Android they end with the tunnel
+#[cfg(not(target_os = "android"))]
 impl Drop for SubnetRoutes {
     fn drop(&mut self) {
         for r in std::mem::take(&mut self.installed) {

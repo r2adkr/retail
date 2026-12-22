@@ -97,3 +97,7 @@ jobs:
           else
             cargo test --workspace --locked --no-fail-fast
           fi
+
+  # The Android app, run in an emulator against a network on the runner
+  android:
+    uses: ./.github/workflows/android.yml
