@@ -124,13 +124,56 @@ pub fn installer_asset(variant: &str) -> String {
     }
 }
 
-/// Fetches `files` of `variant` for this daemon's own version into `dir`,
-/// unless they are all there
-pub async fn fetch(variant: &str, files: &[String], dir: &Path) -> Result<()> {
-    if files.iter().all(|f| dir.join(f).is_file()) {
+/// Names the version of the programs in a client folder. No program or
+/// upload can have this name.
+const VERSION_FILE: &str = ".version";
+
+/// Whether the client programs in `dir` are of this daemon's version. A
+/// server that updated itself must not hand out what it fetched before.
+pub fn is_current(dir: &Path) -> bool {
+    std::fs::read_to_string(dir.join(VERSION_FILE))
+        .is_ok_and(|v| v.trim() == env!("CARGO_PKG_VERSION"))
+}
+
+/// Makes `dir` a folder for this version's programs, without any `files` of
+/// another version
+pub fn renew(dir: &Path, files: &[String]) -> std::io::Result<()> {
+    if is_current(dir) {
         return Ok(());
     }
-    fetch_version(env!("CARGO_PKG_VERSION"), variant, files, dir).await
+    std::fs::create_dir_all(dir)?;
+    for f in files {
+        match std::fs::remove_file(dir.join(f)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            _ => {}
+        }
+    }
+    std::fs::write(dir.join(VERSION_FILE), env!("CARGO_PKG_VERSION"))
+}
+
+/// Fetches `files` of `variant` for this daemon's own version into `dir`,
+/// unless they are all there. What is there stays until the new ones are
+/// checked.
+pub async fn fetch(variant: &str, files: &[String], dir: &Path) -> Result<()> {
+    static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = LOCK.lock().await;
+    if is_current(dir) && files.iter().all(|f| dir.join(f).is_file()) {
+        return Ok(());
+    }
+    // Next to `dir`, under a name that is no `<os>-<arch>`
+    let staging = dir.with_file_name(format!(".{variant}"));
+    let _ = tokio::fs::remove_dir_all(&staging).await;
+    let fetched = async {
+        fetch_version(env!("CARGO_PKG_VERSION"), variant, files, &staging).await?;
+        renew(dir, files)?;
+        for f in files {
+            std::fs::rename(staging.join(f), dir.join(f))?;
+        }
+        anyhow::Ok(())
+    }
+    .await;
+    let _ = tokio::fs::remove_dir_all(&staging).await;
+    fetched
 }
 
 /// The newest published version. Releases carry a `VERSION` file, and

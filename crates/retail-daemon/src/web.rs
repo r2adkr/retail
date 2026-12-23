@@ -84,9 +84,16 @@ impl retail_web::Backend for Glue {
         clients(&self.state_dir)
     }
     fn upload_dir(&self, variant: &str) -> Option<PathBuf> {
-        STANDARD
-            .contains(&variant)
-            .then(|| retail_web::clients_dir(&self.state_dir).join(variant))
+        if !STANDARD.contains(&variant) {
+            return None;
+        }
+        let dir = retail_web::clients_dir(&self.state_dir).join(variant);
+        // Files given now are for this version: none of another stay beside them
+        if let Err(e) = crate::releases::renew(&dir, &wanted(variant)) {
+            tracing::warn!("{}: {e}", dir.display());
+            return None;
+        }
+        Some(dir)
     }
     fn set_acl(&self, acl: Option<retail_proto::acl::AclPolicy>) -> BoxFut<'_, Result<(), String>> {
         Box::pin(async move { self.backend.host.set_acl(acl).await.map_err(text) })
@@ -161,8 +168,9 @@ fn exe(name: &str, os: &str) -> String {
     }
 }
 
-/// The client for one `<os>-<arch>` from the files in `dir`
-fn source(id: &str, dir: &Path) -> Option<ClientSource> {
+/// The client for one `<os>-<arch>` from the files in `dir`, which count only
+/// if `current`: of this server's version
+fn source(id: &str, dir: &Path, current: bool) -> Option<ClientSource> {
     let (os, arch) = id.split_once('-')?;
     let label = match os {
         "windows" => "Windows",
@@ -178,13 +186,13 @@ fn source(id: &str, dir: &Path) -> Option<ClientSource> {
     };
     let tray = dir.join(exe("retail-tray", os));
     let mut missing = Vec::new();
-    if !tray.is_file() {
+    if !current || !tray.is_file() {
         missing.push(exe("retail-tray", os));
     }
     let mut files = Vec::new();
     for name in wanted(id).into_iter().skip(1) {
         let path = dir.join(&name);
-        if path.is_file() {
+        if current && path.is_file() {
             files.push((name, path));
         } else if name != exe("retail-app", os) {
             missing.push(name);
@@ -192,7 +200,6 @@ fn source(id: &str, dir: &Path) -> Option<ClientSource> {
         // Without the main app the installer still works, and the daemon it
         // installs adds it (update.rs)
     }
-    let fetchable = STANDARD.contains(&id) && crate::releases::base().is_some();
     Some(ClientSource {
         id: id.to_string(),
         label,
@@ -200,8 +207,19 @@ fn source(id: &str, dir: &Path) -> Option<ClientSource> {
         tray,
         files,
         missing,
-        fetchable,
+        fetchable: fetchable(id),
     })
+}
+
+/// Whether the official release has a client for `id`
+fn fetchable(id: &str) -> bool {
+    STANDARD.contains(&id) && crate::releases::base().is_some()
+}
+
+/// The client in the folder `dir` of the state. Programs of another version
+/// are fetched again where they can be; where not, they are the owner's own.
+fn kept(id: &str, dir: &Path) -> Option<ClientSource> {
+    source(id, dir, !fetchable(id) || crate::releases::is_current(dir))
 }
 
 /// The tray first, then what installs next to it
@@ -238,7 +256,7 @@ fn clients(state_dir: &Path) -> Vec<ClientSource> {
     if let Some(dir) = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf))
-        && let Some(s) = source(&own_id, &dir)
+        && let Some(s) = source(&own_id, &dir, true)
     {
         out.push(s);
     }
@@ -246,7 +264,7 @@ fn clients(state_dir: &Path) -> Vec<ClientSource> {
         let mut extra: Vec<ClientSource> = entries
             .flatten()
             .filter(|e| e.path().is_dir())
-            .filter_map(|e| source(&e.file_name().to_string_lossy(), &e.path()))
+            .filter_map(|e| kept(&e.file_name().to_string_lossy(), &e.path()))
             .collect();
         extra.sort_by(|a, b| a.id.cmp(&b.id));
         for s in extra {
@@ -260,7 +278,7 @@ fn clients(state_dir: &Path) -> Vec<ClientSource> {
     }
     for id in STANDARD {
         if !out.iter().any(|o| o.id == id)
-            && let Some(s) = source(id, &retail_web::clients_dir(state_dir).join(id))
+            && let Some(s) = kept(id, &retail_web::clients_dir(state_dir).join(id))
         {
             out.push(s);
         }
@@ -336,4 +354,36 @@ pub async fn start(backend: Arc<Backend>, state_dir: PathBuf, port: u16) -> Opti
         }
     });
     Some(web)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A server that updated itself kept handing out the programs it had
+    /// fetched for its former version, in every installer it made
+    #[test]
+    fn programs_of_another_version_are_fetched_again() {
+        let id = "windows-x86_64";
+        let state = std::env::temp_dir().join(format!("retail-clients-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&state);
+        let dir = retail_web::clients_dir(&state).join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        for f in wanted(id) {
+            std::fs::write(dir.join(f), "MZ").unwrap();
+        }
+        let missing = || {
+            let all = clients(&state);
+            let c = all.iter().find(|c| c.id == id).unwrap();
+            assert!(c.fetchable);
+            !c.missing.is_empty()
+        };
+        // As versions up to 1.3.0 left them: nothing says which version
+        assert!(missing(), "programs of an unknown version");
+        std::fs::write(dir.join(".version"), "1.1.6").unwrap();
+        assert!(missing(), "programs of an older version");
+        std::fs::write(dir.join(".version"), env!("CARGO_PKG_VERSION")).unwrap();
+        assert!(!missing(), "programs of this version");
+        let _ = std::fs::remove_dir_all(state);
+    }
 }
