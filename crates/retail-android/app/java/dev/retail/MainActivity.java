@@ -5,13 +5,16 @@ import static dev.retail.Native.t;
 import android.Manifest;
 import android.app.Activity;
 import android.app.AlertDialog;
+import android.app.Dialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.content.res.ColorStateList;
+import android.content.res.Configuration;
 import android.database.Cursor;
+import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.graphics.drawable.RippleDrawable;
@@ -30,10 +33,15 @@ import android.view.Gravity;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.Window;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
 import android.widget.EditText;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
+import android.widget.Switch;
 import android.widget.TextView;
 import android.widget.Toast;
 import java.io.File;
@@ -47,8 +55,10 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 /**
- * The one screen. Everything on it comes from the engine as text (view.rs), and is drawn again when
- * that changes. Nothing runs here while the app is not on the screen.
+ * The app's screen: the connection, the exit node and the devices. What is not for every day is a
+ * press away, in a device's sheet or in the settings. Everything on it comes from the engine as text
+ * (view.rs), and is drawn again when that changes. Nothing runs here while the app is not on the
+ * screen.
  */
 public final class MainActivity extends Activity {
     private static final int ALLOW_VPN = 1;
@@ -58,6 +68,9 @@ public final class MainActivity extends Activity {
 
     private final Handler main = new Handler(Looper.getMainLooper());
     private LinearLayout column;
+    private ScrollView scroll;
+    /** The settings are shown, not the devices */
+    private boolean settings;
     private boolean shown;
     private JSONObject state = new JSONObject();
     private String drawn = "";
@@ -86,8 +99,7 @@ public final class MainActivity extends Activity {
 
         column = new LinearLayout(this);
         column.setOrientation(LinearLayout.VERTICAL);
-        column.setPadding(dp(16), dp(12), dp(16), dp(32));
-        ScrollView scroll = new ScrollView(this);
+        scroll = new ScrollView(this);
         scroll.setFitsSystemWindows(true);
         scroll.setClipToPadding(true);
         scroll.addView(column);
@@ -98,6 +110,7 @@ public final class MainActivity extends Activity {
                 InputType.TYPE_CLASS_TEXT
                         | InputType.TYPE_TEXT_FLAG_MULTI_LINE
                         | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        code.setMinLines(2);
         code.setMaxLines(4);
         name = field(t("This phone's name"));
         name.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
@@ -106,6 +119,7 @@ public final class MainActivity extends Activity {
 
         if (saved != null) {
             joining = saved.getBoolean("joining");
+            settings = saved.getBoolean("settings");
             code.setText(saved.getString("code", ""));
             name.setText(saved.getString("name", phoneName()));
             try {
@@ -126,6 +140,7 @@ public final class MainActivity extends Activity {
     protected void onSaveInstanceState(Bundle out) {
         super.onSaveInstanceState(out);
         out.putBoolean("joining", joining);
+        out.putBoolean("settings", settings);
         out.putString("code", code.getText().toString());
         out.putString("name", name.getText().toString());
         if (afterVpn != null) {
@@ -143,6 +158,37 @@ public final class MainActivity extends Activity {
         drawn = "";
     }
 
+    @Override
+    public void onConfigurationChanged(Configuration now) {
+        super.onConfigurationChanged(now);
+        drawn = "";
+        draw();
+    }
+
+    @Override
+    public void onBackPressed() {
+        if (joining && state.optBoolean("joined")) {
+            leaveJoining();
+        } else if (settings && state.optBoolean("joined")) {
+            show(false);
+        } else {
+            super.onBackPressed();
+        }
+    }
+
+    private void show(boolean settings) {
+        this.settings = settings;
+        draw();
+        scroll.scrollTo(0, 0);
+    }
+
+    private void leaveJoining() {
+        joining = false;
+        error = null;
+        RetailService.error = null;
+        draw();
+    }
+
     /** Shared from another app: an invite code, or files */
     private void take(Intent intent) {
         String action = intent.getAction();
@@ -155,6 +201,7 @@ public final class MainActivity extends Activity {
                 return;
             }
             outgoing = new ArrayList<>();
+            settings = false;
             if (Intent.ACTION_SEND.equals(action)) {
                 Uri one = intent.getParcelableExtra(Intent.EXTRA_STREAM);
                 if (one != null) {
@@ -386,7 +433,7 @@ public final class MainActivity extends Activity {
         boolean busy = working > 0 || RetailService.busy;
         String wrong = error != null ? error : RetailService.error;
         boolean joined = state.optBoolean("joined");
-        String now = state + "|" + busy + "|" + wrong + "|" + joining + "|" + outgoing;
+        String now = state + "|" + busy + "|" + wrong + "|" + joining + "|" + settings + "|" + outgoing;
         if (now.equals(drawn)) {
             return;
         }
@@ -395,53 +442,95 @@ public final class MainActivity extends Activity {
         if (joining && joined && !busy && wrong == null && joinSent) {
             joining = false;
             joinSent = false;
+            settings = false;
             code.setText("");
         }
+        // Lines as long as a tablet is wide are hard to read
+        int side = Math.max(16, (getResources().getConfiguration().screenWidthDp - 600) / 2);
+        column.setPadding(dp(side), dp(8), dp(side), dp(32));
         column.removeAllViews();
-        header();
-        if (wrong != null) {
-            notice(wrong, R.color.bad);
-        }
         if (joining || !joined) {
+            welcome();
+            wrong(wrong);
             join(busy, joined);
             return;
         }
+        if (settings) {
+            bar(t("Settings"), true);
+            wrong(wrong);
+            settings(busy);
+            return;
+        }
+        bar("retail", false);
+        wrong(wrong);
         status(busy);
         lines("error", R.color.bad);
         lines("conflict", R.color.fair);
         offers();
         update();
         if (!outgoing.isEmpty()) {
-            notice(
-                    t(state.optBoolean("running") ? "Send to a device" : "Connect first to send files."),
-                    R.color.accent);
+            sending();
         }
         if (state.optBoolean("running")) {
+            exit();
             devices();
         }
         transfers();
-        network(busy);
-        TextView version = text("retail " + state.optString("version"), 12, R.color.dim);
-        version.setGravity(Gravity.CENTER);
-        add(column, version, 20);
     }
 
-    private void header() {
-        TextView title = text("retail", 24, R.color.text);
+    private void wrong(String message) {
+        if (message != null) {
+            notice(message, R.color.bad);
+        }
+    }
+
+    /** The top line: the way to the settings, or back from them */
+    private void bar(String name, boolean back) {
+        LinearLayout bar = new LinearLayout(this);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        TextView title = text(name, 22, R.color.text);
         title.setTypeface(Typeface.DEFAULT_BOLD);
-        add(column, title, 4);
+        LinearLayout.LayoutParams rest =
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1);
+        View go = round(back ? R.drawable.back : R.drawable.settings, back ? t("Back") : t("Settings"));
+        go.setOnClickListener(v -> show(!back));
+        if (back) {
+            bar.addView(go);
+            rest.leftMargin = dp(4);
+            bar.addView(title, rest);
+            bar.setPadding(0, 0, dp(4), 0);
+        } else {
+            title.setPadding(dp(4), 0, 0, 0);
+            bar.addView(title, rest);
+            bar.addView(go);
+        }
+        add(column, bar, 0);
+    }
+
+    /** With no network yet: what to do first */
+    private void welcome() {
+        ImageView icon = new ImageView(this);
+        icon.setImageResource(R.mipmap.ic_launcher);
+        // Square where the phone does not shape icons itself
+        icon.setBackground(shape(R.color.blue, 18));
+        icon.setClipToOutline(true);
+        LinearLayout head = words();
+        head.setGravity(Gravity.CENTER_HORIZONTAL);
+        head.addView(icon, new LinearLayout.LayoutParams(dp(64), dp(64)));
+        TextView title = text(t("Join a network"), 24, R.color.text);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setGravity(Gravity.CENTER);
+        add(head, title, 16);
+        TextView what =
+                text(t("Connect with an invite code to join the network."), 15, R.color.dim);
+        what.setGravity(Gravity.CENTER);
+        add(head, what, 4);
+        add(column, head, 32);
     }
 
     private void join(boolean busy, boolean joined) {
-        LinearLayout card = card();
-        add(card, heading(t("Join a network")), 0);
-        add(card, text(t("Connect with an invite code to join the network."), 15, R.color.dim), 4);
-        add(card, label(t("Invite code")), 16);
-        LinearLayout row = new LinearLayout(this);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        detach(code);
-        row.addView(code, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        TextView paste = button(t("Paste"), false);
+        LinearLayout card = card(24);
+        TextView paste = pill(t("Paste"), false);
         paste.setOnClickListener(
                 v -> {
                     ClipData clip = getSystemService(ClipboardManager.class).getPrimaryClip();
@@ -454,19 +543,16 @@ public final class MainActivity extends Activity {
                         code.setText(invite == null ? s.toString().trim() : invite);
                     }
                 });
-        LinearLayout.LayoutParams p =
-                new LinearLayout.LayoutParams(
-                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-        p.leftMargin = dp(8);
-        row.addView(paste, p);
-        add(card, row, 4);
+        add(card, beside(label(t("Invite code")), paste), 0);
+        detach(code);
+        add(card, code, 8);
         add(
                 card,
                 text(t("From the network's administrator. It starts with retail1."), 13, R.color.dim),
-                4);
-        add(card, label(t("This phone's name")), 16);
+                6);
+        add(card, label(t("This phone's name")), 20);
         detach(name);
-        add(card, name, 4);
+        add(card, name, 8);
         TextView go = button(busy ? t("Connecting…") : t("Join"), true);
         go.setEnabled(!busy);
         go.setAlpha(busy ? 0.6f : 1);
@@ -484,59 +570,161 @@ public final class MainActivity extends Activity {
         add(card, go, 20);
         if (joined) {
             TextView no = button(t("Cancel"), false);
-            no.setOnClickListener(
-                    v -> {
-                        joining = false;
-                        error = null;
-                        RetailService.error = null;
-                        draw();
-                    });
+            no.setOnClickListener(v -> leaveJoining());
             add(card, no, 8);
         }
     }
 
+    /** The connection: seen from its colour, and turned on and off here */
     private void status(boolean busy) {
         boolean running = state.optBoolean("running");
-        LinearLayout card = card();
-        LinearLayout row = new LinearLayout(this);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        row.addView(dot(tone(busy ? "fair" : state.optString("tone"))));
-        TextView line = text(busy ? t("Connecting…") : state.optString("line"), 18, R.color.text);
-        line.setTypeface(Typeface.DEFAULT_BOLD);
-        row.addView(line);
-        add(card, row, 0);
+        String now = busy ? "fair" : state.optString("tone");
+        // The app's own colour when all is well; green is for the devices' dots
+        String tone = now.equals("good") ? "blue" : now;
+        // "Connected · internet via exit node": the rest goes below, or it breaks anywhere
+        String[] line = (busy ? t("Connecting…") : state.optString("line")).split(" · ", 2);
+        TextView title = text(line[0], 22, R.color.text);
+        title.setTypeface(Typeface.DEFAULT_BOLD);
+        JSONObject me = state.optJSONObject("me");
+        LinearLayout card = list(8);
+        card.setBackground(shape(back(tone), 24));
+        LinearLayout words = words();
+        words.addView(title);
+        if (line.length > 1) {
+            words.addView(text(line[1], 14, R.color.text));
+        }
+
+        if (!running) {
+            card.setPadding(dp(20), dp(28), dp(20), dp(20));
+            card.setGravity(Gravity.CENTER_HORIZONTAL);
+            card.addView(badge(R.drawable.power, tone, 72));
+            title.setGravity(Gravity.CENTER);
+            add(card, words, 16);
+            if (me != null) {
+                TextView who =
+                        text(me.optString("name") + " · " + me.optString("ip"), 14, R.color.dim);
+                who.setGravity(Gravity.CENTER);
+                add(card, who, 4);
+            }
+            TextView go = button(t("Connect"), true);
+            go.setEnabled(!busy);
+            go.setAlpha(busy ? 0.6f : 1);
+            go.setOnClickListener(v -> connect(Native.op("connect")));
+            add(card, go, 24);
+            return;
+        }
+
         String since = state.isNull("since") ? "" : state.optString("since");
         if (!since.isEmpty()) {
-            add(card, text(since, 13, R.color.dim), 4);
+            words.addView(text(since, 13, R.color.dim));
         }
-        JSONObject me = state.optJSONObject("me");
+        Switch on = new Switch(this);
+        on.setChecked(true);
+        on.setEnabled(!busy);
+        on.setContentDescription(t("Disconnect"));
+        on.setMinHeight(dp(48));
+        // The system's own track is see-through
+        GradientDrawable track = shape(tone(tone), 14);
+        track.setSize(dp(50), dp(28));
+        GradientDrawable thumb = shape(android.R.color.white, 14);
+        thumb.setSize(dp(28), dp(28));
+        thumb.setStroke(dp(4), getColor(tone(tone)));
+        on.setTrackDrawable(track);
+        on.setThumbDrawable(thumb);
+        on.setSwitchMinWidth(dp(50));
+        on.setShowText(false);
+        on.setBackground(null);
+        on.setOnClickListener(v -> request(Native.op("disconnect")));
+        LinearLayout top = beside(words, on);
+        View badge = badge(tone.equals("bad") ? R.drawable.warning : R.drawable.check, tone, 48);
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(dp(48), dp(48));
+        p.rightMargin = dp(14);
+        top.addView(badge, 0, p);
+        top.setPadding(dp(16), dp(18), dp(16), dp(14));
+        add(card, top, 0);
         if (me != null) {
-            TextView who =
-                    text(
-                            t("This device") + "  " + me.optString("name") + " · " + me.optString("ip"),
-                            15,
-                            R.color.dim);
-            who.setOnClickListener(v -> copy(me.optString("ip")));
-            who.setPadding(0, dp(8), 0, dp(8));
-            add(card, who, 4);
+            LinearLayout mine =
+                    beside(text(me.optString("name"), 14, R.color.dim), address(me.optString("ip")));
+            mine.setMinimumHeight(dp(48));
+            mine.setPadding(dp(18), 0, dp(16), dp(6));
+            mine.setOnClickListener(v -> copy(me.optString("ip")));
+            mine.setBackground(press(null, 0));
+            add(card, mine, 0);
         }
-        TextView go = button(running ? t("Disconnect") : t("Connect"), !running);
-        go.setEnabled(!busy);
-        go.setAlpha(busy ? 0.6f : 1);
-        go.setOnClickListener(
+    }
+
+    /** An address, and that a press copies it */
+    private View address(String ip) {
+        LinearLayout row = new LinearLayout(this);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.addView(text(ip, 15, R.color.text));
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(dp(18), dp(18));
+        p.leftMargin = dp(8);
+        row.addView(icon(R.drawable.copy, R.color.dim), p);
+        return row;
+    }
+
+    /** Which device the internet goes through, where there is one that offers it */
+    private void exit() {
+        JSONArray a = state.optJSONArray("peers");
+        List<JSONObject> offered = new ArrayList<>();
+        String used = null;
+        for (int i = 0; a != null && i < a.length(); i++) {
+            JSONObject p = a.optJSONObject(i);
+            if (p.optBoolean("exitUsed")) {
+                used = p.optString("name");
+            }
+            if (p.optBoolean("exit") || p.optBoolean("exitUsed")) {
+                offered.add(p);
+            }
+        }
+        boolean on = state.optBoolean("exitUsed");
+        if (offered.isEmpty() && !on) {
+            return;
+        }
+        LinearLayout words = words();
+        words.addView(text(t("Exit node"), 13, R.color.dim));
+        TextView which = text(used == null ? t("None") : used, 16, R.color.text);
+        which.setTypeface(Typeface.DEFAULT_BOLD);
+        words.addView(which);
+        LinearLayout card = list(12);
+        row(card, badge(R.drawable.globe, on ? "accent" : "off", 40), words, chevron(), v -> exits(offered, on));
+    }
+
+    private void exits(List<JSONObject> offered, boolean on) {
+        Sheet sheet = new Sheet();
+        sheet.title(t("Exit node"));
+        LinearLayout card = sheet.list();
+        View none = on ? null : icon(R.drawable.check, R.color.accent);
+        row(
+                card,
+                null,
+                text(t("None"), 16, R.color.text),
+                none,
                 v -> {
-                    if (running) {
-                        request(Native.op("disconnect"));
-                    } else {
-                        connect(Native.op("connect"));
+                    sheet.dismiss();
+                    if (on) {
+                        request(Native.op("exit", "key", ""));
                     }
                 });
-        add(card, go, 12);
-        if (state.optBoolean("exitUsed") && running) {
-            TextView stop = button(t("Stop using exit node"), false);
-            stop.setOnClickListener(v -> request(Native.op("exit", "key", "")));
-            add(card, stop, 8);
+        for (JSONObject p : offered) {
+            boolean used = p.optBoolean("exitUsed");
+            LinearLayout words = words();
+            words.addView(text(p.optString("name"), 16, R.color.text));
+            words.addView(text(p.optString("path"), 13, R.color.dim));
+            row(
+                    card,
+                    null,
+                    words,
+                    used ? icon(R.drawable.check, R.color.accent) : null,
+                    v -> {
+                        sheet.dismiss();
+                        if (!used) {
+                            request(Native.op("exit", "key", p.optString("key")));
+                        }
+                    });
         }
+        sheet.show();
     }
 
     private void lines(String what, int color) {
@@ -550,6 +738,22 @@ public final class MainActivity extends Activity {
     private void notice(String message, int color) {
         LinearLayout card = card();
         add(card, text(message, 15, color), 0);
+    }
+
+    /** Files shared from another app wait for a device */
+    private void sending() {
+        LinearLayout card = card();
+        TextView no = pill(t("Cancel"), false);
+        no.setOnClickListener(
+                v -> {
+                    outgoing = new ArrayList<>();
+                    draw();
+                });
+        boolean running = state.optBoolean("running");
+        TextView what =
+                text(t(running ? "Send to a device" : "Connect first to send files."), 16, R.color.text);
+        what.setTypeface(Typeface.DEFAULT_BOLD);
+        add(card, beside(what, no), 0);
     }
 
     private void offers() {
@@ -591,8 +795,7 @@ public final class MainActivity extends Activity {
             return;
         }
         LinearLayout card = card();
-        add(card, text(state.optString("update"), 15, R.color.text), 0);
-        TextView go = button(t("Update"), false);
+        TextView go = pill(t("Update"), false);
         go.setOnClickListener(
                 v -> {
                     try {
@@ -601,26 +804,30 @@ public final class MainActivity extends Activity {
                         copy(RELEASES);
                     }
                 });
-        add(card, go, 8);
+        add(card, beside(text(state.optString("update"), 15, R.color.text), go), 0);
     }
 
     private void devices() {
-        add(column, section(t("Devices"), state.optString("count")), 24);
+        section(t("Devices"), text(state.optString("count"), 13, R.color.dim));
         JSONArray a = state.optJSONArray("peers");
-        LinearLayout card = card(8);
         if (a == null || a.length() == 0) {
-            add(card, text(t("No other devices yet."), 15, R.color.dim), 0);
+            add(card(0), text(t("No other devices yet."), 15, R.color.dim), 0);
             return;
         }
+        LinearLayout card = list(0);
         for (int i = 0; i < a.length(); i++) {
             JSONObject p = a.optJSONObject(i);
-            LinearLayout words = new LinearLayout(this);
-            words.setOrientation(LinearLayout.VERTICAL);
+            LinearLayout words = words();
             TextView name =
                     text(p.optString("name"), 16, p.optBoolean("online") ? R.color.text : R.color.dim);
+            name.setTypeface(Typeface.DEFAULT_BOLD);
             words.addView(name);
-            words.addView(text(p.optString("line") + " · " + p.optString("ip"), 13, R.color.dim));
-            row(card, tone(p.optString("tone")), words, v -> device(p));
+            words.addView(text(p.optString("ip"), 14, R.color.dim));
+            TextView path = text(p.optString("path"), 13, R.color.dim);
+            path.setSingleLine(true);
+            path.setEllipsize(TextUtils.TruncateAt.END);
+            path.setMaxWidth(dp(130));
+            row(card, dot(tone(p.optString("tone"))), words, path, v -> device(p));
         }
     }
 
@@ -632,15 +839,22 @@ public final class MainActivity extends Activity {
             draw();
             return;
         }
-        List<String> labels = new ArrayList<>();
-        List<Runnable> actions = new ArrayList<>();
-        labels.add(t("Copy IP address"));
-        actions.add(() -> copy(p.optString("ip")));
-        labels.add(t("Copy name"));
-        actions.add(() -> copy(p.optString("name")));
+        Sheet sheet = new Sheet();
+        sheet.title(p.optString("name"));
+        LinearLayout how = beside(text(p.optString("line"), 15, R.color.dim), null);
+        how.addView(dot(tone(p.optString("tone"))), 0);
+        add(sheet.column, how, 4);
+        String why = p.optString("why");
+        if (!why.isEmpty()) {
+            add(sheet.column, text(why, 14, R.color.dim), 8);
+        }
+
+        LinearLayout actions = new LinearLayout(this);
         if (p.optBoolean("files")) {
-            labels.add(t("Send files…"));
-            actions.add(
+            sheet.action(
+                    actions,
+                    R.drawable.send,
+                    t("Send files…"),
                     () -> {
                         target = p;
                         Intent pick =
@@ -652,35 +866,129 @@ public final class MainActivity extends Activity {
                     });
         }
         if (p.optBoolean("exitUsed")) {
-            labels.add(t("Stop using exit node"));
-            actions.add(() -> request(Native.op("exit", "key", "")));
+            sheet.action(
+                    actions,
+                    R.drawable.globe,
+                    t("Stop using exit node"),
+                    () -> request(Native.op("exit", "key", "")));
         } else if (p.optBoolean("exit")) {
-            labels.add(t("Use as exit node"));
-            actions.add(() -> request(Native.op("exit", "key", p.optString("key"))));
+            sheet.action(
+                    actions,
+                    R.drawable.globe,
+                    t("Use as exit node"),
+                    () -> request(Native.op("exit", "key", p.optString("key"))));
         }
         if (p.optBoolean("canWake")) {
-            labels.add(t("Wake up"));
-            actions.add(() -> request(Native.op("wake", "key", p.optString("name"))));
+            sheet.action(
+                    actions,
+                    R.drawable.power,
+                    t("Wake up"),
+                    () -> request(Native.op("wake", "key", p.optString("name"))));
         }
-        // A dialog shows a message or a list, not both: the title holds the facts
-        LinearLayout title = new LinearLayout(this);
-        title.setOrientation(LinearLayout.VERTICAL);
-        title.setPadding(dp(24), dp(20), dp(24), dp(8));
-        TextView name = text(p.optString("name"), 20, R.color.text);
-        name.setTypeface(Typeface.DEFAULT_BOLD);
-        title.addView(name);
-        String why = p.optString("why");
-        title.addView(text(p.optString("line") + (why.isEmpty() ? "" : "\n" + why), 14, R.color.dim));
-        title.addView(
-                text(
-                        t("Sent") + " " + p.optString("sent") + " · " + t("Received") + " " + p.optString("received"),
-                        14,
-                        R.color.dim));
-        new AlertDialog.Builder(this)
-                .setCustomTitle(title)
-                .setItems(labels.toArray(new String[0]), (d, i) -> actions.get(i).run())
-                .setNegativeButton(t("Close"), null)
-                .show();
+        if (actions.getChildCount() > 0) {
+            add(sheet.column, actions, 20);
+        }
+
+        LinearLayout facts = sheet.list();
+        for (String[] fact : new String[][] {{t("Address"), "ip"}, {t("Name"), "name"}}) {
+            String value = p.optString(fact[1]);
+            row(facts, null, text(fact[0], 15, R.color.dim), address(value), v -> copy(value));
+        }
+        for (String[] fact : new String[][] {{t("Sent"), "sent"}, {t("Received"), "received"}}) {
+            TextView value = text(p.optString(fact[1]), 15, R.color.text);
+            row(facts, null, text(fact[0], 15, R.color.dim), value, null);
+        }
+        sheet.show();
+    }
+
+    /** Comes up from below, over the devices */
+    private final class Sheet {
+        final Dialog dialog = new Dialog(MainActivity.this);
+        final LinearLayout column = words();
+
+        Sheet() {
+            column.setPadding(dp(20), dp(12), dp(20), dp(24));
+            View grip = new View(MainActivity.this);
+            grip.setBackground(shape(R.color.line, 2));
+            LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(dp(36), dp(4));
+            p.gravity = Gravity.CENTER_HORIZONTAL;
+            p.bottomMargin = dp(16);
+            column.addView(grip, p);
+        }
+
+        void title(String s) {
+            TextView title = text(s, 22, R.color.text);
+            title.setTypeface(Typeface.DEFAULT_BOLD);
+            add(column, title, 0);
+        }
+
+        LinearLayout list() {
+            LinearLayout list = words();
+            list.setBackground(shape(R.color.back, 16));
+            list.setClipToOutline(true);
+            add(column, list, 20);
+            return list;
+        }
+
+        void action(LinearLayout row, int image, String label, Runnable run) {
+            LinearLayout tile = words();
+            tile.setGravity(Gravity.CENTER);
+            tile.setPadding(dp(8), dp(14), dp(8), dp(14));
+            tile.setMinimumHeight(dp(84));
+            tile.setBackground(press(shape(R.color.accent_back, 16), 16));
+            tile.addView(icon(image, R.color.accent), new LinearLayout.LayoutParams(dp(24), dp(24)));
+            TextView words = text(label, 13, R.color.accent);
+            words.setTypeface(Typeface.DEFAULT_BOLD);
+            words.setGravity(Gravity.CENTER);
+            add(tile, words, 6);
+            tile.setOnClickListener(
+                    v -> {
+                        dismiss();
+                        run.run();
+                    });
+            LinearLayout.LayoutParams p =
+                    new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1);
+            p.leftMargin = row.getChildCount() > 0 ? dp(8) : 0;
+            row.addView(tile, p);
+        }
+
+        void dismiss() {
+            dialog.dismiss();
+        }
+
+        void show() {
+            ScrollView scroll = new ScrollView(MainActivity.this);
+            GradientDrawable back = shape(R.color.card, 0);
+            float r = dp(24);
+            back.setCornerRadii(new float[] {r, r, r, r, 0, 0, 0, 0});
+            scroll.setBackground(back);
+            scroll.addView(column);
+            dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+            dialog.setContentView(scroll);
+            Window w = dialog.getWindow();
+            w.setBackgroundDrawableResource(android.R.color.transparent);
+            w.setGravity(Gravity.BOTTOM);
+            if (Build.VERSION.SDK_INT >= 30) {
+                // Down to the edge, with what is on it above the system's buttons
+                WindowInsets around = MainActivity.this.scroll.getRootWindowInsets();
+                int bar =
+                        around == null
+                                ? 0
+                                : around.getInsets(WindowInsets.Type.navigationBars()).bottom;
+                column.setPadding(dp(20), dp(12), dp(20), dp(24) + bar);
+                w.getAttributes().setFitInsetsTypes(0);
+                w.setDecorFitsSystemWindows(false);
+                w.setNavigationBarColor(Color.TRANSPARENT);
+                int light = WindowInsetsController.APPEARANCE_LIGHT_NAVIGATION_BARS;
+                w.getInsetsController()
+                        .setSystemBarsAppearance(getResources().getBoolean(R.bool.light) ? light : 0, light);
+            }
+            w.setLayout(
+                    Math.min(getResources().getDisplayMetrics().widthPixels, dp(640)),
+                    ViewGroup.LayoutParams.WRAP_CONTENT);
+            w.setWindowAnimations(android.R.style.Animation_InputMethod);
+            dialog.show();
+        }
     }
 
     private void transfers() {
@@ -688,15 +996,22 @@ public final class MainActivity extends Activity {
         if (a == null || a.length() == 0) {
             return;
         }
-        add(column, section(t("Transfers"), ""), 24);
-        LinearLayout card = card(8);
-        boolean finished = false;
+        TextView clear = null;
+        for (int i = 0; i < a.length(); i++) {
+            if (a.optJSONObject(i).optBoolean("finished")) {
+                clear = pill(t("Clear"), false);
+                clear.setBackground(press(null, 22));
+                clear.setPadding(dp(8), dp(8), dp(8), dp(8));
+                clear.setOnClickListener(v -> request(Native.op("clear")));
+                break;
+            }
+        }
+        section(t("Transfers"), clear);
+        LinearLayout card = card(0);
         for (int i = a.length() - 1; i >= 0; i--) {
             JSONObject o = a.optJSONObject(i);
             add(card, text(o.optString("text"), 15, o.optBoolean("failed") ? R.color.bad : R.color.text), i == a.length() - 1 ? 0 : 12);
-            if (o.optBoolean("finished")) {
-                finished = true;
-            } else {
+            if (!o.optBoolean("finished")) {
                 ProgressBar bar =
                         new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
                 bar.setMax(1000);
@@ -705,37 +1020,52 @@ public final class MainActivity extends Activity {
                 add(card, bar, 6);
             }
         }
-        if (finished) {
-            TextView clear = button(t("Clear"), false);
-            clear.setOnClickListener(v -> request(Native.op("clear")));
-            add(card, clear, 12);
+    }
+
+    private void settings(boolean busy) {
+        JSONObject me = state.optJSONObject("me");
+        if (me != null) {
+            section(t("This device"), null);
+            row(
+                    list(0),
+                    null,
+                    text(me.optString("name"), 16, R.color.text),
+                    address(me.optString("ip")),
+                    v -> copy(me.optString("ip")));
         }
+        network(busy);
+        TextView version = text("retail " + state.optString("version"), 13, R.color.dim);
+        version.setGravity(Gravity.CENTER);
+        add(column, version, 24);
     }
 
     private void network(boolean busy) {
-        add(column, section(t("Network"), ""), 24);
-        LinearLayout card = card(8);
+        section(t("Network"), null);
+        LinearLayout card = list(0);
         JSONArray a = state.optJSONArray("servers");
         for (int i = 0; a != null && i < a.length(); i++) {
             JSONObject s = a.optJSONObject(i);
             boolean current = s.optBoolean("current");
-            LinearLayout words = new LinearLayout(this);
-            words.setOrientation(LinearLayout.VERTICAL);
+            LinearLayout words = words();
             words.addView(text(s.optString("name"), 16, R.color.text));
             if (current) {
                 words.addView(text(t("Current"), 13, R.color.dim));
             }
-            row(card, R.color.line, words, v -> server(s, current));
+            row(card, null, words, chevron(), v -> server(s, current));
         }
-        TextView more = button(t("Join a network"), false);
+        View more =
+                row(
+                        card,
+                        null,
+                        text(t("Join a network"), 16, R.color.accent),
+                        icon(R.drawable.plus, R.color.accent),
+                        v -> {
+                            joining = true;
+                            joinSent = false;
+                            draw();
+                        });
         more.setEnabled(!busy);
-        more.setOnClickListener(
-                v -> {
-                    joining = true;
-                    joinSent = false;
-                    draw();
-                });
-        add(card, more, 8);
+        more.setAlpha(busy ? 0.6f : 1);
     }
 
     private void server(JSONObject s, boolean current) {
@@ -769,8 +1099,26 @@ public final class MainActivity extends Activity {
                 return R.color.fair;
             case "bad":
                 return R.color.bad;
+            case "accent":
+            case "blue":
+                return R.color.accent;
             default:
                 return R.color.off;
+        }
+    }
+
+    /** The same, as what lies behind */
+    private static int back(String tone) {
+        switch (tone) {
+            case "fair":
+                return R.color.fair_back;
+            case "bad":
+                return R.color.bad_back;
+            case "accent":
+            case "blue":
+                return R.color.accent_back;
+            default:
+                return R.color.card;
         }
     }
 
@@ -808,6 +1156,20 @@ public final class MainActivity extends Activity {
         return card;
     }
 
+    /** A card of rows, which reach its edges */
+    private LinearLayout list(int above) {
+        LinearLayout card = card(above);
+        card.setPadding(0, 0, 0, 0);
+        card.setClipToOutline(true);
+        return card;
+    }
+
+    private LinearLayout words() {
+        LinearLayout words = new LinearLayout(this);
+        words.setOrientation(LinearLayout.VERTICAL);
+        return words;
+    }
+
     private TextView text(String s, float size, int color) {
         TextView v = new TextView(this);
         v.setText(s);
@@ -817,26 +1179,72 @@ public final class MainActivity extends Activity {
         return v;
     }
 
-    private TextView heading(String s) {
-        TextView v = text(s, 18, R.color.text);
-        v.setTypeface(Typeface.DEFAULT_BOLD);
-        return v;
-    }
-
     private TextView label(String s) {
         TextView v = text(s, 13, R.color.text);
         v.setTypeface(Typeface.DEFAULT_BOLD);
         return v;
     }
 
-    private View section(String title, String more) {
+    private LinearLayout beside(View left, View right) {
         LinearLayout row = new LinearLayout(this);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(dp(4), 0, dp(4), 0);
-        TextView t = label(title);
-        row.addView(t, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        row.addView(text(more, 13, R.color.dim));
+        row.addView(left, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
+        if (right != null) {
+            LinearLayout.LayoutParams p =
+                    new LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            p.leftMargin = dp(12);
+            row.addView(right, p);
+        }
         return row;
+    }
+
+    private void section(String title, View more) {
+        LinearLayout row = beside(label(title), more);
+        row.setPadding(dp(4), 0, dp(4), 0);
+        // As high as a button in it, so that all are alike
+        row.setMinimumHeight(dp(44));
+        add(column, row, 12);
+    }
+
+    private ImageView icon(int image, int color) {
+        ImageView v = new ImageView(this);
+        v.setImageResource(image);
+        v.setImageTintList(ColorStateList.valueOf(getColor(color)));
+        return v;
+    }
+
+    /** A picture on a disc of its tone */
+    private View badge(int image, String tone, int size) {
+        boolean plain = tone.equals("off") || tone.equals("accent");
+        ImageView v = icon(image, plain ? tone(tone) : R.color.on_tone);
+        GradientDrawable d = shape(plain ? back(tone) : tone(tone), size / 2f);
+        if (tone.equals("off")) {
+            d.setColor(getColor(R.color.back));
+        }
+        v.setBackground(d);
+        int in = dp(size * 0.26f);
+        v.setPadding(in, in, in, in);
+        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(dp(size), dp(size));
+        if (size == 40) {
+            p.rightMargin = dp(12);
+        }
+        v.setLayoutParams(p);
+        return v;
+    }
+
+    /** A button that is only a picture, and says what it is to who cannot see it */
+    private View round(int image, String what) {
+        ImageView v = icon(image, R.color.text);
+        v.setContentDescription(what);
+        v.setPadding(dp(12), dp(12), dp(12), dp(12));
+        v.setBackground(press(null, 24));
+        v.setLayoutParams(new LinearLayout.LayoutParams(dp(48), dp(48)));
+        return v;
+    }
+
+    private View chevron() {
+        return icon(R.drawable.chevron, R.color.off);
     }
 
     private View dot(int color) {
@@ -851,17 +1259,47 @@ public final class MainActivity extends Activity {
         return v;
     }
 
-    private void row(LinearLayout card, int color, View words, View.OnClickListener press) {
-        LinearLayout row = new LinearLayout(this);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setMinimumHeight(dp(56));
-        row.addView(dot(color));
-        row.addView(words, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1));
-        row.setOnClickListener(press);
-        row.setBackground(
-                new RippleDrawable(
-                        ColorStateList.valueOf(getColor(R.color.line)), null, shape(R.color.card, 12)));
+    /** One line of a list; `press` null: only what is in it can be pressed */
+    private View row(
+            LinearLayout card, View dot, View words, View end, View.OnClickListener press) {
+        if (card.getChildCount() > 0) {
+            View line = new View(this);
+            line.setBackgroundColor(getColor(R.color.line));
+            LinearLayout.LayoutParams p =
+                    new LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1));
+            p.leftMargin = dp(16);
+            card.addView(line, p);
+        }
+        LinearLayout row = beside(words, end);
+        row.setMinimumHeight(dp(64));
+        row.setPadding(dp(16), dp(10), dp(16), dp(10));
+        if (dot != null) {
+            row.addView(dot, 0);
+        }
+        if (press != null) {
+            row.setOnClickListener(press);
+            row.setBackground(press(null, 0));
+        }
         add(card, row, 0);
+        return row;
+    }
+
+    /** What shows a touch, over `back` */
+    private RippleDrawable press(GradientDrawable back, float radius) {
+        GradientDrawable mask = new GradientDrawable();
+        mask.setColor(Color.WHITE);
+        mask.setCornerRadius(dp(radius));
+        return new RippleDrawable(ColorStateList.valueOf(getColor(R.color.line)), back, mask);
+    }
+
+    /** A small button beside what it is for */
+    private TextView pill(String label, boolean primary) {
+        TextView v = button(label, primary);
+        v.setTextSize(14);
+        v.setMinHeight(dp(44));
+        v.setPadding(dp(16), dp(8), dp(16), dp(8));
+        v.setBackground(press(shape(primary ? R.color.blue : R.color.back, 22), 22));
+        return v;
     }
 
     private TextView button(String label, boolean primary) {

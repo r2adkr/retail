@@ -12,6 +12,10 @@
     <color name="fair">#b45309</color>
     <color name="off">#8b93a1</color>
     <color name="bad">#dc2626</color>
+    <color name="fair_back">#fdf0dc</color>
+    <color name="bad_back">#fde8e8</color>
+    <color name="accent_back">#e6edfd</color>
+    <color name="on_tone">#ffffff</color>
     <bool name="light">true</bool>
     <style name="App" parent="@android:style/Theme.DeviceDefault.DayNight">
         <item name="android:windowActionBar">false</item>
