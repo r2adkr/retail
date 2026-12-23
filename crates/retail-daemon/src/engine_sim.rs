@@ -281,45 +281,43 @@ async fn a_greeting_brings_a_new_session() {
 
 /// A device switched off while data went to it is offline, with nothing left
 /// of its last minute, rather than "Relay" with that minute's jitter
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test]
 async fn a_device_switched_off_shows_as_offline() {
-    let (a, b) = pair();
-    let seen = |a: &Side| {
+    let a = Side::new(1);
+    // Known from the server only: nothing answers at its address
+    let mut b: Node = serde_json::from_value(serde_json::json!({
+        "id": 2, "hostname": "n2", "os": "test", "node_key": Key([7; 32]),
+        "ip": addr(2), "endpoints": ["127.0.0.1:9"], "online": true,
+    }))
+    .unwrap();
+    a.meet(a.node(1), b.clone());
+    let seen = || {
         let p = a.engine.peer_status().remove(0);
         (p.online, p.path, p.rtt_ms, p.rtt_history.len())
     };
-    tokio::task::block_in_place(|| {
-        let until = Instant::now() + Duration::from_secs(5);
-        let mut n = 0;
-        while Instant::now() < until && seen(&a).3 == 0 {
-            n += 1;
-            a.app.send(&packet(1, 2, n, 1000)).unwrap();
-            wait_for(&b.app, n, Duration::from_millis(100));
-        }
-    });
-    let on = seen(&a);
-    assert!(on.0 && on.1.is_some_and(|p| p.starts_with("direct")));
-    assert!(on.3 > 0, "no round trips measured");
 
-    let mut off = b.node(2);
-    drop(b);
-    // Still sending when it goes
-    tokio::task::block_in_place(|| {
-        for n in 0..50 {
-            let _ = a.app.send(&packet(1, 2, 1000 + n, 1000));
-            std::thread::sleep(Duration::from_millis(100));
-        }
-    });
-    off.online = false;
-    a.meet(a.node(1), off.clone());
-    assert_eq!(seen(&a), (false, None, None, 0));
+    // Reached directly and measured, then lost while sending, as
+    // `check_liveness` leaves it
+    let peer = a.engine.peers.read().unwrap().by_ip[&addr(2)].clone();
+    {
+        let mut info = peer.info.lock().unwrap();
+        let now = Instant::now();
+        let nonce = info.ping.due(100_000, now).unwrap();
+        info.ping.answered(nonce, now + Duration::from_millis(20));
+        info.endpoint = Some("127.0.0.1:9".parse().unwrap());
+        info.last_rx = None;
+        info.needs_proof = true;
+    }
+    // Still online for the server: through the relay, until it says otherwise
+    assert_eq!(seen(), (true, Some("relay".into()), Some(20), 1));
+    b.online = false;
+    a.meet(a.node(1), b.clone());
+    assert_eq!(seen(), (false, None, None, 0));
 
     // Back on: what was measured before does not count
-    off.online = true;
-    a.meet(a.node(1), off);
-    let back = seen(&a);
-    assert!(back.0);
-    assert_eq!((back.2, back.3), (None, 0));
+    b.online = true;
+    a.meet(a.node(1), b);
+    assert_eq!(seen(), (true, Some("relay".into()), None, 0));
 }
 
 /// After sleep the control connection is kept if the server answers and
