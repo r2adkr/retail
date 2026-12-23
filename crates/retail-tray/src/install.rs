@@ -316,7 +316,7 @@ pub fn run(args: &[String]) -> Option<i32> {
         }
         let kind = match (&invite, &current) {
             (Some(_), Some(cur)) => setup::Kind::Switch {
-                current: crate::settings::server_label(cur),
+                current: retail_client::words::server_label(cur),
                 network: network.clone(),
             },
             (Some(_), None) => setup::Kind::Join {
@@ -362,7 +362,7 @@ pub fn run(args: &[String]) -> Option<i32> {
             trf(
                 "This computer is connected to {current}. Leave it and switch to {network}? You can switch back in retail's settings.",
                 &[
-                    ("current", &crate::settings::server_label(cur)),
+                    ("current", &retail_client::words::server_label(cur)),
                     ("network", &network),
                 ],
             ),
@@ -824,7 +824,7 @@ fn join(invite: &str, switch: bool) -> Result<(), String> {
         Some(s) if !switch && status.state != BackendState::NeedsLogin && s != target => {
             return Err(trf(
                 "retail is installed, but this computer already belongs to another network ({current}). To switch, run this installer again and choose to switch.",
-                &[("current", &crate::settings::server_label(&s))],
+                &[("current", &retail_client::words::server_label(&s))],
             ));
         }
         Some(s) if s == target && status.state == BackendState::Running => return Ok(()),

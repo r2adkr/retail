@@ -5,13 +5,13 @@
 //! opened as an app. It ends with its window, so it takes no memory while no
 //! one looks at it; only a file still being sent, or an installer being saved,
 //! keeps it until that is done.
-//! Hosting a network is a page of the window; settings stay a window of the
-//! tray app.
+//! Hosting a network and the settings are pages of the window.
 
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
 mod sends;
 mod server;
+mod settings;
 mod view;
 
 use gpui::{
@@ -129,8 +129,6 @@ fn quit_when_done(cx: &mut App) {
 }
 
 fn menus(cx: &mut App) {
-    use gpui_component::input::{Copy, Cut, Paste, SelectAll};
-
     cx.on_action(|_: &Quit, cx| cx.quit());
     cx.on_action(|_: &CloseWindow, cx| {
         // Later: the window is still handling the key that asked for this
@@ -153,6 +151,13 @@ fn menus(cx: &mut App) {
             KeyBinding::new(key, CloseWindow, None)
         }
     }));
+    name_menus(cx);
+}
+
+/// The menu bar in the language in use
+fn name_menus(cx: &mut App) {
+    use gpui_component::input::{Copy, Cut, Paste, SelectAll};
+
     cx.set_menus([
         Menu::new("retail").items([
             MenuItem::action(tr("Close window"), CloseWindow),

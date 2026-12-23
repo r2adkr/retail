@@ -1206,7 +1206,7 @@ mod window {
                     self.setup.network = invite
                         .addrs
                         .first()
-                        .map(|a| crate::settings::server_label(&format!("https://{a}")));
+                        .map(|a| retail_client::words::server_label(&format!("https://{a}")));
                     self.start(Some(code));
                 }
                 Err(_) => {

@@ -1,6 +1,8 @@
 //! What a status says, in words and in the user's language.
 
-use retail_proto::api::{BackendState, FailReason, PathReason, PeerStatus, StatusResponse};
+use retail_proto::api::{
+    BackendState, FailReason, PathReason, PeerStatus, StatusResponse, UpdateStage, UpdateStatus,
+};
 
 use crate::i18n::{tr, trf};
 
@@ -192,5 +194,111 @@ pub fn bytes(n: u64) -> String {
         format!("{n} B")
     } else {
         format!("{v:.1} {}", UNITS[u])
+    }
+}
+
+/// A server as people know it: its address without what every one has
+pub fn server_label(url: &str) -> String {
+    let s = url
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .trim_end_matches('/');
+    s.strip_suffix(":443").unwrap_or(s).to_string()
+}
+
+/// `YYYY-MM-DD` of a Unix time, in UTC
+pub fn date(unix: i64) -> String {
+    // Howard Hinnant's civil_from_days
+    let z = unix.div_euclid(86_400) + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}")
+}
+
+/// Where updates stand: a line, and one more about it
+pub fn update(u: &UpdateStatus) -> (String, String, Tone) {
+    let latest = u.latest.clone().unwrap_or_default();
+    let staged = u.installing.then_some(u.stage).flatten();
+    if !u.supported {
+        (
+            tr("Updates are not available here").to_string(),
+            tr("There are no official builds for this system.").to_string(),
+            Tone::Off,
+        )
+    } else if let Some(stage) = staged {
+        (
+            trf("Installing retail {version}…", &[("version", &latest)]),
+            stage_text(stage, u.done_bytes, u.total_bytes),
+            Tone::Good,
+        )
+    } else if u.installing {
+        (
+            trf("Installing retail {version}…", &[("version", &latest)]),
+            tr("retail restarts when it is done.").to_string(),
+            Tone::Good,
+        )
+    } else if u.available {
+        (
+            trf("retail {version} is available", &[("version", &latest)]),
+            trf("You have {version}.", &[("version", &u.current)]),
+            Tone::Good,
+        )
+    } else if let Some(e) = &u.error {
+        (
+            tr("Could not check for updates").to_string(),
+            e.clone(),
+            Tone::Bad,
+        )
+    } else if u.latest.is_some() {
+        (
+            tr("Up to date").to_string(),
+            trf(
+                "You have the newest version, {version}.",
+                &[("version", &u.current)],
+            ),
+            Tone::Good,
+        )
+    } else {
+        (
+            tr("Updates").to_string(),
+            tr("Not checked yet. retail looks for new versions every few hours.").to_string(),
+            Tone::Good,
+        )
+    }
+}
+
+/// What an installation is doing, in words
+pub fn stage_text(stage: UpdateStage, done: u64, total: Option<u64>) -> String {
+    let mb = |b: u64| format!("{:.1}", b as f64 / 1_048_576.0);
+    match (stage, total) {
+        (UpdateStage::Downloading, Some(t)) => trf(
+            "Downloading {done} / {total} MB",
+            &[("done", &mb(done)), ("total", &mb(t))],
+        ),
+        (UpdateStage::Downloading, None) => trf("Downloading {done} MB", &[("done", &mb(done))]),
+        (UpdateStage::Checking, _) => tr("Checking the download…").into(),
+        (UpdateStage::Replacing, _) => tr("Putting the new programs in place…").into(),
+        (UpdateStage::Restarting, _) => tr("Restarting…").into(),
+    }
+}
+
+/// How far along the whole installation is: the download is most of it
+pub fn stage_fraction(stage: UpdateStage, done: u64, total: Option<u64>) -> f32 {
+    match stage {
+        UpdateStage::Downloading => {
+            0.05 + 0.75
+                * total
+                    .filter(|t| *t > 0)
+                    .map_or(0.0, |t| done as f32 / t as f32)
+        }
+        UpdateStage::Checking => 0.85,
+        UpdateStage::Replacing => 0.9,
+        UpdateStage::Restarting => 0.95,
     }
 }

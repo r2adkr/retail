@@ -30,7 +30,7 @@ use crate::sends::{Installer, Sends};
 use crate::view::{Colors, api, dot, side_button};
 
 /// How long a step that cannot be taken back waits for its second click
-const ARMED: Duration = Duration::from_secs(4);
+pub const ARMED: Duration = Duration::from_secs(4);
 /// Opening the server asks the router for ports first
 const WAIT: Duration = Duration::from_secs(30);
 
@@ -135,6 +135,17 @@ impl Server {
             visit: 0,
             _subscriptions: subscriptions,
         }
+    }
+
+    /// The language was changed
+    pub fn rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.name.update(cx, |i, cx| {
+            i.set_placeholder(tr("e.g. Family"), window, cx);
+        });
+        self.phone.update(cx, |i, cx| {
+            i.set_placeholder(tr("e.g. my-iphone"), window, cx);
+        });
+        cx.notify();
     }
 
     /// Codes do not stay behind when the page is left
@@ -516,6 +527,7 @@ impl Server {
                     (tr("Multi-device"), d.multi, true),
                     (tr("One-time"), !d.multi, false),
                 ],
+                c,
                 cx.listener(|this, multi: &bool, _, cx| {
                     if let Some(d) = &mut this.draft {
                         d.multi = *multi;
@@ -545,6 +557,7 @@ impl Server {
                                 (tr("7 days"), d.ttl == Some(168), Some(168)),
                                 (tr("30 days"), d.ttl == Some(720), Some(720)),
                             ],
+                            c,
                             cx.listener(|this, ttl: &Option<u64>, _, cx| {
                                 if let Some(d) = &mut this.draft {
                                     d.ttl = *ttl;
@@ -1192,14 +1205,14 @@ impl Render for Server {
 const ADDRESS: f32 = 112.;
 const STATUS: f32 = 124.;
 const ACTION: f32 = 64.;
-const LABEL: f32 = 120.;
+pub const LABEL: f32 = 120.;
 const GAP: f32 = 12.;
 
-fn cell(width: f32) -> gpui::Div {
+pub fn cell(width: f32) -> gpui::Div {
     div().w(px(width)).flex_none()
 }
 
-fn row(c: Colors) -> gpui::Div {
+pub fn row(c: Colors) -> gpui::Div {
     div()
         .flex()
         .items_center()
@@ -1211,7 +1224,7 @@ fn row(c: Colors) -> gpui::Div {
 }
 
 /// Rows with lines between them, under the names of the columns if any
-fn table<const N: usize>(
+pub fn table<const N: usize>(
     names: [(&'static str, Option<f32>); N],
     rows: Vec<AnyElement>,
     c: Colors,
@@ -1242,11 +1255,11 @@ fn table<const N: usize>(
 }
 
 /// A box for one setting: its name, a line about it and its switch or button
-fn panel(c: Colors) -> gpui::Div {
+pub fn panel(c: Colors) -> gpui::Div {
     row(c).py_3().rounded(px(12.)).bg(c.surface).border_1()
 }
 
-fn title(text: &'static str, more: Option<String>, c: Colors) -> gpui::Div {
+pub fn title(text: &'static str, more: Option<String>, c: Colors) -> gpui::Div {
     div()
         .flex()
         .items_center()
@@ -1274,7 +1287,7 @@ fn empty(text: &'static str, c: Colors) -> AnyElement {
         .into_any_element()
 }
 
-fn two_lines(first: String, second: String, c: Colors) -> impl IntoElement {
+pub fn two_lines(first: String, second: String, c: Colors) -> impl IntoElement {
     div()
         .flex_1()
         .min_w_0()
@@ -1282,7 +1295,7 @@ fn two_lines(first: String, second: String, c: Colors) -> impl IntoElement {
         .child(div().truncate().text_xs().text_color(c.dim).child(second))
 }
 
-fn notice(text: String, color: gpui::Hsla) -> gpui::Div {
+pub fn notice(text: String, color: gpui::Hsla) -> gpui::Div {
     div()
         .px_4()
         .py_3()
@@ -1293,9 +1306,10 @@ fn notice(text: String, color: gpui::Hsla) -> gpui::Div {
 }
 
 /// One of a few; a click on the chosen one keeps it
-fn choices<T: Copy + 'static>(
+pub fn choices<T: Copy + 'static>(
     id: &'static str,
     options: &[(&'static str, bool, T)],
+    c: Colors,
     choose: impl Fn(&T, &mut Window, &mut gpui::App) + 'static,
 ) -> impl IntoElement {
     let was: Vec<bool> = options.iter().map(|o| o.1).collect();
@@ -1308,6 +1322,7 @@ fn choices<T: Copy + 'static>(
             Toggle::new(SharedString::from(format!("{id}-{i}")))
                 .label(*label)
                 .checked(*on)
+                .when(*on, |t| t.bg(c.accent.opacity(0.18)).text_color(c.accent))
         }))
         .on_click(move |now, window, cx| {
             let new = now.iter().zip(&was).position(|(now, was)| *now && !was);

@@ -4,7 +4,7 @@
 use std::time::{Duration, Instant};
 
 use retail_proto::Key;
-use retail_proto::api::{BackendState, PeerStatus, StatusResponse, UpdateStage};
+use retail_proto::api::{BackendState, PeerStatus, StatusResponse};
 use tiny_skia::{Color, Pixmap, Rect};
 
 use crate::draw::{Canvas, Theme, contains, mix, shade, with_alpha};
@@ -163,36 +163,6 @@ impl DaemonWait {
 pub fn progress_bar(c: &mut Canvas, t: &Theme, x: f32, y: f32, w: f32, f: f32) {
     c.fill_rrect(x, y, w, 4.0, 2.0, t.border);
     c.fill_rrect(x, y, (w * f.clamp(0.0, 1.0)).max(4.0), 4.0, 2.0, t.accent);
-}
-
-/// What an installation is doing, in words
-pub fn stage_text(stage: UpdateStage, done: u64, total: Option<u64>) -> String {
-    let mb = |b: u64| format!("{:.1}", b as f64 / 1_048_576.0);
-    match (stage, total) {
-        (UpdateStage::Downloading, Some(t)) => trf(
-            "Downloading {done} / {total} MB",
-            &[("done", &mb(done)), ("total", &mb(t))],
-        ),
-        (UpdateStage::Downloading, None) => trf("Downloading {done} MB", &[("done", &mb(done))]),
-        (UpdateStage::Checking, _) => tr("Checking the download…").into(),
-        (UpdateStage::Replacing, _) => tr("Putting the new programs in place…").into(),
-        (UpdateStage::Restarting, _) => tr("Restarting…").into(),
-    }
-}
-
-/// How far along the whole installation is: the download is most of it
-pub fn stage_fraction(stage: UpdateStage, done: u64, total: Option<u64>) -> f32 {
-    match stage {
-        UpdateStage::Downloading => {
-            0.05 + 0.75
-                * total
-                    .filter(|t| *t > 0)
-                    .map_or(0.0, |t| done as f32 / t as f32)
-        }
-        UpdateStage::Checking => 0.85,
-        UpdateStage::Replacing => 0.9,
-        UpdateStage::Restarting => 0.95,
-    }
 }
 
 struct MenuItem {

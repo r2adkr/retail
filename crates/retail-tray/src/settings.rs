@@ -9,7 +9,7 @@ use crate::i18n::{LangPref, tr, trf};
 use crate::input::TextInput;
 use crate::text::{Fonts, Weight};
 use crate::ui::View;
-use retail_client::words::{bytes, duration, path_reason};
+use retail_client::words::{self, bytes, date, duration, path_reason, server_label};
 
 pub const WIDTH: f32 = 440.0;
 const PAD: f32 = 24.0;
@@ -1176,53 +1176,13 @@ impl Settings {
         let ix = x + 16.0;
         c.hline(ix, x + w - 16.0, y, t.border);
         let u = &s.update;
-        let latest = u.latest.clone().unwrap_or_default();
         let staged = u.installing.then_some(u.stage).flatten();
-        let (line, sub, color) = if !u.supported {
-            (
-                tr("Updates are not available here").to_string(),
-                tr("There are no official builds for this system.").to_string(),
-                t.dim,
-            )
-        } else if let Some(stage) = staged {
-            (
-                trf("Installing retail {version}…", &[("version", &latest)]),
-                crate::ui::stage_text(stage, u.done_bytes, u.total_bytes),
-                t.text,
-            )
-        } else if u.installing {
-            (
-                trf("Installing retail {version}…", &[("version", &latest)]),
-                tr("retail restarts when it is done.").to_string(),
-                t.text,
-            )
-        } else if u.available {
-            (
-                trf("retail {version} is available", &[("version", &latest)]),
-                trf("You have {version}.", &[("version", &u.current)]),
-                t.accent,
-            )
-        } else if let Some(e) = &u.error {
-            (
-                tr("Could not check for updates").to_string(),
-                e.clone(),
-                t.red,
-            )
-        } else if u.latest.is_some() {
-            (
-                tr("Up to date").to_string(),
-                trf(
-                    "You have the newest version, {version}.",
-                    &[("version", &u.current)],
-                ),
-                t.text,
-            )
-        } else {
-            (
-                tr("Updates").to_string(),
-                tr("Not checked yet. retail looks for new versions every few hours.").to_string(),
-                t.text,
-            )
+        let (line, sub, tone) = words::update(u);
+        let color = match tone {
+            words::Tone::Off => t.dim,
+            words::Tone::Bad => t.red,
+            _ if u.available && !u.installing => t.accent,
+            _ => t.text,
         };
         let busy = self.is_checking() || u.installing;
         let (label, style, action) = if u.available {
@@ -1270,7 +1230,7 @@ impl Settings {
                 ix,
                 y + 53.0,
                 w - 48.0 - bw,
-                crate::ui::stage_fraction(stage, u.done_bytes, u.total_bytes),
+                words::stage_fraction(stage, u.done_bytes, u.total_bytes),
             );
         }
         if u.supported {
@@ -1812,14 +1772,6 @@ impl Settings {
 }
 
 /// A server URL as people say it: no scheme, no default port
-pub fn server_label(url: &str) -> String {
-    let s = url
-        .trim_start_matches("https://")
-        .trim_start_matches("http://")
-        .trim_end_matches('/');
-    s.strip_suffix(":443").unwrap_or(s).to_string()
-}
-
 fn theme_label(p: ThemePref) -> &'static str {
     match p {
         ThemePref::System => tr("System"),
@@ -1830,21 +1782,6 @@ fn theme_label(p: ThemePref) -> &'static str {
 
 fn section(c: &mut Canvas, t: &Theme, title: &str, y: f32) {
     c.text(title, PAD + 4.0, y, 10.5, Weight::Semibold, t.dim, None);
-}
-
-/// `YYYY-MM-DD` of a Unix time, in UTC
-fn date(unix: i64) -> String {
-    // Howard Hinnant's civil_from_days
-    let z = unix.div_euclid(86_400) + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + i64::from(m <= 2);
-    format!("{y:04}-{m:02}-{d:02}")
 }
 
 fn label_value(c: &mut Canvas, t: &Theme, label: &str, value: &str, x: f32, y: f32, w: f32) {

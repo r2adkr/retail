@@ -1,5 +1,6 @@
-//! The window: this device on top, the other devices on the left, the chosen
-//! one or the network hosted here (server.rs) on the right.
+//! The window: this device on top, the other devices on the left and the
+//! chosen one on the right. The network hosted here (server.rs) and the
+//! settings (settings.rs) are pages in their place.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -18,7 +19,7 @@ use gpui_component::switch::Switch;
 use gpui_component::theme::{Theme, ThemeMode};
 use gpui_component::{Disableable, Icon, IconName, Sizable};
 use retail_client::config::{Config, ThemePref};
-use retail_client::i18n::{tr, trf};
+use retail_client::i18n::{self, LangPref, tr, trf};
 use retail_client::send::Step;
 use retail_client::single::{self, Ask};
 use retail_client::{local, server, words};
@@ -31,6 +32,7 @@ use words::Tone;
 
 use crate::sends::{Send, Sends, State};
 use crate::server::{Back, Said, Server};
+use crate::settings::{Changed, Look, Settings};
 
 /// While the window is the active one, and while it is not
 const POLL: Duration = Duration::from_secs(1);
@@ -105,12 +107,23 @@ impl Colors {
     }
 }
 
+/// How long retaild may be away to start again after an update
+const RESTART: Duration = Duration::from_secs(90);
+
+/// What is below the header
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Page {
+    Devices,
+    /// The network hosted here
+    Server,
+    Settings,
+}
+
 /// What the buttons of a message do
 #[derive(Clone, Copy)]
 enum Do {
     Tray(Ask),
-    /// The page of the network hosted here
-    Server,
+    Open(Page),
 }
 
 pub struct Main {
@@ -118,8 +131,8 @@ pub struct Main {
     status: Option<Result<Box<StatusResponse>, String>>,
     selected: Option<Key>,
     server: Entity<Server>,
-    /// Its page is open, not a device's
-    hosting: bool,
+    settings: Entity<Settings>,
+    page: Page,
     filter: Entity<InputState>,
     /// What the switch was set to, until retaild says it is so
     turning: Option<bool>,
@@ -129,6 +142,9 @@ pub struct Main {
     dark: bool,
     /// What the title bar was last told to follow
     theme: Option<ThemePref>,
+    lang: LangPref,
+    /// When an update was last seen being installed: retaild then starts again
+    updating: Option<Instant>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -136,8 +152,24 @@ impl Main {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let filter = cx.new(|cx| InputState::new(window, cx).placeholder(tr("Find a device")));
         let server = cx.new(|cx| Server::new(window, cx));
+        let settings = cx.new(|cx| Settings::new(window, cx));
         let subscriptions = vec![
-            cx.subscribe(&server, |this, _, _: &Back, cx| this.host(false, cx)),
+            cx.subscribe_in(&settings, window, |this, s, _: &Back, window, cx| {
+                s.update(cx, |s, cx| s.leave(window, cx));
+                this.open(Page::Devices, window, cx);
+            }),
+            cx.subscribe(&settings, |this, _, said: &Said, cx| {
+                this.toast(said.0.clone(), said.1, cx);
+            }),
+            cx.subscribe(&settings, |this, _, new: &Changed, cx| {
+                this.on_status(Ok(new.0.clone()), cx);
+            }),
+            cx.subscribe_in(&settings, window, |this, _, _: &Look, window, cx| {
+                this.apply_look(window, cx);
+            }),
+            cx.subscribe_in(&server, window, |this, _, _: &Back, window, cx| {
+                this.open(Page::Devices, window, cx);
+            }),
             // It draws over the whole window
             cx.observe(&server, |_, _, cx| cx.notify()),
             cx.subscribe(&server, |this, _, said: &Said, cx| {
@@ -149,11 +181,13 @@ impl Main {
                 }
             }),
             cx.observe(&Sends::global(cx), |_, _, cx| cx.notify()),
-            cx.observe_window_appearance(window, |this, window, cx| this.apply_theme(window, cx)),
+            cx.observe_window_appearance(window, |this, window, cx| {
+                this.apply_theme(this.theme.unwrap_or_default(), window, cx);
+            }),
             // Its settings may have been changed in the tray app meanwhile
             cx.observe_window_activation(window, |this, window, cx| {
                 if window.is_window_active() {
-                    this.apply_theme(window, cx);
+                    this.follow_config(window, cx);
                     this.refresh(cx);
                 }
             }),
@@ -180,23 +214,53 @@ impl Main {
             status: None,
             selected: None,
             server,
-            hosting: false,
+            settings,
+            page: Page::Devices,
             filter,
             turning: None,
             busy: false,
             toast: None,
             dark: false,
             theme: None,
+            lang: Config::load().language,
+            updating: None,
             _subscriptions: subscriptions,
         };
-        this.apply_theme(window, cx);
+        this.apply_theme(Config::load().theme, window, cx);
         this
     }
 
-    /// Light or dark as set in the tray app
-    fn apply_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// The theme and language as they were last saved, maybe by the tray app
+    fn follow_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let config = Config::load();
+        self.apply_theme(config.theme, window, cx);
+        self.apply_language(config.language, window, cx);
+    }
+
+    /// The same as just chosen in the settings
+    fn apply_look(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let (theme, lang) = self.settings.read(cx).look_now();
+        self.apply_theme(theme, window, cx);
+        self.apply_language(lang, window, cx);
+    }
+
+    fn apply_language(&mut self, lang: LangPref, window: &mut Window, cx: &mut Context<Self>) {
+        if self.lang == lang {
+            return;
+        }
+        self.lang = lang;
+        i18n::set(lang);
+        crate::name_menus(cx);
+        self.filter.update(cx, |i, cx| {
+            i.set_placeholder(tr("Find a device"), window, cx);
+        });
+        self.server.update(cx, |s, cx| s.rename(window, cx));
+        self.settings.update(cx, |_, cx| cx.notify());
+        cx.notify();
+    }
+
+    fn apply_theme(&mut self, theme: ThemePref, window: &mut Window, cx: &mut Context<Self>) {
         use gpui::WindowAppearance::{Dark, Light, VibrantDark};
-        let theme = Config::load().theme;
         if self.theme.replace(theme) != Some(theme) {
             cx.set_window_appearance(match theme {
                 ThemePref::Dark => Some(Dark),
@@ -243,6 +307,12 @@ impl Main {
 
     fn on_status(&mut self, status: Result<StatusResponse, String>, cx: &mut Context<Self>) {
         if let Ok(s) = &status {
+            if s.update.installing {
+                self.updating = Some(Instant::now());
+            }
+            let known = s.clone();
+            self.settings
+                .update(cx, |page, cx| page.on_status(known, cx));
             if self.turning == Some(s.state == BackendState::Running) && !self.busy {
                 self.turning = None;
             }
@@ -254,7 +324,7 @@ impl Main {
         } else {
             self.turning = None;
         }
-        if self.hosting {
+        if self.page == Page::Server {
             let other = status.as_ref().ok().and_then(server::other_network);
             self.server.update(cx, |s, cx| {
                 s.other = other;
@@ -352,27 +422,30 @@ impl Main {
         }
     }
 
-    /// Opens the page of the network hosted here, or leaves it
-    fn host(&mut self, open: bool, cx: &mut Context<Self>) {
-        if self.hosting && !open {
+    fn open(&mut self, page: Page, window: &mut Window, cx: &mut Context<Self>) {
+        if self.page == Page::Server && page != Page::Server {
             self.server.update(cx, |s, _| s.leave());
         }
-        self.hosting = open;
-        if open {
+        self.page = page;
+        if page == Page::Settings {
+            self.settings.update(cx, |s, cx| s.open(window, cx));
+        }
+        if page != Page::Devices {
             self.refresh(cx);
         }
         cx.notify();
     }
 
+    /// The devices are listed on their own page only
     fn select(&mut self, device: Key, cx: &mut Context<Self>) {
         self.selected = Some(device);
-        self.host(false, cx);
+        cx.notify();
     }
 
-    fn run(&mut self, what: Do, cx: &mut Context<Self>) {
+    fn run(&mut self, what: Do, window: &mut Window, cx: &mut Context<Self>) {
         match what {
             Do::Tray(what) => self.ask_tray(what, cx),
-            Do::Server => self.host(true, cx),
+            Do::Open(page) => self.open(page, window, cx),
         }
     }
 
@@ -543,12 +616,16 @@ impl Main {
                     .child(
                         side_button("server", IconName::Network, tr("Manage server"), c)
                             .debug_selector(|| "server".into())
-                            .on_click(cx.listener(|this, _, _, cx| this.host(true, cx))),
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open(Page::Server, window, cx);
+                            })),
                     )
                     .child(
-                        side_button("settings", IconName::Settings, tr("Settings"), c).on_click(
-                            cx.listener(|this, _, _, cx| this.ask_tray(Ask::Settings, cx)),
-                        ),
+                        side_button("settings", IconName::Settings, tr("Settings"), c)
+                            .debug_selector(|| "settings".into())
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.open(Page::Settings, window, cx);
+                            })),
                     ),
             )
     }
@@ -826,7 +903,9 @@ impl Main {
                                 .label(label)
                                 .when(i == 0, |b| b.primary())
                                 .when(i > 0, |b| b.outline())
-                                .on_click(cx.listener(move |this, _, _, cx| this.run(what, cx)))
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.run(what, window, cx);
+                                }))
                         })),
                 )
             })
@@ -856,6 +935,10 @@ impl Main {
     fn body(&self, c: Colors, cx: &mut Context<Self>) -> AnyElement {
         let s = match &self.status {
             None => return div().flex_1().into_any_element(),
+            Some(Err(_)) if self.updating.is_some_and(|at| at.elapsed() < RESTART) => {
+                let text = tr("Restarting retail…").into();
+                return self.message(c, text, String::new(), &[], cx);
+            }
             Some(Err(e)) => {
                 return self.message(
                     c,
@@ -873,12 +956,17 @@ impl Main {
         };
         // Before this device is in a network there are no devices to list
         let alone = s.state == BackendState::NeedsLogin;
-        if self.hosting {
+        let page = match self.page {
+            Page::Devices => None,
+            Page::Server => Some(("hosted", self.server.clone().into_any_element())),
+            Page::Settings => Some(("settings-page", self.settings.clone().into_any_element())),
+        };
+        if let Some((name, page)) = page {
             return div()
-                .debug_selector(|| "hosted".into())
+                .debug_selector(|| name.into())
                 .flex_1()
                 .min_h_0()
-                .child(self.server.clone())
+                .child(page)
                 .into_any_element();
         }
         if alone {
@@ -887,8 +975,8 @@ impl Main {
                 tr("This device hasn't logged in yet").into(),
                 tr("Connect with an invite code to join the network.").into(),
                 &[
-                    (tr("Log in…"), Do::Tray(Ask::Settings)),
-                    (tr("Open a network"), Do::Server),
+                    (tr("Join a network"), Do::Open(Page::Settings)),
+                    (tr("Open a network"), Do::Open(Page::Server)),
                 ],
                 cx,
             );
@@ -912,7 +1000,7 @@ impl Main {
                 c,
                 tr("No other devices yet.").into(),
                 tr("Invite one from Manage server.").into(),
-                &[(tr("Manage server"), Do::Server)],
+                &[(tr("Manage server"), Do::Open(Page::Server))],
                 cx,
             ),
         };
@@ -957,9 +1045,8 @@ impl Main {
 impl Render for Main {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let c = Colors::new(self.dark);
-        let over = self
-            .hosting
-            .then(|| self.server.update(cx, |s, cx| s.over(c, cx)));
+        let over =
+            (self.page == Page::Server).then(|| self.server.update(cx, |s, cx| s.over(c, cx)));
         div()
             .relative()
             .size_full()
@@ -1382,7 +1469,7 @@ mod tests {
 
         // Back to the devices: no code is kept
         server.update(cx, |s, cx| s.show_code("retail1.test", cx));
-        main.update(cx, |m, cx| m.host(false, cx));
+        main.update_in(cx, |m, window, cx| m.open(Page::Devices, window, cx));
         cx.run_until_parked();
         assert!(cx.debug_bounds("hosted").is_none());
         assert_eq!(
@@ -1394,7 +1481,7 @@ mod tests {
     #[gpui::test]
     fn a_phone_is_named_then_its_settings_shown_once(cx: &mut TestAppContext) {
         let (main, cx) = window(cx);
-        main.update(cx, |m, cx| m.host(true, cx));
+        main.update_in(cx, |m, window, cx| m.open(Page::Server, window, cx));
         let server = main.read_with(cx, |m, _| m.server.clone());
         cx.run_until_parked();
         main.update(cx, |m, cx| m.on_status(Ok(devices()), cx));
@@ -1426,9 +1513,85 @@ mod tests {
     }
 
     #[gpui::test]
+    fn the_settings_open_in_the_window_and_forget_codes(cx: &mut TestAppContext) {
+        let (main, cx) = window(cx);
+        let click = |cx: &mut VisualTestContext, what: &'static str| {
+            let at = cx.debug_bounds(what).unwrap_or_else(|| panic!("no {what}"));
+            cx.simulate_click(at.center(), Default::default());
+            cx.run_until_parked();
+        };
+        let mut joined = devices();
+        joined.servers = serde_json::from_value(serde_json::json!([
+            {"server": "https://vpn.example", "ip": "100.64.0.2", "current": true},
+            {"server": "https://other.example", "ip": "100.64.9.2", "current": false}
+        ]))
+        .unwrap();
+        // Opening the page asks the daemon, and none answers here
+        let answer = |cx: &mut VisualTestContext, s: &StatusResponse| {
+            let s = s.clone();
+            main.update(cx, |m, cx| m.on_status(Ok(s), cx));
+            cx.run_until_parked();
+        };
+        answer(cx, &joined);
+        click(cx, "settings");
+        answer(cx, &joined);
+        assert!(cx.debug_bounds("settings-page").is_some());
+        assert!(cx.debug_bounds("devices").is_none());
+
+        // Leaving a network takes two clicks
+        let page = main.read_with(cx, |m, _| m.settings.clone());
+        click(cx, "forget-1");
+        assert!(page.read_with(cx, |s, cx| s.open_parts(cx).2));
+
+        // A code typed in the form does not stay when the page is left
+        click(cx, "add-server");
+        cx.simulate_input("retail1.test");
+        cx.run_until_parked();
+        assert_eq!(
+            page.read_with(cx, |s, cx| s.open_parts(cx)),
+            (true, "retail1.test".into(), false)
+        );
+        click(cx, "set-back");
+        assert!(cx.debug_bounds("settings-page").is_none());
+        assert_eq!(
+            page.read_with(cx, |s, cx| s.open_parts(cx)),
+            (false, String::new(), false)
+        );
+
+        // Every part draws, with what it is for
+        click(cx, "settings");
+        answer(cx, &joined);
+        for (part, shows) in [
+            ("set-Device", "offer-exit"),
+            ("set-General", "language"),
+            ("set-About", "update"),
+        ] {
+            click(cx, part);
+            answer(cx, &joined);
+            // Official builds exist, so the update button is there
+            if part == "set-About" {
+                let mut s = joined.clone();
+                s.update.supported = true;
+                answer(cx, &s);
+            }
+            assert!(cx.debug_bounds(shows).is_some(), "{part}");
+        }
+        click(cx, "set-Usage");
+
+        // In no network: the form, and nothing about this device's offers
+        let mut out = devices();
+        out.state = BackendState::NeedsLogin;
+        out.peers.clear();
+        answer(cx, &out);
+        click(cx, "set-Connection");
+        assert!(cx.debug_bounds("join-form").is_some());
+        assert!(cx.debug_bounds("set-Device").is_none());
+    }
+
+    #[gpui::test]
     fn removing_a_device_takes_two_clicks(cx: &mut TestAppContext) {
         let (main, cx) = window(cx);
-        main.update(cx, |m, cx| m.host(true, cx));
+        main.update_in(cx, |m, window, cx| m.open(Page::Server, window, cx));
         let server = main.read_with(cx, |m, _| m.server.clone());
         cx.run_until_parked();
         main.update(cx, |m, cx| m.on_status(Ok(devices()), cx));

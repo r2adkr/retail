@@ -16,15 +16,18 @@ pub enum Ask {
     Server,
     /// Start retaild, which the tray app asks administrator permission for
     Start,
+    /// The theme or the language was changed in the other program
+    Look,
 }
 
 impl Ask {
-    const ALL: [Ask; 5] = [
+    const ALL: [Ask; 6] = [
         Ask::Show,
         Ask::Popup,
         Ask::Settings,
         Ask::Server,
         Ask::Start,
+        Ask::Look,
     ];
 
     /// Over the socket, in the event's name and on the command line (`--show`)
@@ -35,6 +38,7 @@ impl Ask {
             Ask::Settings => "settings",
             Ask::Server => "server",
             Ask::Start => "start-daemon",
+            Ask::Look => "look",
         }
     }
 

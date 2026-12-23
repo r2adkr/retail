@@ -1200,6 +1200,13 @@ impl App {
             Ask::Settings => self.open_settings(el),
             Ask::Server => self.open_dashboard(el),
             Ask::Start => self.run_action(el, Action::StartDaemon),
+            Ask::Look => {
+                self.config = Config::load();
+                i18n::set(self.config.language);
+                self.settings.lang = self.config.language;
+                self.apply_theme();
+                self.redraw_all();
+            }
         }
     }
 
@@ -1271,9 +1278,10 @@ impl App {
                             "Connected to {server}",
                             &[(
                                 "server",
-                                &s.server
-                                    .as_deref()
-                                    .map_or(tr("the server").to_string(), settings::server_label),
+                                &s.server.as_deref().map_or(
+                                    tr("the server").to_string(),
+                                    retail_client::words::server_label,
+                                ),
                             )],
                         ),
                         false,
