@@ -169,8 +169,9 @@ fn exe(name: &str, os: &str) -> String {
 }
 
 /// The client for one `<os>-<arch>` from the files in `dir`, which count only
-/// if `current`: of this server's version
-fn source(id: &str, dir: &Path, current: bool) -> Option<ClientSource> {
+/// if `current`: of this server's version. `state_dir` keeps their compressed
+/// copies, under a name that is no `<os>-<arch>`.
+fn source(id: &str, dir: &Path, current: bool, state_dir: &Path) -> Option<ClientSource> {
     let (os, arch) = id.split_once('-')?;
     let label = match os {
         "windows" => "Windows",
@@ -207,6 +208,7 @@ fn source(id: &str, dir: &Path, current: bool) -> Option<ClientSource> {
         tray,
         files,
         missing,
+        packed: retail_web::clients_dir(state_dir).join(".packed").join(id),
         fetchable: fetchable(id),
     })
 }
@@ -216,10 +218,12 @@ fn fetchable(id: &str) -> bool {
     STANDARD.contains(&id) && crate::releases::base().is_some()
 }
 
-/// The client in the folder `dir` of the state. Programs of another version
+/// The client in its folder of the state. Programs of another version
 /// are fetched again where they can be; where not, they are the owner's own.
-fn kept(id: &str, dir: &Path) -> Option<ClientSource> {
-    source(id, dir, !fetchable(id) || crate::releases::is_current(dir))
+fn kept(id: &str, state_dir: &Path) -> Option<ClientSource> {
+    let dir = retail_web::clients_dir(state_dir).join(id);
+    let current = !fetchable(id) || crate::releases::is_current(&dir);
+    source(id, &dir, current, state_dir)
 }
 
 /// The tray first, then what installs next to it
@@ -256,7 +260,7 @@ fn clients(state_dir: &Path) -> Vec<ClientSource> {
     if let Some(dir) = std::env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(Path::to_path_buf))
-        && let Some(s) = source(&own_id, &dir, true)
+        && let Some(s) = source(&own_id, &dir, true, state_dir)
     {
         out.push(s);
     }
@@ -264,7 +268,7 @@ fn clients(state_dir: &Path) -> Vec<ClientSource> {
         let mut extra: Vec<ClientSource> = entries
             .flatten()
             .filter(|e| e.path().is_dir())
-            .filter_map(|e| kept(&e.file_name().to_string_lossy(), &e.path()))
+            .filter_map(|e| kept(&e.file_name().to_string_lossy(), state_dir))
             .collect();
         extra.sort_by(|a, b| a.id.cmp(&b.id));
         for s in extra {
@@ -278,7 +282,7 @@ fn clients(state_dir: &Path) -> Vec<ClientSource> {
     }
     for id in STANDARD {
         if !out.iter().any(|o| o.id == id)
-            && let Some(s) = kept(id, &retail_web::clients_dir(state_dir).join(id))
+            && let Some(s) = kept(id, state_dir)
         {
             out.push(s);
         }

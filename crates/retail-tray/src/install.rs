@@ -18,13 +18,13 @@
 //! registering it), `--no-autostart`.
 
 use std::fs::File;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::Write;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use retail_proto::api::BackendState;
-use retail_proto::package::{Manifest, read_manifest, safe_name};
+use retail_proto::package::{Manifest, PackedFile, read_manifest, safe_name};
 
 use crate::i18n::{tr, trf};
 use crate::setup;
@@ -615,7 +615,7 @@ fn privileged(source: &Path, m: &Manifest, o: &Opts) -> Result<(), String> {
         // A daemon installed before is stopped by its own program
         let _ = daemon_service(&dir.join(exe("retaild")), "stop");
     }
-    copy_range(&mut src, 0, m.base_len, &dir.join(exe("retail-tray")))?;
+    copy_out(&mut src, &m.tray(), &dir.join(exe("retail-tray")))?;
     for f in &m.files {
         if !safe_name(&f.name) {
             return Err(format!(
@@ -623,7 +623,7 @@ fn privileged(source: &Path, m: &Manifest, o: &Opts) -> Result<(), String> {
                 f.name
             ));
         }
-        copy_range(&mut src, f.offset, f.len, &dir.join(&f.name))?;
+        copy_out(&mut src, f, &dir.join(&f.name))?;
     }
     #[cfg(target_os = "macos")]
     if o.prefix.is_none() {
@@ -757,12 +757,11 @@ fn let_user_control() {
 }
 
 /// Writes `len` bytes from `offset` to `dest`, replacing it atomically
-fn copy_range(src: &mut File, offset: u64, len: u64, dest: &Path) -> Result<(), String> {
+fn copy_out(src: &mut File, file: &PackedFile, dest: &Path) -> Result<(), String> {
     let err = |e: std::io::Error| format!("writing {}: {e}", dest.display());
-    src.seek(SeekFrom::Start(offset)).map_err(err)?;
     let tmp = dest.with_extension("new");
     let mut out = File::create(&tmp).map_err(err)?;
-    std::io::copy(&mut src.take(len), &mut out).map_err(err)?;
+    file.copy_out(src, &mut out).map_err(err)?;
     out.flush().map_err(err)?;
     drop(out);
     #[cfg(unix)]
@@ -1448,8 +1447,16 @@ mod tests {
         let src_path = dir.join("pkg");
         std::fs::write(&src_path, b"TRAYdaemoncli").unwrap();
         let mut src = File::open(&src_path).unwrap();
-        copy_range(&mut src, 4, 6, &dir.join("retaild")).unwrap();
-        copy_range(&mut src, 0, 4, &dir.join("retail-tray")).unwrap();
+        let part = |offset, len| PackedFile {
+            name: "x".into(),
+            offset,
+            len,
+            size: None,
+        };
+        copy_out(&mut src, &part(4, 6), &dir.join("retaild")).unwrap();
+        copy_out(&mut src, &part(0, 4), &dir.join("retail-tray")).unwrap();
+        // One that is cut short does not replace the program there
+        assert!(copy_out(&mut src, &part(4, 60), &dir.join("retaild")).is_err());
         assert_eq!(std::fs::read(dir.join("retaild")).unwrap(), b"daemon");
         assert_eq!(std::fs::read(dir.join("retail-tray")).unwrap(), b"TRAY");
         let _ = std::fs::remove_dir_all(dir);

@@ -36,13 +36,13 @@ fi
 case "$(uname -s)" in
     Linux)
         case "$(uname -m)" in
-            x86_64|amd64) ASSET=retail-linux-x86_64.deb ;;
-            aarch64|arm64) ASSET=retail-linux-aarch64.deb ;;
-            armv7l|armv7*|armv6l) ASSET=retail-linux-arm.deb ;;
+            x86_64|amd64) ASSET=retail-setup-linux-x86_64.deb ;;
+            aarch64|arm64) ASSET=retail-setup-linux-aarch64.deb ;;
+            armv7l|armv7*|armv6l) ASSET=retail-setup-linux-arm.deb ;;
             *) die "no release for $(uname -m)" ;;
         esac ;;
-    Darwin) ASSET=retail-macos.dmg ;;
-    *) die "this script is for Linux and macOS; on Windows run retail-windows-x86_64.exe" ;;
+    Darwin) ASSET=retail-setup-macos.dmg ;;
+    *) die "this script is for Linux and macOS; on Windows run retail-setup-windows-x86_64.exe" ;;
 esac
 
 TMP=$(mktemp -d)
@@ -63,8 +63,10 @@ sha256() {
     if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1
 }
 
-say "downloading $ASSET"
 fetch "$BASE/SHA256SUMS" "$TMP/SHA256SUMS" || die "cannot reach $BASE"
+# Releases before 1.3.2 have only the uncompressed installers
+grep -q "[ *]$ASSET\$" "$TMP/SHA256SUMS" || ASSET="retail-${ASSET#retail-setup-}"
+say "downloading $ASSET"
 fetch "$BASE/$ASSET" "$TMP/$ASSET" || die "cannot download $ASSET"
 want=$(awk -v f="$ASSET" '$2 == f || $2 == "*" f { print $1 }' "$TMP/SHA256SUMS")
 [ -n "$want" ] || die "the release lists no $ASSET"

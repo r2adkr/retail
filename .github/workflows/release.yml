@@ -1,10 +1,16 @@
 # Official releases, built when a version tag (v0.1.0, ...) is pushed. A
 # release holds one installer per system, with every program inside:
-#   retail-windows-x86_64.exe, retail-macos.dmg (Apple silicon and Intel),
-#   retail-linux-x86_64.deb, retail-linux-aarch64.deb, retail-linux-arm.deb,
+#   retail-setup-windows-x86_64.exe,
+#   retail-setup-macos.dmg (Apple silicon and Intel),
+#   retail-setup-linux-x86_64.deb, -aarch64.deb and -arm.deb,
 #   retail-android.apk
 # plus `VERSION` and `SHA256SUMS`. Daemons update themselves from these, and
-# servers take other systems' programs out of them for their client packages.
+# servers take other systems' programs out of them for their client packages;
+# for macOS from retail-setup-macos.package, the package inside the image.
+#
+# The programs in them are compressed, which versions before 1.3.2 cannot
+# read. Those update from the same installers uncompressed, under the names
+# they know: retail-windows-x86_64.exe, retail-macos.dmg, retail-linux-*.deb.
 name: release
 
 on:
@@ -155,22 +161,30 @@ jobs:
             [ -n "$app" ] || [ $v = linux-arm ] || { echo "no retail-app-$v"; exit 1; }
             python3 scripts/bundle.py "inst/retail-$v" "dist/retail-tray-$v" "retaild=dist/retaild-$v" "retail=dist/retail-$v" $app
             python3 scripts/bundle.py --deb "out/retail-$v.deb" "inst/retail-$v" "$arch" "$version"
-            dpkg-deb --info "out/retail-$v.deb" | sed -n '1,12p'
+            python3 scripts/bundle.py --packed "inst/setup-$v" "dist/retail-tray-$v" "retaild=dist/retaild-$v" "retail=dist/retail-$v" $app
+            python3 scripts/bundle.py --deb "out/retail-setup-$v.deb" "inst/setup-$v" "$arch" "$version"
+            dpkg-deb --info "out/retail-setup-$v.deb" | sed -n '1,12p'
           done
           v=windows-x86_64
-          python3 scripts/bundle.py "out/retail-$v.exe" "dist/retail-tray-$v.exe" \
-            "retaild.exe=dist/retaild-$v.exe" "retail.exe=dist/retail-$v.exe" "retail-app.exe=dist/retail-app-$v.exe" "wintun.dll=dist/wintun-$v.dll"
+          set -- "dist/retail-tray-$v.exe" "retaild.exe=dist/retaild-$v.exe" "retail.exe=dist/retail-$v.exe" \
+            "retail-app.exe=dist/retail-app-$v.exe" "wintun.dll=dist/wintun-$v.dll"
+          python3 scripts/bundle.py "out/retail-$v.exe" "$@"
+          python3 scripts/bundle.py --packed "out/retail-setup-$v.exe" "$@"
           ls -l out
-      - name: The daemon's reader finds the installer in the .deb
+      - name: The daemon's reader finds the programs in the installers
         run: |
           rustup show active-toolchain || rustup toolchain install
           RETAIL_BUNDLE_DEB="$PWD/out/retail-linux-x86_64.deb" cargo test --locked -p retail-proto bundle_py_deb -- --nocapture
+          for f in out/retail-setup-*; do
+            echo "$f"
+            RETAIL_BUNDLE_PACKED="$PWD/$f" cargo test --locked -p retail-proto bundle_py_packed -- --nocapture
+          done
       # As a user would: the package through apt (the daemon then runs from
       # systemd), and after removing it, the one-line script without apt
       - name: Try the Linux package and the install script
         run: |
           id
-          sudo apt-get install -y ./out/retail-linux-x86_64.deb
+          sudo apt-get install -y ./out/retail-setup-linux-x86_64.deb
           systemctl is-active retaild
           # In the app menu, with its icon
           test -f /usr/share/applications/retail.desktop
@@ -199,7 +213,7 @@ jobs:
           sudo apt-get remove -y retail
           if systemctl is-active --quiet retaild; then echo "still running after removal"; exit 1; fi
           test ! -e /usr/local/bin/retaild && test ! -e /usr/local/bin/retail-app
-          mkdir rel && cp out/retail-linux-x86_64.deb rel/ && (cd rel && sha256sum * > SHA256SUMS)
+          mkdir rel && cp out/retail-setup-linux-x86_64.deb rel/ && (cd rel && sha256sum * > SHA256SUMS)
           RETAIL_RELEASES="file://$PWD/rel" RETAIL_NO_APT=1 sh scripts/install.sh
           systemctl is-active retaild
           retail status
@@ -214,8 +228,9 @@ jobs:
           path: out/*
 
   # One macOS installer for both processors (universal programs): a disk
-  # image holding retail.app, with the installer also in front of the image's
-  # data for daemons and servers to read (scripts/bundle.py --dmg)
+  # image holding retail.app. Daemons and servers read the package on its own;
+  # those before 1.3.2 read it in front of the data of an image of their own
+  # (scripts/bundle.py --dmg)
   macos:
     needs: build
     # Apple silicon runners are often all taken, and the job is then cancelled
@@ -234,33 +249,40 @@ jobs:
       # its resources; signed ad hoc as a whole (no Developer ID yet)
       - name: Universal programs, the app and the disk image
         run: |
-          mkdir uni out image
+          mkdir uni out image setup
           for b in retail-tray retaild retail retail-app; do
             lipo -create "dist/$b-macos-aarch64" "dist/$b-macos-x86_64" -output "uni/$b"
             lipo -info "uni/$b"
           done
-          python3 scripts/bundle.py uni/installer uni/retail-tray retaild=uni/retaild retail=uni/retail retail-app=uni/retail-app
+          set -- uni/retail-tray retaild=uni/retaild retail=uni/retail retail-app=uni/retail-app
+          python3 scripts/bundle.py uni/installer "$@"
+          python3 scripts/bundle.py --packed out/retail-setup-macos.package "$@"
           chmod +x uni/retail-tray
           uni/retail-tray --write-icns uni/retail.icns
-          installer='image/Install retail.app'
-          python3 scripts/bundle.py --app "$installer" uni/installer uni/retail-tray uni/retail.icns
-          codesign --force --deep --sign - "$installer"
-          codesign --verify --deep --strict --verbose=2 "$installer"
+          for pair in image:uni/installer setup:out/retail-setup-macos.package; do
+            installer="${pair%%:*}/Install retail.app"
+            python3 scripts/bundle.py --app "$installer" "${pair#*:}" uni/retail-tray uni/retail.icns
+            codesign --force --deep --sign - "$installer"
+            codesign --verify --deep --strict --verbose=2 "$installer"
+          done
           python3 -m venv "$RUNNER_TEMP/py"
           "$RUNNER_TEMP/py/bin/pip" install --quiet dmgbuild==1.6.5 pillow==11.3.0
           "$RUNNER_TEMP/py/bin/python" scripts/dmg.py plain.dmg image
           python3 scripts/bundle.py --dmg out/retail-macos.dmg uni/installer plain.dmg
+          "$RUNNER_TEMP/py/bin/python" scripts/dmg.py out/retail-setup-macos.dmg setup
           ls -l out
       # macOS still opens the image with the installer in front, and the
-      # daemon's reader finds it there
-      - name: Check the disk image
+      # daemon's reader finds it there and in the package
+      - name: Check the disk images
         run: |
           hdiutil verify out/retail-macos.dmg
+          hdiutil verify out/retail-setup-macos.dmg
           rustup show active-toolchain || rustup toolchain install
           RETAIL_BUNDLE_DMG="$PWD/out/retail-macos.dmg" cargo test --locked -p retail-proto bundle_py_dmg -- --nocapture
+          RETAIL_BUNDLE_PACKED="$PWD/out/retail-setup-macos.package" cargo test --locked -p retail-proto bundle_py_packed -- --nocapture
       - name: Try the macOS installer
         run: |
-          hdiutil attach -nobrowse -readonly -mountpoint "$RUNNER_TEMP/vol" out/retail-macos.dmg
+          hdiutil attach -nobrowse -readonly -mountpoint "$RUNNER_TEMP/vol" out/retail-setup-macos.dmg
           test ! -e "$RUNNER_TEMP/vol/Applications"
           test -s "$RUNNER_TEMP/vol/.DS_Store"
           ls -a "$RUNNER_TEMP/vol" | grep -q "^.background"
@@ -301,7 +323,7 @@ jobs:
       # checked, mounted, installed with launchd
       - name: Try the install script
         run: |
-          mkdir rel && cp out/retail-macos.dmg rel/ && (cd rel && shasum -a 256 * > SHA256SUMS)
+          mkdir rel && cp out/retail-setup-macos.dmg rel/ && (cd rel && shasum -a 256 * > SHA256SUMS)
           RETAIL_RELEASES="file://$PWD/rel" sh scripts/install.sh
           grep -q '<string>/Library/retail/bin/retail-tray</string>' "$HOME/Library/LaunchAgents/dev.retail.tray.plist"
           sleep 2
@@ -381,7 +403,7 @@ jobs:
       - name: Try the Windows installer
         shell: pwsh
         run: |
-          $inst = "out\retail-windows-x86_64.exe"
+          $inst = "out\retail-setup-windows-x86_64.exe"
           # A windowed program: run it, take its output from a file. Only the
           # installer is waited for (Start-Process -Wait would also wait for
           # the daemon it leaves running), for at most two minutes.
@@ -419,7 +441,7 @@ jobs:
       - name: Install for real, host a network, update over it
         shell: pwsh
         run: |
-          $inst = "out\retail-windows-x86_64.exe"
+          $inst = "out\retail-setup-windows-x86_64.exe"
           function Run-Installer($out, [string[]]$params) {
             $p = Start-Process $inst -ArgumentList $params -PassThru -RedirectStandardOutput $out
             if (-not $p.WaitForExit(180000)) { Stop-Process -Id $p.Id -Force; throw "installer $params did not finish" }
@@ -490,8 +512,8 @@ jobs:
           New-Item -ItemType Directory -Force "$rel\latest", "$rel\v9.9.9", $ca | Out-Null
           Copy-Item $inst "$rel\v9.9.9\"
           [IO.File]::WriteAllText("$rel\latest\VERSION", '9.9.9')
-          $sum = (Get-FileHash "$rel\v9.9.9\retail-windows-x86_64.exe" -Algorithm SHA256).Hash.ToLower()
-          [IO.File]::WriteAllText("$rel\v9.9.9\SHA256SUMS", "$sum  retail-windows-x86_64.exe`n")
+          $sum = (Get-FileHash "$rel\v9.9.9\retail-setup-windows-x86_64.exe" -Algorithm SHA256).Hash.ToLower()
+          [IO.File]::WriteAllText("$rel\v9.9.9\SHA256SUMS", "$sum  retail-setup-windows-x86_64.exe`n")
           openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 -subj /CN=retail-test-ca -keyout "$ca\ca.key" -out "$ca\ca.crt" 2>$null
           openssl req -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -subj /CN=127.0.0.1 -keyout "$ca\rel.key" -out "$ca\rel.csr" 2>$null
           [IO.File]::WriteAllText("$ca\rel.ext", "subjectAltName=IP:127.0.0.1`nbasicConstraints=CA:FALSE`n")
@@ -661,7 +683,8 @@ jobs:
           echo "${GITHUB_REF_NAME#v}" > VERSION
           sha256sum * > SHA256SUMS
           cat SHA256SUMS
-          [ "$(ls | wc -l)" = 8 ] || { echo "expected 6 installers, VERSION and SHA256SUMS"; ls; exit 1; }
+          # Compressed: 5 and the macOS package; for older versions: 5; Android
+          [ "$(ls | wc -l)" = 14 ] || { echo "expected 12 installers, VERSION and SHA256SUMS"; ls; exit 1; }
       # The notes: docs/releases/<tag>.md where there is one (otherwise
       # GitHub's list of changes), and the checksums at the end. The release
       # keys come along to check the signature against.

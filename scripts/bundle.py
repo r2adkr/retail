@@ -5,7 +5,10 @@ It is a client package (crates/retail-proto/src/package.rs) without an
 invite: the tray app with the other programs appended, then the manifest.
 Run, it installs retail; joining a network comes after, from the tray app.
 
-  bundle.py OUT TRAY NAME=PATH...        the installer
+  bundle.py --packed OUT TRAY NAME=PATH...
+                                         the installer, its programs compressed
+  bundle.py OUT TRAY NAME=PATH...        the same uncompressed, which versions
+                                         before 1.3.2 need to update themselves
   bundle.py --app OUT.app INSTALLER TRAY [ICNS]
                                          macOS: retail.app, with the plain tray
                                          app as its program and the installer
@@ -19,7 +22,8 @@ Run, it installs retail; joining a network comes after, from the tray app.
                                          installed; its data is not compressed,
                                          so daemons and servers read it in place
 
-Layout: tray | payloads | manifest JSON | u64 LE manifest length | MAGIC.
+Layout: tray | payloads | manifest JSON | u64 LE manifest length | MAGIC
+(MAGIC_PACKED with compressed payloads).
 """
 
 import io
@@ -30,8 +34,10 @@ import struct
 import sys
 import tarfile
 import time
+import zlib
 
 MAGIC = b"RETAIL-PACKAGE-1"
+MAGIC_PACKED = b"RETAIL-PACKAGE-2"
 
 INFO_PLIST = """<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -45,7 +51,7 @@ INFO_PLIST = """<?xml version="1.0" encoding="UTF-8"?>
 """
 
 
-def bundle(out, tray, files):
+def bundle(out, tray, files, compress=False):
     with open(out, "wb") as o:
         with open(tray, "rb") as t:
             data = t.read()
@@ -55,14 +61,19 @@ def bundle(out, tray, files):
         for name, path in files:
             with open(path, "rb") as f:
                 data = f.read()
+            entry = {"name": name, "offset": offset}
+            if compress:
+                entry["size"] = len(data)
+                data = zlib.compress(data, 9)
+            entry["len"] = len(data)
             o.write(data)
-            packed.append({"name": name, "offset": offset, "len": len(data)})
+            packed.append(entry)
             offset += len(data)
         base_len = os.path.getsize(tray)
         manifest = json.dumps({"invite": "", "network": "", "files": packed, "base_len": base_len}, separators=(",", ":")).encode()
         o.write(manifest)
         o.write(struct.pack("<Q", len(manifest)))
-        o.write(MAGIC)
+        o.write(MAGIC_PACKED if compress else MAGIC)
     os.chmod(out, 0o755)
 
 
@@ -242,6 +253,9 @@ def main(argv):
     if len(argv) == 4 and argv[0] == "--dmg":
         dmg(argv[1], argv[2], argv[3])
         return
+    compress = argv[:1] == ["--packed"]
+    if compress:
+        argv = argv[1:]
     if len(argv) < 2 or argv[0].startswith("--"):
         sys.exit(__doc__)
     files = []
@@ -250,7 +264,7 @@ def main(argv):
         if not sep or not name or "/" in name or "\\" in name:
             sys.exit(f"expected NAME=PATH, got {a}")
         files.append((name, path))
-    bundle(argv[0], argv[1], files)
+    bundle(argv[0], argv[1], files, compress)
 
 
 if __name__ == "__main__":

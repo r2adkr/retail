@@ -1,7 +1,9 @@
 //! Official releases from GitHub Releases: a release holds one installer per
-//! system (`retail-windows-x86_64.exe`, `retail-linux-aarch64.deb`,
-//! `retail-macos.dmg`, ...) with every program inside, plus `VERSION` and
-//! `SHA256SUMS`. The installer is checked against the checksums and its
+//! system (`retail-setup-windows-x86_64.exe`, `retail-setup-linux-aarch64.deb`,
+//! `retail-setup-macos.package`, ...) with every program inside, compressed,
+//! plus `VERSION` and `SHA256SUMS`. Versions before 1.3.2 cannot read those and
+//! take the uncompressed ones beside them (`retail-windows-x86_64.exe`, ...).
+//! The installer is checked against the checksums and its
 //! programs taken out: by the updater for this device, and by a server for
 //! client packages of systems it has no programs for (kept in
 //! `<state>/clients/<os>-<arch>/` for the next downloads).
@@ -114,14 +116,30 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// The release's installer for `<os>-<arch>`. macOS has one for both
-/// processors, a disk image; Linux a Debian package per processor.
-pub fn installer_asset(variant: &str) -> String {
+/// The release's installers for `<os>-<arch>`, the preferred one first: the
+/// compressed one, then the one releases before 1.3.2 have. macOS has one for
+/// both processors, Linux a Debian package per processor.
+fn installer_assets(variant: &str) -> [String; 2] {
     match variant.split_once('-').map(|(os, _)| os) {
-        Some("windows") => format!("retail-{variant}.exe"),
-        Some("macos") => "retail-macos.dmg".to_string(),
-        _ => format!("retail-{variant}.deb"),
+        Some("windows") => [
+            format!("retail-setup-{variant}.exe"),
+            format!("retail-{variant}.exe"),
+        ],
+        // People open `retail-setup-macos.dmg`; its package on its own is
+        // what code can read
+        Some("macos") => ["retail-setup-macos.package", "retail-macos.dmg"].map(String::from),
+        _ => [
+            format!("retail-setup-{variant}.deb"),
+            format!("retail-{variant}.deb"),
+        ],
     }
+}
+
+/// The installer to take of those `sums` lists, and its hash
+fn installer_in(sums: &str, variant: &str) -> Option<(String, String)> {
+    installer_assets(variant)
+        .into_iter()
+        .find_map(|name| sum_of(sums, &name).map(|hash| (name, hash)))
 }
 
 /// Names the version of the programs in a client folder. No program or
@@ -236,7 +254,6 @@ pub async fn fetch_version_with(
     let _guard = LOCK.lock().await;
     let base = base().context("fetching official releases is turned off (RETAIL_RELEASES)")?;
     let release = format!("{base}/v{version}");
-    let name = installer_asset(variant);
     let trust = trust()?;
     tokio::time::timeout(TIMEOUT, async {
         let sums = get(&format!("{release}/SHA256SUMS"), None)
@@ -259,8 +276,8 @@ pub async fn fetch_version_with(
         };
         verify_sums(&trust, &sums, sig.as_deref(), version)?;
         let sums = String::from_utf8_lossy(&sums);
-        let want =
-            sum_of(&sums, &name).with_context(|| format!("release v{version} has no {name}"))?;
+        let (name, want) = installer_in(&sums, variant)
+            .with_context(|| format!("release v{version} has no installer for {variant}"))?;
         tokio::fs::create_dir_all(dir).await?;
         let download = dir.join(format!("{name}.download"));
         let got = get_with(&format!("{release}/{name}"), Some(&download), progress)
@@ -285,7 +302,7 @@ pub async fn fetch_version_with(
 }
 
 /// Writes `files` out of the installer at `path`: in front of a disk image
-/// (macOS), in a Debian package (Linux), or the file itself (Windows)
+/// (macOS before 1.3.2), in a Debian package (Linux), or the file itself
 fn unpack(path: &Path, dir: &Path, files: &[String]) -> Result<()> {
     use retail_proto::package::{
         DEB_INSTALLER, Window, deb_entry, dmg_prefix, extract, read_manifest,
@@ -468,13 +485,39 @@ mod tests {
 
     #[test]
     fn installer_names() {
-        assert_eq!(installer_asset("linux-x86_64"), "retail-linux-x86_64.deb");
-        assert_eq!(
-            installer_asset("windows-x86_64"),
-            "retail-windows-x86_64.exe"
+        let old =
+            "aa  retail-linux-x86_64.deb\nbb  retail-macos.dmg\ncc  retail-windows-x86_64.exe\n";
+        let new = format!(
+            "{old}dd  retail-setup-linux-x86_64.deb\nee  retail-setup-macos.dmg\n\
+             ff  retail-setup-macos.package\n00  retail-setup-windows-x86_64.exe\n"
         );
-        assert_eq!(installer_asset("macos-aarch64"), "retail-macos.dmg");
-        assert_eq!(installer_asset("macos-x86_64"), "retail-macos.dmg");
+        let pick = |sums: &str, v: &str| installer_in(sums, v).map(|(n, h)| format!("{h} {n}"));
+        for (variant, before, now) in [
+            (
+                "linux-x86_64",
+                "aa retail-linux-x86_64.deb",
+                "dd retail-setup-linux-x86_64.deb",
+            ),
+            (
+                "windows-x86_64",
+                "cc retail-windows-x86_64.exe",
+                "00 retail-setup-windows-x86_64.exe",
+            ),
+            (
+                "macos-aarch64",
+                "bb retail-macos.dmg",
+                "ff retail-setup-macos.package",
+            ),
+            (
+                "macos-x86_64",
+                "bb retail-macos.dmg",
+                "ff retail-setup-macos.package",
+            ),
+        ] {
+            assert_eq!(pick(old, variant).as_deref(), Some(before));
+            assert_eq!(pick(&new, variant).as_deref(), Some(now));
+        }
+        assert_eq!(pick(&new, "linux-riscv64"), None);
     }
 
     fn key_pair() -> (ring::signature::Ed25519KeyPair, [u8; 32]) {

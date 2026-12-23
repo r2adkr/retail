@@ -5,6 +5,11 @@
 //! Layout: `tray executable | file payloads | manifest JSON | u64 LE manifest
 //! length | MAGIC`. File offsets in the manifest count from the start.
 //!
+//! The payloads may be compressed (zlib; the tray executable never is, since
+//! the package starts as it). Such a package ends in `MAGIC_PACKED` instead,
+//! so programs from before 1.3.2, which know no compression, refuse it rather
+//! than install compressed files.
+//!
 //! Appending breaks code signatures, which retail does not have yet; signed
 //! releases will need the data placed where signatures allow it.
 //!
@@ -17,12 +22,14 @@
 //! mounting anything. For Linux it is a Debian package whose (uncompressed)
 //! data holds the installer at `DEB_INSTALLER` (see `deb_entry`).
 
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
 pub const MAGIC: &[u8; 16] = b"RETAIL-PACKAGE-1";
+/// Ends a package with compressed payloads
+pub static MAGIC_PACKED: [u8; 16] = *b"RETAIL-PACKAGE-2";
 const MAX_MANIFEST: u64 = 64 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -42,7 +49,77 @@ pub struct Manifest {
 pub struct PackedFile {
     pub name: String,
     pub offset: u64,
+    /// Bytes in the package
     pub len: u64,
+    /// The program's own length, when its bytes here are compressed (zlib)
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
+}
+
+impl PackedFile {
+    /// Writes the program out of the package in `r`, unpacked. Fails when it
+    /// is cut short or damaged.
+    pub fn copy_out<R: Read + Seek>(&self, r: &mut R, out: &mut impl Write) -> std::io::Result<()> {
+        r.seek(SeekFrom::Start(self.offset))?;
+        let part = r.take(self.len);
+        let (copied, size) = match self.size {
+            None => (std::io::copy(&mut { part }, out)?, self.len),
+            Some(size) => {
+                // One byte more than there should be, so that more is noticed;
+                // reading to the end also checks the checksum
+                let mut plain = flate2::read::ZlibDecoder::new(part).take(size.saturating_add(1));
+                (std::io::copy(&mut plain, out)?, size)
+            }
+        };
+        if copied != size {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                format!("{} is cut short or damaged", self.name),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Compresses a program for a package. Returns its own length.
+pub fn compress(from: &Path, to: &Path) -> std::io::Result<u64> {
+    let mut src = std::fs::File::open(from)?;
+    let out = std::io::BufWriter::new(std::fs::File::create(to)?);
+    let mut z = flate2::write::ZlibEncoder::new(out, flate2::Compression::default());
+    let size = std::io::copy(&mut src, &mut z)?;
+    z.finish()?.flush()?;
+    Ok(size)
+}
+
+/// Whether the tray app at `tray` can install a package with compressed
+/// payloads: one that can has `MAGIC_PACKED` in it. A server may have been
+/// given the programs of an older version.
+pub fn reads_packed(tray: &Path) -> std::io::Result<bool> {
+    let mut f = std::fs::File::open(tray)?;
+    let mut buf = Vec::new();
+    loop {
+        // The end of the last piece stays, for one that lies across two
+        let keep = buf.len().saturating_sub(MAGIC_PACKED.len() - 1);
+        buf.drain(..keep);
+        if (&mut f).take(256 * 1024).read_to_end(&mut buf)? == 0 {
+            return Ok(false);
+        }
+        if buf.windows(MAGIC_PACKED.len()).any(|w| w == MAGIC_PACKED) {
+            return Ok(true);
+        }
+    }
+}
+
+impl Manifest {
+    /// The tray app at the start, as one of the files
+    pub fn tray(&self) -> PackedFile {
+        PackedFile {
+            name: tray_name(self).to_string(),
+            offset: 0,
+            len: self.base_len,
+            size: None,
+        }
+    }
 }
 
 /// Bytes appended after the payloads
@@ -51,7 +128,8 @@ pub fn trailer(manifest: &Manifest) -> Vec<u8> {
     let mut out = json;
     let len = out.len() as u64;
     out.extend_from_slice(&len.to_le_bytes());
-    out.extend_from_slice(MAGIC);
+    let packed = manifest.files.iter().any(|f| f.size.is_some());
+    out.extend_from_slice(if packed { &MAGIC_PACKED } else { MAGIC });
     out
 }
 
@@ -67,7 +145,10 @@ pub fn read_manifest<R: std::io::Read + std::io::Seek>(file: &mut R) -> Option<M
     file.seek(SeekFrom::Start(total - tail_len)).ok()?;
     let mut tail = [0u8; 24];
     file.read_exact(&mut tail).ok()?;
-    if &tail[8..] != MAGIC {
+    // `black_box`: compared with the bytes in the program itself, where
+    // `reads_packed` looks for them, not with constants in the code
+    let packed = tail[8..] == *std::hint::black_box(&MAGIC_PACKED);
+    if !packed && &tail[8..] != MAGIC {
         return None;
     }
     let len = u64::from_le_bytes(tail[..8].try_into().ok()?);
@@ -244,10 +325,10 @@ pub fn extract<R: Read + Seek>(
     dir: &Path,
     want: impl Fn(&str) -> bool,
 ) -> std::io::Result<Vec<String>> {
-    let mut parts: Vec<(String, u64, u64)> = vec![(tray_name(m).to_string(), 0, m.base_len)];
-    parts.extend(m.files.iter().map(|f| (f.name.clone(), f.offset, f.len)));
+    let tray = m.tray();
     let mut written = Vec::new();
-    for (name, offset, len) in parts {
+    for part in std::iter::once(&tray).chain(&m.files) {
+        let name = part.name.clone();
         if !safe_name(&name) {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
@@ -257,16 +338,9 @@ pub fn extract<R: Read + Seek>(
         if !want(&name) {
             continue;
         }
-        r.seek(SeekFrom::Start(offset))?;
         let tmp = dir.join(format!("{name}.part"));
         let mut out = std::fs::File::create(&tmp)?;
-        let copied = std::io::copy(&mut r.by_ref().take(len), &mut out)?;
-        if copied != len {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                format!("{name} is cut short"),
-            ));
-        }
+        part.copy_out(r, &mut out)?;
         drop(out);
         #[cfg(unix)]
         {
@@ -303,6 +377,7 @@ mod tests {
                 name: name.into(),
                 offset: bytes.len() as u64,
                 len: data.len() as u64,
+                size: None,
             });
             bytes.extend_from_slice(data);
         }
@@ -337,6 +412,89 @@ mod tests {
         );
     }
 
+    /// Compressed programs come out as they went in; a damaged or cut one is
+    /// refused, and so is the whole package by programs that know only `MAGIC`
+    #[test]
+    fn compressed_payloads() {
+        let dir = std::env::temp_dir().join(format!("retail-packed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let daemon: Vec<u8> = (0..300_000u32)
+            .flat_map(|i| (i / 7).to_le_bytes())
+            .collect();
+        std::fs::write(dir.join("in"), &daemon).unwrap();
+        let size = compress(&dir.join("in"), &dir.join("z")).unwrap();
+        let z = std::fs::read(dir.join("z")).unwrap();
+        assert_eq!(size, daemon.len() as u64);
+        assert!(z.len() < daemon.len() / 2);
+        let make = |z: &[u8], size: u64| {
+            let mut pkg = b"TRAY".to_vec();
+            pkg.extend_from_slice(z);
+            pkg.extend_from_slice(&trailer(&Manifest {
+                invite: String::new(),
+                network: String::new(),
+                files: vec![PackedFile {
+                    name: "retaild".into(),
+                    offset: 4,
+                    len: z.len() as u64,
+                    size: Some(size),
+                }],
+                base_len: 4,
+            }));
+            std::io::Cursor::new(pkg)
+        };
+        let unpack = |mut pkg: std::io::Cursor<Vec<u8>>| {
+            let m = read_manifest(&mut pkg).unwrap();
+            extract(&mut pkg, &m, &dir, |_| true)
+        };
+        let pkg = make(&z, size);
+        assert!(!pkg.get_ref().ends_with(MAGIC));
+        assert_eq!(unpack(pkg).unwrap(), ["retail-tray", "retaild"]);
+        assert_eq!(std::fs::read(dir.join("retail-tray")).unwrap(), b"TRAY");
+        assert_eq!(std::fs::read(dir.join("retaild")).unwrap(), daemon);
+
+        assert!(unpack(make(&z[..z.len() / 2], size)).is_err(), "cut short");
+        assert!(unpack(make(&z, size - 1)).is_err(), "longer than it says");
+        assert!(unpack(make(&z, size + 1)).is_err(), "shorter than it says");
+        let mut bad = z.clone();
+        *bad.last_mut().unwrap() ^= 1;
+        assert!(unpack(make(&bad, size)).is_err(), "wrong checksum");
+        assert_eq!(std::fs::read(dir.join("retaild")).unwrap(), daemon);
+
+        // Found also where it lies across two pieces read
+        for at in [0, 256 * 1024 - 8, 600_000] {
+            let mut tray = vec![0u8; at];
+            tray.extend_from_slice(&MAGIC_PACKED);
+            tray.extend_from_slice(b"rest");
+            std::fs::write(dir.join("tray"), tray).unwrap();
+            assert!(reads_packed(&dir.join("tray")).unwrap(), "{at}");
+        }
+        std::fs::write(dir.join("tray"), [&[0u8; 300_000][..], MAGIC].concat()).unwrap();
+        assert!(!reads_packed(&dir.join("tray")).unwrap());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// An installer made by `scripts/bundle.py --packed` (given in
+    /// RETAIL_BUNDLE_PACKED, as the release workflow does) unpacks, and its
+    /// tray app is one that can unpack it
+    #[test]
+    fn bundle_py_packed() {
+        let Some(path) = std::env::var_os("RETAIL_BUNDLE_PACKED") else {
+            return;
+        };
+        let mut f = std::fs::File::open(path).unwrap();
+        let (start, len) = deb_entry(&mut f, DEB_INSTALLER)
+            .unwrap_or_else(|| (0, f.metadata().map(|m| m.len()).unwrap()));
+        let mut w = Window::new(f, start, len);
+        let m = read_manifest(&mut w).expect("it is a package");
+        assert!(m.files.iter().all(|f| f.size.is_some()), "{m:?}");
+        let dir = std::env::temp_dir().join(format!("retail-py-packed-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let written = extract(&mut w, &m, &dir, |_| true).unwrap();
+        assert_eq!(written.len(), m.files.len() + 1);
+        assert!(reads_packed(&dir.join(tray_name(&m))).unwrap());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// A package in front of a disk image, as macOS gets it: found through
     /// the image's own record, read through a window, its programs written out
     #[test]
@@ -347,11 +505,13 @@ mod tests {
                 name: "retaild".into(),
                 offset: 4,
                 len: 6,
+                size: None,
             },
             PackedFile {
                 name: "retail".into(),
                 offset: 10,
                 len: 3,
+                size: None,
             },
         ];
         pkg.extend_from_slice(b"daemoncli");

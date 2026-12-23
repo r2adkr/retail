@@ -32,12 +32,14 @@ Download the installer for your system from [Releases](https://github.com/r2adkr
 
 | System | Installer |
 |---|---|
-| Windows | `retail-windows-x86_64.exe` |
-| macOS (Apple silicon and Intel) | Open `retail-macos.dmg`, then open **Install retail** |
-| Ubuntu, Debian (PC) | `retail-linux-x86_64.deb` |
-| Ubuntu, Debian on 64-bit ARM (Raspberry Pi 3/4/5) | `retail-linux-aarch64.deb` |
-| 32-bit ARM (Raspberry Pi OS 32-bit) | `retail-linux-arm.deb` |
+| Windows | `retail-setup-windows-x86_64.exe` |
+| macOS (Apple silicon and Intel) | Open `retail-setup-macos.dmg`, then open **Install retail** |
+| Ubuntu, Debian (PC) | `retail-setup-linux-x86_64.deb` |
+| Ubuntu, Debian on 64-bit ARM (Raspberry Pi 3/4/5) | `retail-setup-linux-aarch64.deb` |
+| 32-bit ARM (Raspberry Pi OS 32-bit) | `retail-setup-linux-arm.deb` |
 | Android 10 or later | `retail-android.apk` |
+
+The larger files without `setup` in their names hold the same programs uncompressed. Versions before 1.3.2 update themselves from those; you don't need them.
 
 **Windows and macOS**: run it (on macOS, drag retail onto Applications in the disk image and open it there, or open it right in the image). A short setup in retail's own look installs everything (Windows asks for administrator rights as it opens, macOS for your password) and offers to join a network with an invite code, or skip and join later from the tray icon. It ends by showing where retail's icon lives. retail then appears with your other apps (the Start menu, Applications, the app menu on Linux): opening it shows retail's main window with your devices, while a click on its icon shows the small popup. On Windows, Settings → Installed apps removes it. The installers are not code-signed yet, so Windows asks to confirm (**More info → Run anyway**) and macOS wants **right-click → Open** the first time.
 

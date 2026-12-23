@@ -3,7 +3,8 @@
 and Pillow (release.yml installs them).
 
   dmg.py OUT.dmg FOLDER   FOLDER holds Install retail.app; the result is plain
-                          (bundle.py --dmg puts the installer in front)
+                          (bundle.py --dmg puts the installer in front
+                          for versions before 1.3.2)
 """
 
 import os
