@@ -168,6 +168,32 @@ def website():
     return True
 
 
+def way_out():
+    """The interface a program on the phone, not the app, gets to the internet
+    by"""
+    said = shell("ip route get 1.1.1.1 uid 2000 2>&1", check=False)
+    found = re.search(r" dev (\S+)", said)
+    return found and found.group(1)
+
+
+def leave_wifi():
+    """Whether the phone has a network left with Wi-Fi off. The emulator's
+    mobile one sometimes does not come up."""
+    before = way_out()
+    shell("svc wifi disable")
+    for _ in range(3):
+        end = time.time() + 20
+        while time.time() < end:
+            now = way_out()
+            if now and now != before:
+                print(f"from {before} to {now}")
+                return True
+            time.sleep(1)
+        print(f"from {before} to {way_out()}: turning mobile data off and on")
+        shell("svc data disable; sleep 2; svc data enable", check=False)
+    return way_out() is not None
+
+
 def main():
     step("a network on this computer")
     log = open(f"{out}/retaild.log", "w")
@@ -307,8 +333,13 @@ def main():
     both_ways(me, ip)
 
     step("another network")
-    shell("svc wifi disable")
-    both_ways(me, ip)
+    if leave_wifi():
+        both_ways(me, ip)
+    else:
+        # Nothing the app could use, so nothing to learn about it here; that
+        # it comes back is still tested
+        print("NOT TESTED: the emulator has no mobile network")
+        print(shell("dumpsys connectivity | grep -m 20 NetworkAgentInfo", check=False))
     shell("svc wifi enable")
     time.sleep(5)
     both_ways(me, ip)
