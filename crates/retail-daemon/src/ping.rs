@@ -137,6 +137,13 @@ impl Log {
         self.push(ms);
     }
 
+    /// The peer was away: what was measured before is no longer of use
+    pub fn forget(&mut self) {
+        self.sent = None;
+        self.last = None;
+        self.history.clear();
+    }
+
     fn push(&mut self, sample: u16) {
         if self.history.len() == HISTORY {
             self.history.pop_front();

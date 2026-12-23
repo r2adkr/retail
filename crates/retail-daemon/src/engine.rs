@@ -1552,6 +1552,9 @@ impl Engine {
                         let mut info = p.info.lock().unwrap();
                         let changed =
                             info.candidates != candidates || (node.online && !info.online);
+                        if node.online && !info.online && info.direct_ok().is_none() {
+                            info.ping.forget();
+                        }
                         info.hostname = display_safe(&node.hostname);
                         info.dns_name = display_safe(&node.dns_name);
                         info.ip = node.ip;
@@ -3641,13 +3644,22 @@ impl Engine {
             .map(|p| {
                 let (handshake, tx, rx, _, _) = p.tunn.lock().unwrap().stats();
                 let info = p.info.lock().unwrap();
-                let (rtt_ms, rtt_history) = info.ping.snapshot();
-                let path = match (info.direct_ok(), info.uses_relay()) {
+                // The server cannot pass anything on to a device that is
+                // offline; only another device still might
+                let relayed = info.uses_relay() && (info.online || info.via_fresh().is_some());
+                // Switched off: its last minute says nothing about now
+                let (rtt_ms, rtt_history) = if info.online || relayed || info.direct_ok().is_some()
+                {
+                    info.ping.snapshot()
+                } else {
+                    (None, Vec::new())
+                };
+                let path = match (info.direct_ok(), relayed) {
                     (Some(ep), _) => Some(format!("direct {ep}")),
                     (None, true) => Some("relay".to_string()),
                     (None, false) => None,
                 };
-                let relay_via = match (info.direct_ok(), info.uses_relay(), info.via_fresh()) {
+                let relay_via = match (info.direct_ok(), relayed, info.via_fresh()) {
                     (None, true, Some((key, _))) if key != p.key => names.get(&key).cloned(),
                     _ => None,
                 };

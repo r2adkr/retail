@@ -1533,6 +1533,7 @@ fn print_status(st: &StatusResponse) {
         let path = match (&p.path, p.endpoint) {
             (Some(path), _) => path.clone(),
             (None, Some(ep)) => format!("direct {ep}"),
+            (None, None) if !p.online => "-".into(),
             (None, None) if p.candidates.is_empty() => "no endpoints".into(),
             (None, None) => "connecting".into(),
         };

@@ -279,6 +279,49 @@ async fn a_greeting_brings_a_new_session() {
     });
 }
 
+/// A device switched off while data went to it is offline, with nothing left
+/// of its last minute, rather than "Relay" with that minute's jitter
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_device_switched_off_shows_as_offline() {
+    let (a, b) = pair();
+    let seen = |a: &Side| {
+        let p = a.engine.peer_status().remove(0);
+        (p.online, p.path, p.rtt_ms, p.rtt_history.len())
+    };
+    tokio::task::block_in_place(|| {
+        let until = Instant::now() + Duration::from_secs(5);
+        let mut n = 0;
+        while Instant::now() < until && seen(&a).3 == 0 {
+            n += 1;
+            a.app.send(&packet(1, 2, n, 1000)).unwrap();
+            wait_for(&b.app, n, Duration::from_millis(100));
+        }
+    });
+    let on = seen(&a);
+    assert!(on.0 && on.1.is_some_and(|p| p.starts_with("direct")));
+    assert!(on.3 > 0, "no round trips measured");
+
+    let mut off = b.node(2);
+    drop(b);
+    // Still sending when it goes
+    tokio::task::block_in_place(|| {
+        for n in 0..50 {
+            let _ = a.app.send(&packet(1, 2, 1000 + n, 1000));
+            std::thread::sleep(Duration::from_millis(100));
+        }
+    });
+    off.online = false;
+    a.meet(a.node(1), off.clone());
+    assert_eq!(seen(&a), (false, None, None, 0));
+
+    // Back on: what was measured before does not count
+    off.online = true;
+    a.meet(a.node(1), off);
+    let back = seen(&a);
+    assert!(back.0);
+    assert_eq!((back.2, back.3), (None, 0));
+}
+
 /// After sleep the control connection is kept if the server answers and
 /// replaced within seconds if not
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
