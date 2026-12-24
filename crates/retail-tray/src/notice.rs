@@ -665,12 +665,9 @@ mod tests {
             let n = Notice::new("ssh-request-1".into(), body, false);
             let said = tr("It is not one of your own devices.");
             assert_eq!(n.text().ends_with(said), guest);
-            assert!(
-                n.lines(&fonts)
-                    .last()
-                    .unwrap()
-                    .ends_with(&n.text()[n.text().len() - 6..])
-            );
+            // All of it, wherever this system's font breaks the lines
+            let whole = |t: &str| t.replace(' ', "");
+            assert_eq!(whole(&n.lines(&fonts).concat()), whole(&n.text()));
         };
         for (renamed, guest) in [(false, false), (false, true), (true, false), (true, true)] {
             last(renamed, guest);
