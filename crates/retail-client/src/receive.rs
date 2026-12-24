@@ -179,8 +179,9 @@ fn mark(file: &Path) -> std::io::Result<()> {
     std::fs::write(stream, "[ZoneTransfer]\r\nZoneId=3\r\n")
 }
 
-/// Linux has no such mark, and what arrives may not be run there
-#[cfg(target_os = "linux")]
+/// Linux has no such mark, and what arrives may not be run there; Android's
+/// app receives files its own way
+#[cfg(not(any(target_os = "macos", windows)))]
 fn mark(_: &Path) -> std::io::Result<()> {
     Ok(())
 }

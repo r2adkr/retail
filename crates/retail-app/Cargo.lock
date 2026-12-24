@@ -5465,6 +5465,7 @@ version = "1.4.0"
 dependencies = [
  "flate2",
  "libc",
+ "objc2-foundation 0.3.2",
  "retail-proto",
  "serde",
  "serde_json",

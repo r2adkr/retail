@@ -2,14 +2,13 @@
 //! server: names, what being in one allows, and what to mind before putting a
 //! device in one.
 
-use std::net::SocketAddr;
 use std::time::Duration;
 
 use retail_proto::api::{GroupsRequest, ServerNode, ServerStatus};
 use retail_proto::group::{GUESTS, Group, MINE, Reach, merged_ids};
 
 use crate::i18n::{tr, trf};
-use crate::local::call;
+use crate::manage::At;
 
 pub fn name(g: &Group) -> String {
     match g.id {
@@ -235,35 +234,26 @@ fn merged(opened: &Group, mine: &Group, now: &Group) -> Group {
 
 const WAIT: Duration = Duration::from_secs(15);
 
-fn send(
-    addr: SocketAddr,
-    path: &str,
-    body: &impl serde::Serialize,
-) -> Result<ServerStatus, String> {
-    let body = serde_json::to_string(body).map_err(|e| e.to_string())?;
-    call(addr, "POST", path, Some(&body), WAIT)
-}
-
 /// Saves what an editor made of the group it `opened`, which another window
 /// or device may have changed since. A new one has the id 0.
-pub fn save(addr: SocketAddr, opened: &Group, mine: &Group) -> Result<ServerStatus, String> {
+pub fn save(at: At, opened: &Group, mine: &Group) -> Result<ServerStatus, String> {
     if mine.id == 0 {
-        return send(addr, "/server/groups", mine);
+        return at.change("/server/groups", mine, WAIT);
     }
-    let s: ServerStatus = call(addr, "GET", "/server", None, WAIT)?;
+    let s = at.status()?;
     let now = s.groups.iter().find(|g| g.id == mine.id);
     let now = now.ok_or_else(|| tr("It was deleted in the meantime.").to_string())?;
-    send(addr, "/server/groups", &merged(opened, mine, now))
+    at.change("/server/groups", &merged(opened, mine, now), WAIT)
 }
 
 /// Saves a choice of groups that was `opened` when it was shown
 pub fn save_choice(
-    addr: SocketAddr,
+    at: At,
     whose: Whose,
     opened: &[i64],
     mine: &[i64],
 ) -> Result<ServerStatus, String> {
-    let s: ServerStatus = call(addr, "GET", "/server", None, WAIT)?;
+    let s = at.status()?;
     let now =
         (whose.groups(&s)).ok_or_else(|| tr("It was deleted in the meantime.").to_string())?;
     let groups = merged_ids(opened, mine, now);
@@ -271,7 +261,7 @@ pub fn save_choice(
         Whose::Node(id) => format!("/server/nodes/{id}/groups"),
         Whose::Invite(id) => format!("/server/invites/{id}/groups"),
     };
-    send(addr, &path, &GroupsRequest { groups })
+    at.change(&path, &GroupsRequest { groups }, WAIT)
 }
 
 /// The invite that keeps a group from being deleted, as devices joining with

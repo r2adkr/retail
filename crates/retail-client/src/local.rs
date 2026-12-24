@@ -124,26 +124,48 @@ pub fn call<T: serde::de::DeserializeOwned>(
 }
 
 pub fn request<T: serde::de::DeserializeOwned>(
-    mut s: Box<dyn Stream>,
+    s: Box<dyn Stream>,
     method: &str,
     path: &str,
     body: Option<&str>,
 ) -> Result<T, String> {
-    let body = body.unwrap_or("");
+    request_bytes(s, method, path, body.unwrap_or("").as_bytes())
+}
+
+/// The same with any body
+pub fn request_bytes<T: serde::de::DeserializeOwned>(
+    mut s: Box<dyn Stream>,
+    method: &str,
+    path: &str,
+    body: &[u8],
+) -> Result<T, String> {
+    say(&mut s, method, path, body)?;
+    answer(s)
+}
+
+/// Says a request to the daemon, whose answer is left to read
+pub fn say(s: &mut dyn Write, method: &str, path: &str, body: &[u8]) -> Result<(), String> {
     // Read each time because the daemon writes a new token whenever it starts
     let token = (method != "GET")
         .then(retail_proto::local::read_token)
         .flatten()
         .map(|t| format!("X-Retail-Token: {t}\r\n"))
         .unwrap_or_default();
-    let req = format!(
+    let head = format!(
         "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Retail-Local: 1\r\n{token}Connection: close\r\n\
-         Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+         Content-Type: application/json\r\nContent-Length: {}\r\n\r\n",
         body.len()
     );
-    s.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
+    s.write_all(head.as_bytes())
+        .and_then(|()| s.write_all(body))
+        .map_err(|e| e.to_string())
+}
+
+/// A whole answer to a request
+pub fn answer<T: serde::de::DeserializeOwned>(s: Box<dyn Stream>) -> Result<T, String> {
     let mut raw = Vec::new();
-    s.take(1 << 20)
+    // Backups are the largest
+    s.take(64 << 20)
         .read_to_end(&mut raw)
         .map_err(|e| e.to_string())?;
     let split = raw

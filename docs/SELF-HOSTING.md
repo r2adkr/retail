@@ -37,6 +37,7 @@ Other devices join with `retail up --invite retail1.…`.
 - **Where it opens**: only on the server PC, and on devices given **Allow managing from this device** in the ⋯ menu of the device list (while connected to retail, at `http://<the server's VPN address>:41180`). It is never open to the internet. One of the device's groups must let it connect to the server PC.
   - On the server PC you get in with a sign-in link that works once, within 2 minutes (other programs on the same PC cannot get in without one).
   - Allowed devices need no sign-in, since retail (WireGuard) vouches for their address.
+  - They can also manage the network in the main app: **Manage server** there shows it. A device that hosts a network of its own chooses between the two at the top left.
   - A server-only VPS (`--no-join`) is not a member of the network, so its page opens only on the VPS itself. Use SSH port forwarding to see it from elsewhere (`ssh -L 41180:127.0.0.1:41180 vps`).
 - **Create invite**: one dialog for both kinds, **Multi-device** (a named, reusable invite) and **One-time** (24 hours, one device). Choose at least one group for the devices that join; none is chosen beforehand. All invites show in one list; a one-time invite's code is shown only when it is created.
 - **Multi-device invites**: keep as many named, reusable invites as you like, such as "Family" and "Work". Expire one at any time; **New code** voids only that invite's old code (and the installers that carry it). Devices that already joined stay. An invite is for 100 devices at most, and a new code keeps counting them: remove some, or make an invite with another name. CLI: `retail server invite --name Family --group <group> [--hours N]`, `retail server code <id>`, `retail server revoke <id>`.
@@ -52,7 +53,7 @@ Other devices join with `retail up --invite retail1.…`.
 
 ### VPN address range
 
-Open **Manage on the web → Connection → VPN address range** to use the default `100.64.0.0/10` or a private IPv4 range such as `10.87.0.0/24`. Choose a range that does not overlap a local network, advertised subnet, or another VPN used by participating devices.
+Open **Connection → VPN address range** in the main app or on the web admin page (or use `retail server range`) to use the default `100.64.0.0/10` or a private IPv4 range such as `10.87.0.0/24`. Choose a range that does not overlap a local network, advertised subnet, or another VPN used by participating devices.
 
 Update every device before changing an existing network. Updated devices reconnect with the selected range and keep their registrations, names, and invites. Update bookmarks and access rules outside retail that use the old IP addresses. If the web settings were open over the mesh, use the server device to reopen them during the change.
 
@@ -135,7 +136,7 @@ retail then runs Cloudflare's `cloudflared` beside the server, which opens a fre
 
 At a home behind carrier-grade NAT (the provider shares one public address among customers), opening router ports does not let anyone in from outside; the server window and web admin page say so. A **helper node** that other networks can reach solves this. It only passes connections through to the server: it cannot read them and stores no network data.
 
-- **A member device**: if a device already in the network can be reached from the internet (one with a public address, or behind a router that opens ports automatically), open the web admin page, then that device's ⋯ menu → **Use as helper node** (or `retail server helper-device <device>`). The server asks the device over its control connection; the device listens, opens its router's ports, and sends back its helper code. Invite codes made afterwards lead with its address. It stops when you turn it off or the device goes offline.
+- **A member device**: if a device already in the network can be reached from the internet (one with a public address, or behind a router that opens ports automatically), open the device list in the main app or on the web admin page, then that device's ⋯ menu → **Use as helper node** (or `retail server helper-device <device>`). The server asks the device over its control connection; the device listens, opens its router's ports, and sends back its helper code. Invite codes made afterwards lead with its address. It stops when you turn it off or the device goes offline.
 - **A VPS** (below), when no member can be reached.
 - **IPv6**: if the server has a global IPv6 address, invites carry it ahead of the local addresses, so devices with IPv6 often connect directly. The router must let inbound IPv6 through to the server.
 
@@ -204,7 +205,7 @@ retail server groups device pc-kim                        # what it may do, and 
 
 ### Access rules
 
-Access rules narrow what groups allow, by device, tag or port; they never add to it. Without rules, groups alone decide. To add some, tag devices (web admin page, ⋯ → **Edit tags…**, or `retail server tag <device> <tags>`), then **Turn on access rules** under **Security** on the web admin page (or `retail server acl allow --from … --to … [--ports …]`). A rule lets its sources start traffic to its destinations, optionally only to some ports (`tcp:443`, `udp:5000-5100`, `icmp`), where a group allows the connection too. Sending files needs `tcp:41618`, asking for a terminal `tcp:41619`. Replies always return. Devices that may not connect to each other in either direction are hidden from each other. **Turn on access rules** starts with one rule for everyone, so nothing breaks until you change it; `acl allow` starts with the rule you give, and nothing else gets through.
+Access rules narrow what groups allow, by device, tag or port; they never add to it. Without rules, groups alone decide. To add some, tag devices (⋯ → **Edit tags…** in the main app or on the web admin page, or `retail server tag <device> <tags>`), then **Turn on access rules** under **Security** there (or `retail server acl allow --from … --to … [--ports …]`). A rule lets its sources start traffic to its destinations, optionally only to some ports (`tcp:443`, `udp:5000-5100`, `icmp`), where a group allows the connection too. Sending files needs `tcp:41618`, asking for a terminal `tcp:41619`. Replies always return. Devices that may not connect to each other in either direction are hidden from each other. **Turn on access rules** starts with one rule for everyone, so nothing breaks until you change it; `acl allow` starts with the rule you give, and nothing else gets through.
 
 ```sh
 retail server tag nas server
@@ -263,7 +264,7 @@ A device can route its LAN for the others, so printers, NAS boxes and other thin
 retail set --advertise-routes 192.168.1.0/24      # several: 192.168.1.0/24,10.0.0.0/24; none stops
 ```
 
-Nothing changes until the server's administrator approves it, since a route sends other devices' traffic through that device: in the web admin page the device shows the networks it offers, and ⋯ → **Approve routes** turns them on (or `retail server routes <device>`; `--off` stops them). Then the other devices send traffic for those networks through it. The router masquerades it, so hosts on the LAN need no route back.
+Nothing changes until the server's administrator approves it, since a route sends other devices' traffic through that device: in the main app and on the web admin page the device shows the networks it offers, and ⋯ → **Approve routes** turns them on (or `retail server routes <device>`; `--off` stops them). Then the other devices send traffic for those networks through it. The router masquerades it, so hosts on the LAN need no route back.
 
 - A device on the routed LAN itself keeps using its own LAN directly.
 - Groups and access rules: a device reaches routed networks only if it may connect to the router device, on all ports.
@@ -304,7 +305,7 @@ The QR code is shown once and holds the phone's key: use it for one phone and ke
 
 ## Backups and moving the server
 
-A backup holds everything the server has: devices, invites, groups, access rules, settings, and the certificate and REALITY keys that devices trust. Make one in the web admin page (under **Backup**, on the server's own device only) or with:
+A backup holds everything the server has: devices, invites, groups, access rules, settings, and the certificate and REALITY keys that devices trust. Make one in the main app or on the web admin page (under **Backup**, on the server's own device only) or with:
 
 ```sh
 retail server backup retail-server.retail-backup
@@ -319,7 +320,7 @@ retail server restore retail-server.retail-backup
 retail server start
 ```
 
-In the web admin page: **Restore from a backup…** while the server is off (the tray's server window opens it). The data the device had is kept in `server.bak` next to it.
+In the main app (**Manage server**) or on the web admin page: **Restore from a backup…** while the server is off. The data the device had is kept in `server.bak` next to it.
 
 - Devices keep their addresses, names, groups and rules. If the server's address stayed the same (same router, or a domain name pointed at the new machine), they reconnect on their own.
 - If the address changed, give each device a new invite from the restored server. Since it has the same key, the device recognises it as the same network: it keeps its address and name instead of joining as a new device.

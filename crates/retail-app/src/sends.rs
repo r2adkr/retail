@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use gpui::{App, AppContext, Context, Entity, Global};
+use retail_client::manage::At;
 use retail_client::send::{self, Step};
 use retail_client::server;
 
@@ -63,7 +64,7 @@ impl Sends {
     }
 
     /// Saves the installer of invite `id` for one system to Downloads
-    pub fn save(&mut self, id: i64, variant: &'static str, cx: &mut Context<Self>) {
+    pub fn save(&mut self, at: At, id: i64, variant: &'static str, cx: &mut Context<Self>) {
         if matches!(self.installer, Some(Installer::Saving)) {
             return;
         }
@@ -72,9 +73,7 @@ impl Sends {
         cx.spawn(async move |this, cx| {
             let saved = cx
                 .background_executor()
-                .spawn(async move {
-                    server::package(crate::view::api(), id, variant, &server::downloads_dir())
-                })
+                .spawn(async move { at.package(id, variant, &server::downloads_dir()) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.installer = Some(match saved {

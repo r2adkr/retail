@@ -3726,6 +3726,7 @@ dependencies = [
  "futures-util",
  "qrcode",
  "rand 0.8.8",
+ "retail-client",
  "retail-proto",
  "serde",
  "serde_json",

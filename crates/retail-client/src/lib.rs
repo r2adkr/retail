@@ -6,6 +6,7 @@ pub mod config;
 pub mod groups;
 pub mod i18n;
 pub mod local;
+pub mod manage;
 #[cfg(any(not(target_os = "macos"), test))]
 mod pack;
 #[cfg(not(target_os = "macos"))]

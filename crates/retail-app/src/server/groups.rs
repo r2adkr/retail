@@ -18,7 +18,7 @@ use retail_proto::api::ServerStatus;
 use retail_proto::group::{self, Group, MINE, Reach};
 
 use super::{Editing, MENU, Said, Server, Step, cell, item, notice, row, table, title, two_lines};
-use crate::view::{Colors, api};
+use crate::view::Colors;
 
 /// Widths of the columns beside the group's name and what it reaches
 const FILES: f32 = 52.;
@@ -151,10 +151,8 @@ impl Server {
             && let Some((whose, opened)) = self.regrouping.clone()
         {
             let mine = self.chosen.clone();
-            self.save(
-                move || groups::save_choice(api(), whose, &opened, &mine),
-                cx,
-            );
+            let at = self.at();
+            self.save(move || groups::save_choice(at, whose, &opened, &mine), cx);
         }
     }
 
@@ -191,8 +189,8 @@ impl Server {
         if let Some((mine, None)) = self.edited(cx)
             && let Some(Editing { opened, .. }) = &self.editing
         {
-            let opened = opened.clone();
-            self.save(move || groups::save(api(), &opened, &mine), cx);
+            let (at, opened) = (self.at(), opened.clone());
+            self.save(move || groups::save(at, &opened, &mine), cx);
         }
     }
 

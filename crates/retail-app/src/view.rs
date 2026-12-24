@@ -1927,7 +1927,7 @@ mod tests {
         let menu = cx.debug_bounds("node-3").unwrap().center();
         cx.simulate_click(menu, Default::default());
         cx.run_until_parked();
-        cx.simulate_keystrokes("down down enter");
+        cx.simulate_keystrokes("down down down down down enter");
         cx.run_until_parked();
         for (armed, asked) in [(true, false), (false, true)] {
             if asked {
@@ -2103,6 +2103,122 @@ mod tests {
         assert!(cx.debug_bounds("networks").is_some());
         click(cx, "reach-node-3");
         assert!(cx.debug_bounds("networks").is_none());
+    }
+
+    #[gpui::test]
+    fn rules_are_turned_off_only_after_a_word(cx: &mut TestAppContext) {
+        let mut status = hosted();
+        let (main, server, cx) = hosting(status.clone(), cx);
+        click(cx, "Security");
+        asked(&main, cx);
+        click(cx, "rules-on");
+        assert!(asked(&main, cx));
+        let all = serde_json::json!({"rules": [{"from": ["*"], "to": ["tag:home"]}]});
+        status.acl = serde_json::from_value(all).unwrap();
+        let answer = |cx: &mut VisualTestContext| {
+            server.update(cx, |s, cx| s.answer(status.clone(), cx));
+            cx.run_until_parked();
+        };
+        answer(cx);
+        click(cx, "rules-off");
+        assert!(!asked(&main, cx) && cx.debug_bounds("form").is_some());
+        click(cx, "submit");
+        assert!(asked(&main, cx));
+        answer(cx);
+        click(cx, "add-rule");
+        click(cx, "submit");
+        assert!(asked(&main, cx));
+        answer(cx);
+        click(cx, "rule-0");
+        assert!(asked(&main, cx));
+    }
+
+    #[gpui::test]
+    fn a_backup_needs_the_same_long_passphrase_twice(cx: &mut TestAppContext) {
+        let (main, _, cx) = hosting(hosted(), cx);
+        click(cx, "Backup");
+        click(cx, "make-backup");
+        asked(&main, cx);
+        for (typed, asks) in [("short", false), ("passphrase", false), ("again", true)] {
+            if asks {
+                cx.simulate_keystrokes("tab");
+                cx.simulate_input("shortpassphrase");
+            } else {
+                cx.simulate_input(typed);
+            }
+            cx.run_until_parked();
+            click(cx, "submit");
+            assert_eq!(asked(&main, cx), asks, "{typed}");
+        }
+    }
+
+    #[gpui::test]
+    fn a_backup_is_restored_while_no_server_runs(cx: &mut TestAppContext) {
+        let (_, server, cx) = hosting(Default::default(), cx);
+        click(cx, "restore");
+        assert!(cx.debug_bounds("form").is_some());
+        // Asking how the server is does not close it
+        server.update(cx, |s, cx| s.answer(Default::default(), cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("form").is_some());
+    }
+
+    /// The web admin page of another device
+    fn host(status: retail_proto::api::ServerStatus) -> std::net::SocketAddrV4 {
+        use std::io::{BufRead, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let std::net::SocketAddr::V4(at) = l.local_addr().unwrap() else {
+            unreachable!()
+        };
+        let body = serde_json::json!({"server": status, "admins": [3], "clients": []});
+        std::thread::spawn(move || {
+            for mut s in l.incoming().flatten() {
+                let read = std::io::BufReader::new(s.try_clone().unwrap());
+                let _ = read
+                    .lines()
+                    .take_while(|l| l.as_ref().is_ok_and(|l| !l.is_empty()))
+                    .count();
+                let _ = write!(s, "HTTP/1.0 200 OK\r\n\r\n{body}");
+            }
+        });
+        at
+    }
+
+    #[gpui::test]
+    fn the_network_of_another_device_is_managed_from_here(cx: &mut TestAppContext) {
+        let (main, server, cx) = hosting(Default::default(), cx);
+        assert!(cx.debug_bounds("which").is_none());
+        let mut status = devices();
+        status.manage = Some(host(hosted()));
+        let heard = |cx: &mut VisualTestContext, s: &StatusResponse| {
+            main.update(cx, |m, cx| m.on_status(Ok(s.clone()), cx));
+            cx.run_until_parked();
+        };
+        // None is hosted here, so it is shown at once
+        heard(cx, &status);
+        assert!(cx.debug_bounds("node-3").is_some());
+        assert!(cx.debug_bounds("which").is_some());
+        // What only the device itself can do is left out
+        assert!(cx.debug_bounds("Backup").is_none());
+        click(cx, "Connection");
+        assert!(cx.debug_bounds("range").is_some() && cx.debug_bounds("stop").is_none());
+        // The user can look at this device's, and it stays
+        server.update(cx, |s, cx| s.go(false, cx));
+        server.update(cx, |s, cx| s.answer(Default::default(), cx));
+        heard(cx, &status);
+        assert!(cx.debug_bounds("range").is_none());
+        // Not allowed any more
+        server.update(cx, |s, cx| s.go(true, cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("node-3").is_some());
+        // An answer or two that get lost change nothing
+        let lost = Err::<retail_proto::api::ServerStatus, _>(String::new());
+        let at = retail_client::manage::At::There(status.manage.unwrap());
+        let missed = [(); 3].map(|()| server.update(cx, |s, _| s.missed(at, &lost)));
+        assert_eq!(missed, [true, true, false]);
+        status.manage = None;
+        heard(cx, &status);
+        assert!(cx.debug_bounds("node-3").is_none() && cx.debug_bounds("which").is_none());
     }
 
     #[gpui::test]

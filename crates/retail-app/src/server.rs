@@ -1,9 +1,10 @@
 //! The network hosted on this device: opening it, its invites and devices.
 //! What the tray app's server window does, laid out for a wide window: parts
 //! in a sidebar, lists as tables, forms and codes over the window. The groups
-//! of its devices are in server/groups.rs.
+//! of its devices are in server/groups.rs, the rest in server/more.rs.
 
 mod groups;
+mod more;
 
 use std::time::{Duration, Instant};
 
@@ -23,18 +24,18 @@ use gpui_component::theme::ActiveTheme;
 use gpui_component::{Disableable, Icon, IconName, Sizable};
 use retail_client::groups::{Whose, device};
 use retail_client::i18n::{tr, trf};
-use retail_client::local;
+use retail_client::manage::At;
 use retail_client::server;
 use retail_client::words::Tone;
 use retail_proto::api::{
-    InviteRequest, InviteResponse, RemoveInvitedRequest, ServerInvite, ServerNode,
+    InviteRequest, InviteResponse, RemoveInvitedRequest, RemoveRequest, ServerInvite, ServerNode,
     ServerStartRequest, ServerStatus, StatusResponse, TunnelRequest, WireguardReach,
     WireguardRequest, WireguardResponse,
 };
 use retail_proto::group::Group;
 
 use crate::sends::{Installer, Sends};
-use crate::view::{Colors, api, dot, side_button};
+use crate::view::{Colors, dot, side_button};
 
 /// How long a step that cannot be taken back waits for its second click
 pub const ARMED: Duration = Duration::from_secs(4);
@@ -52,7 +53,9 @@ enum Part {
     Devices,
     Groups,
     Invites,
+    Security,
     Connection,
+    Backup,
 }
 
 /// Steps that cannot be taken back
@@ -60,6 +63,8 @@ enum Part {
 enum Step {
     Stop,
     Remove(i64),
+    /// Together with the invite it joined with
+    RemoveBoth(i64),
     Revoke(i64),
     NewCode(i64),
     /// New settings for a phone, which void its old ones
@@ -126,6 +131,18 @@ pub struct Server {
     regrouping: Option<(Whose, Vec<i64>)>,
     editing: Option<Editing>,
     group_name: Entity<InputState>,
+    /// Another form
+    form: Option<more::Form>,
+    /// Fields of those forms: one for text, two for a passphrase
+    text: Entity<InputState>,
+    pass: Entity<InputState>,
+    again: Entity<InputState>,
+    /// The page shows the network another device lets this one manage, and
+    /// whether the user chose which it shows
+    there: bool,
+    picked: bool,
+    /// Answers of the other device that did not come, one after the other
+    misses: u8,
     /// Goes up when the page is left: a code that arrives later is not shown
     visit: usize,
     _subscriptions: Vec<Subscription>,
@@ -140,7 +157,17 @@ impl Server {
         let phone = cx.new(|cx| InputState::new(window, cx).placeholder(tr("e.g. my-iphone")));
         let group_name =
             cx.new(|cx| InputState::new(window, cx).placeholder(tr("e.g. Game friends")));
-        let subscriptions = vec![
+        let text = cx.new(|cx| InputState::new(window, cx));
+        let pass = cx.new(|cx| InputState::new(window, cx).masked(true));
+        let again = cx.new(|cx| InputState::new(window, cx).masked(true));
+        let submits = [&text, &pass, &again].map(|input| {
+            cx.subscribe(input, |this, _, e: &InputEvent, cx| match e {
+                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter { .. } => this.submit(cx),
+                _ => {}
+            })
+        });
+        let mut subscriptions = vec![
             cx.subscribe(&group_name, |this, _, e: &InputEvent, cx| match e {
                 InputEvent::Change => cx.notify(),
                 InputEvent::PressEnter { .. } => this.save_group(cx),
@@ -163,6 +190,7 @@ impl Server {
                 }
             }),
         ];
+        subscriptions.extend(submits);
         Server {
             status: None,
             used: None,
@@ -179,6 +207,13 @@ impl Server {
             regrouping: None,
             editing: None,
             group_name,
+            form: None,
+            text,
+            pass,
+            again,
+            there: false,
+            picked: false,
+            misses: 0,
             visit: 0,
             _subscriptions: subscriptions,
         }
@@ -207,17 +242,24 @@ impl Server {
     }
 
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
-        let visit = self.visit;
+        if self.moved(cx) {
+            return;
+        }
+        let (visit, at) = (self.visit, self.at());
         cx.spawn(async move |this, cx| {
-            let answer = cx
-                .background_executor()
-                .spawn(async { local::call(api(), "GET", "/server", None, Duration::from_secs(3)) })
+            let answer = (cx.background_executor())
+                .spawn(async move { at.status() })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 // What a change under way answers is newer
                 if this.visit == visit && !this.busy {
+                    if this.missed(at, &answer) {
+                        return;
+                    }
                     this.status = Some(answer);
-                    this.settle(cx);
+                    if !this.moved(cx) {
+                        this.settle(cx);
+                    }
                 }
             });
         })
@@ -231,6 +273,8 @@ impl Server {
                 groups::fill_in(s);
                 self.forget_gone(cx);
             }
+            // A backup is restored while no server runs
+            Some(Ok(_)) if matches!(self.form, Some(more::Form::Restore(_))) => {}
             _ => self.clear_over(),
         }
         cx.notify();
@@ -241,12 +285,12 @@ impl Server {
     fn ask<T: serde::de::DeserializeOwned + Send + 'static>(
         &mut self,
         path: String,
-        body: impl serde::Serialize,
+        body: impl serde::Serialize + Send + 'static,
         cx: &mut Context<Self>,
         then: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
     ) {
-        let body = serde_json::to_string(&body).unwrap_or_default();
-        let request = move || local::call::<T>(api(), "POST", &path, Some(&body), WAIT);
+        let at = self.at();
+        let request = move || at.post::<T>(&path, &body, WAIT);
         self.ask_with(request, cx, then);
     }
 
@@ -280,8 +324,15 @@ impl Server {
     }
 
     /// The same for what answers with the new status
-    fn change(&mut self, path: String, body: impl serde::Serialize, cx: &mut Context<Self>) {
-        self.ask(path, body, cx, |this, s: ServerStatus, cx| {
+    fn change(
+        &mut self,
+        path: String,
+        body: impl serde::Serialize + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let at = self.at();
+        let request = move || at.change(&path, &body, WAIT);
+        self.ask_with(request, cx, |this, s, cx| {
             this.status = Some(Ok(s));
             this.settle(cx);
         });
@@ -312,6 +363,12 @@ impl Server {
         match step {
             Step::Stop => self.change("/server/stop".into(), empty, cx),
             Step::Remove(id) => self.change(format!("/server/nodes/{id}/delete"), empty, cx),
+            Step::RemoveBoth(id) => {
+                let req = RemoveRequest {
+                    revoke_invite: true,
+                };
+                self.change(format!("/server/nodes/{id}/delete"), req, cx);
+            }
             Step::Revoke(id) => {
                 self.shown = None;
                 let path = format!("/server/invites/{id}/revoke");
@@ -560,7 +617,9 @@ impl Server {
         };
         let path = format!("/server/invites/{}/remove", d.invite.id);
         let req = RemoveInvitedRequest { keep: d.keep };
-        self.ask(path, req, cx, |this, s: ServerStatus, cx| {
+        let at = self.at();
+        let request = move || at.change(&path, &req, WAIT);
+        self.ask_with(request, cx, |this, s, cx| {
             this.status = Some(Ok(s));
             this.settle(cx);
             let said = tr("Invite expired and its devices removed");
@@ -574,10 +633,11 @@ impl Server {
     }
 
     fn open_web(&mut self, cx: &mut Context<Self>) {
+        let at = self.at();
         cx.spawn(async move |this, cx| {
             let opened = cx
                 .background_executor()
-                .spawn(async { server::open_web(api()) })
+                .spawn(async move { at.open_web() })
                 .await;
             if let Err(e) = opened {
                 let _ = this.update(cx, |_, cx| cx.emit(Said(e.replace('\n', ". "), true)));
@@ -607,6 +667,7 @@ impl Server {
         self.chosen.clear();
         self.regrouping = None;
         self.editing = None;
+        self.form = None;
     }
 
     // --- Drawing ---
@@ -617,6 +678,7 @@ impl Server {
             return None;
         };
         let content = match (&self.draft, &self.shown) {
+            _ if self.form.is_some() => self.more_form(s, c, cx)?,
             _ if self.clearing.is_some() => self.clearing_form(c, cx)?,
             _ if self.regrouping.is_some() => self.regroup_form(s, c, cx)?,
             _ if self.editing.is_some() => self.group_form(s, c, cx)?,
@@ -760,10 +822,12 @@ impl Server {
         let rows: Vec<_> = server::joined(s, d.invite.id)
             .map(|n| {
                 // retaild keeps the hosting device in any case
-                let (id, own, name) = (n.id, s.own == Some(n.id), device(s, n));
+                let (id, name) = (n.id, device(s, n));
+                let me = self.me(s) == Some(id);
+                let own = s.own == Some(id) || me;
                 let goes = !own && !d.keep.contains(&id);
                 count += usize::from(goes);
-                let state = if own {
+                let state = if me {
                     tr("This device").to_string()
                 } else if n.online {
                     tr("Connected").to_string()
@@ -956,7 +1020,7 @@ impl Server {
             .into_any_element()
     }
 
-    fn back(&self, c: Colors, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+    fn back(&self, c: Colors, cx: &Context<Self>) -> impl IntoElement + use<> {
         side_button("back", IconName::ArrowLeft, tr("Back"), c)
             .debug_selector(|| "back".into())
             .on_click(cx.listener(|_, _, _, cx| cx.emit(Back)))
@@ -1024,6 +1088,7 @@ impl Server {
                                 this.change("/server/start".into(), req, cx);
                             })),
                     )
+                    .child(self.restore_button(cx))
                     .child(self.web_button(cx).outline()),
             )
             .into_any_element()
@@ -1040,7 +1105,19 @@ impl Server {
             .justify_center()
             .gap_3()
             .p_8()
-            .child(div().absolute().top_2().left_2().child(self.back(c, cx)))
+            .child(
+                div()
+                    .absolute()
+                    .top_2()
+                    .left_2()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(self.back(c, cx))
+                    .when(self.there || self.choice_of_two(), |d| {
+                        d.child(self.which(cx))
+                    }),
+            )
     }
 
     fn running(&self, s: &ServerStatus, c: Colors, cx: &mut Context<Self>) -> AnyElement {
@@ -1048,7 +1125,9 @@ impl Server {
             Part::Devices => self.devices(s, c, cx),
             Part::Groups => self.groups(s, c, cx),
             Part::Invites => self.invites(s, c, cx),
+            Part::Security => self.security(s, c, cx),
             Part::Connection => self.connection(s, c, cx),
+            Part::Backup => self.backup(c, cx),
         };
         div()
             .size_full()
@@ -1075,14 +1154,21 @@ impl Server {
                 IconName::CircleUser,
                 server::invites(s).len(),
             ),
+            (Part::Security, IconName::CircleCheck, 0),
             (Part::Connection, IconName::Globe, 0),
+            (Part::Backup, IconName::Inbox, 0),
         ];
+        // Backups are made and restored on the server's own device only
+        let there = matches!(self.at(), At::There(_));
+        let parts = (parts.into_iter()).filter(|p| !there || p.0 != Part::Backup);
         let rows = parts.map(|(part, icon, count)| {
             let label = match part {
                 Part::Devices => tr("Devices"),
                 Part::Groups => tr("Groups"),
                 Part::Invites => tr("Invites"),
+                Part::Security => tr("Security"),
                 Part::Connection => tr("Connection"),
+                Part::Backup => tr("Backup"),
             };
             // Something there keeps devices from reaching the server
             let trouble = part == Part::Connection && s.notice.is_some();
@@ -1112,13 +1198,7 @@ impl Server {
             .border_r_1()
             .border_color(c.border)
             .child(self.back(c, cx))
-            .child(
-                div()
-                    .px_2()
-                    .py_2()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(tr("My network")),
-            )
+            .child(self.which(cx))
             .children(rows)
             .child(div().flex_1())
             .child(
@@ -1208,20 +1288,9 @@ impl Server {
         c: Colors,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let os = match n.os.as_str() {
-            "macos" => "macOS",
-            "windows" => "Windows",
-            "linux" => "Linux",
-            "wireguard" => "WireGuard",
-            other => other,
-        };
-        let kind = if n.exit_node {
-            format!("{os} · {}", tr("Exit node"))
-        } else {
-            os.to_string()
-        };
-        let own = s.own == Some(n.id);
-        let seen = if own {
+        let me = self.me(s) == Some(n.id);
+        let own = s.own == Some(n.id) || me;
+        let seen = if me {
             tr("This device").to_string()
         } else if n.online {
             tr("Connected").to_string()
@@ -1229,9 +1298,13 @@ impl Server {
             server::last_seen(n.last_seen)
         };
         let (id, phone, name) = (n.id, n.wireguard, device(s, n));
-        let armed = [Step::Remove(id), Step::NewPhone(id)]
+        let armed = [Step::Remove(id), Step::RemoveBoth(id), Step::NewPhone(id)]
             .into_iter()
             .find(|s| self.is_armed(*s));
+        // One that still works would let it, or whoever has it now, back in
+        let invite = s.invites.iter().find(|i| Some(i.id) == n.invite_id);
+        let open = invite.is_some_and(|i| i.reusable && server::usable(i));
+        let acts = self.acts(s, n);
         let this = cx.entity();
         let menu = self.more(format!("node-{id}"), name.clone(), move |menu| {
             let menu = menu.item(item(&this, tr("Change groups…"), move |s, _, cx| {
@@ -1244,17 +1317,31 @@ impl Server {
             } else {
                 menu
             };
-            // Without this device there is no network
+            let menu = acts.iter().fold(menu, |menu, &(label, act)| {
+                menu.item(item(&this, label, move |s, window, cx| {
+                    s.act(id, act, window, cx)
+                }))
+            });
+            // Without the server's device there is no network, and without
+            // this one nobody manages it from here
             if own {
                 return menu;
             }
-            menu.separator()
+            let menu = menu
+                .separator()
                 .item(item(&this, tr("Remove"), move |s, _, cx| {
                     s.step(Step::Remove(id), cx)
-                }))
+                }));
+            if !open {
+                return menu;
+            }
+            let both = tr("Remove and expire its invite");
+            menu.item(item(&this, both, move |s, _, cx| {
+                s.step(Step::RemoveBoth(id), cx)
+            }))
         });
         row(c)
-            .child(two_lines(name, kind, c))
+            .child(more::who(s, n, me, c))
             // The words of the second click take the place of the rest
             .map(|d| match armed {
                 Some(step) => d.child(
@@ -1265,14 +1352,10 @@ impl Server {
                 None => d
                     .child(groups::names_cell(s, &n.groups, c))
                     .child(cell(ADDRESS).child(n.ip.to_string()))
-                    .child(
-                        cell(STATUS)
-                            .flex()
-                            .items_center()
-                            .gap_2()
-                            .child(dot(if n.online { c.accent } else { c.gray }))
-                            .child(div().min_w_0().truncate().text_color(c.dim).child(seen)),
-                    ),
+                    .child({
+                        let on = if n.online { c.accent } else { c.gray };
+                        more::state(n, seen, dot(on).into_any_element(), c)
+                    }),
             })
             .child(menu)
             .into_any_element()
@@ -1304,6 +1387,7 @@ impl Server {
                 ];
                 table(names, rows, c)
             })
+            .child(self.programs_panel(c, cx))
             .into_any_element()
     }
 
@@ -1319,7 +1403,7 @@ impl Server {
         let armed = [Step::Revoke(id), Step::NewCode(id)]
             .into_iter()
             .find(|s| self.is_armed(*s));
-        let this = cx.entity();
+        let (this, at) = (cx.entity(), self.at());
         let menu = self.more(
             format!("invite-{id}"),
             server::invite_title(i),
@@ -1340,7 +1424,7 @@ impl Server {
                     for (variant, os) in server::CLIENTS {
                         let label = trf("Installer for {os}", &[("os", &os)]);
                         menu = menu.item(PopupMenuItem::new(label).on_click(move |_, _, cx| {
-                            Sends::global(cx).update(cx, |s, cx| s.save(id, variant, cx));
+                            Sends::global(cx).update(cx, |s, cx| s.save(at, id, variant, cx));
                         }));
                     }
                 }
@@ -1438,18 +1522,22 @@ impl Server {
                             })),
                     ),
             )
-            .child(
-                panel(c)
-                    .child(two_lines(
-                        tr("Close server").into(),
-                        tr("No device can join until you open it again.").into(),
-                        c,
-                    ))
-                    .child(
-                        self.danger("stop", tr("Close server"), Step::Stop, cx)
-                            .debug_selector(|| "stop".into()),
-                    ),
-            )
+            .child(self.range(s, c, cx))
+            // Only its own device could open it again
+            .when(matches!(self.at(), At::Here(_)), |d| {
+                d.child(
+                    panel(c)
+                        .child(two_lines(
+                            tr("Close server").into(),
+                            tr("No device can join until you open it again.").into(),
+                            c,
+                        ))
+                        .child(
+                            self.danger("stop", tr("Close server"), Step::Stop, cx)
+                                .debug_selector(|| "stop".into()),
+                        ),
+                )
+            })
             .into_any_element()
     }
 
@@ -1468,6 +1556,7 @@ impl Server {
             button.danger().label(match step {
                 Step::Stop => tr("Click again to close the server"),
                 Step::Remove(_) => tr("Click again to remove"),
+                Step::RemoveBoth(_) => tr("Click again to remove both"),
                 Step::Revoke(_) => tr("Click again to expire"),
                 Step::NewCode(_) => tr("Click again to replace the code"),
                 Step::NewPhone(_) => tr("Click again to replace the QR"),
@@ -1752,7 +1841,8 @@ impl Server {
                 || self.adding_phone
                 || self.clearing.is_some()
                 || self.regrouping.is_some()
-                || self.editing.is_some(),
+                || self.editing.is_some()
+                || self.form.is_some(),
             self.armed.is_some(),
         )
     }

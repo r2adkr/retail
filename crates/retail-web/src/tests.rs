@@ -427,6 +427,103 @@ async fn only_allowed_devices_keep_a_connection() {
     server.abort();
 }
 
+/// Passes requests on to the page at `port` as if they had been made to
+/// `own`: only one address of this computer is there on every system, and
+/// the page does not listen to itself
+fn addressed_to(own: Ipv4Addr, port: u16) -> std::net::SocketAddrV4 {
+    use std::io::{Read, Write};
+    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let here = l.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for mut s in l.incoming().flatten() {
+            let (mut asked, mut b) = (Vec::new(), [0; 4096]);
+            let whole = |asked: &[u8]| {
+                let text = String::from_utf8_lossy(asked).to_string();
+                let (head, body) = text.split_once("\r\n\r\n")?;
+                let n = head.split("Content-Length: ").nth(1)?.lines().next()?;
+                (body.len() == n.parse::<usize>().ok()?).then_some(text)
+            };
+            let text = loop {
+                let n = s.read(&mut b).unwrap();
+                asked.extend_from_slice(&b[..n]);
+                if let Some(t) = whole(&asked) {
+                    break t;
+                }
+            };
+            let host = format!("Host: 127.0.0.1:{here}\r\n");
+            assert!(text.contains(&host));
+            let text = text.replace(&host, &format!("Host: {own}:{port}\r\n"));
+            let mut page = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+            let _ = page.write_all(text.as_bytes());
+            let _ = std::io::copy(&mut page, &mut s);
+        }
+    });
+    std::net::SocketAddrV4::new(Ipv4Addr::LOCALHOST, here)
+}
+
+/// retail's app manages a network through this page's requests
+#[tokio::test]
+async fn the_app_of_an_allowed_device_can_do_what_the_page_can() {
+    use retail_client::manage::At;
+    let fake = Arc::new(Fake::default());
+    let cidr: Ipv4Net = "127.0.0.0/24".parse().unwrap();
+    *fake.mesh_cidr.lock().unwrap() = Some(cidr);
+    *fake.active_mesh_cidr.lock().unwrap() = Some(cidr);
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    let web = WebAdmin::new(fake.clone(), port);
+    let own = Ipv4Addr::new(127, 0, 0, 9);
+    let server = tokio::spawn(async move { web.serve_mesh(l, own).await });
+    let at = At::There(addressed_to(own, port));
+    let asks = move || {
+        let soon = Duration::from_secs(5);
+        assert_eq!(at.status().unwrap().nodes.len(), 2);
+        assert!(at.clients().unwrap().is_empty());
+        for (path, body) in [
+            ("/server/nodes/2/tags", r#"{"tags":["a"]}"#),
+            ("/server/nodes/2/groups", r#"{"groups":[2]}"#),
+            ("/server/nodes/2/routes", r#"{"routes":["10.1.0.0/16"]}"#),
+            ("/server/nodes/2/renew", r#"{"never":true}"#),
+            ("/server/nodes/2/admin", r#"{"allowed":true}"#),
+            ("/server/nodes/2/delete", r#"{"revoke_invite":true}"#),
+            ("/server/nodes/2/delete", "{}"),
+            ("/server/groups", r#"{"id":0,"name":"Games"}"#),
+            ("/server/groups/10/delete", "{}"),
+            ("/server/invites/5/groups", r#"{"groups":[2]}"#),
+            ("/server/invites/5/remove", r#"{"keep":[1]}"#),
+            ("/server/invites/5/revoke", "{}"),
+            ("/server/acl", r#"{"acl":{"rules":[]}}"#),
+            ("/server/expiry", r#"{"key_expiry_days":30}"#),
+            ("/server/helper-device", r#"{"id":2}"#),
+            ("/server/tunnel", r#"{"on":true}"#),
+            ("/server/mesh-cidr", r#"{"mesh_cidr":"127.0.0.0/24"}"#),
+        ] {
+            let body: serde_json::Value = serde_json::from_str(body).unwrap();
+            let done = at.change(path, &body, soon);
+            assert!(done.is_ok(), "{path}: {done:?}");
+        }
+        let invite = serde_json::json!({"reusable": false, "groups": [2]});
+        let made: InviteResponse = at.post("/server/invite", &invite, soon).unwrap();
+        assert_eq!(made.code, "retail1.x");
+        let none = serde_json::json!({});
+        let code: InviteResponse = at.post("/server/invites/5/code", &none, soon).unwrap();
+        assert_eq!(code.code, "retail1.x");
+        // Refused by what the page is for, not for want of the request
+        let phone = serde_json::json!({"name": "phone", "groups": [2]});
+        let phone = at.post::<serde_json::Value>("/server/wireguard", &phone, soon);
+        assert_eq!(phone.unwrap_err(), "no phones here");
+        assert_eq!(at.fetch("linux-x86_64").unwrap_err(), "offline");
+    };
+    fake.set_admin(1, true).unwrap();
+    tokio::task::spawn_blocking(asks).await.unwrap();
+    fake.set_admin(1, false).unwrap();
+    let refused = tokio::task::spawn_blocking(move || at.status()).await;
+    let refused = refused.unwrap().unwrap_err();
+    let words = "This device may no longer manage that network.";
+    assert_eq!(refused, retail_client::i18n::tr(words));
+    server.abort();
+}
+
 #[tokio::test]
 async fn mesh_access_follows_the_allow_list() {
     let fake = Arc::new(Fake::default());
