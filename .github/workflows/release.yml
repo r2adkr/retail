@@ -191,7 +191,7 @@ jobs:
           sudo apt-get install -y -qq openssh-server iperf3 jq
           mkdir bin && cp dist/retaild-linux-x86_64 bin/retaild && cp dist/retail-linux-x86_64 bin/retail && chmod +x bin/*
           set -o pipefail
-          sudo scripts/netns-test.sh bin ssh 2>&1 | tee test.log || { scripts/what-failed.sh test.log all; exit 1; }
+          sudo bash scripts/netns-test.sh bin ssh 2>&1 | tee test.log || { scripts/what-failed.sh test.log all; exit 1; }
       # As a user would: the package through apt (the daemon then runs from
       # systemd), and after removing it, the one-line script without apt
       - name: Try the Linux package and the install script
