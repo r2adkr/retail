@@ -1107,8 +1107,12 @@ async fn allowed_once_is_asked_about_again() {
     let first = p.status().requests[0].clone();
     once(&first).unwrap();
     let ready = opening.await.unwrap().unwrap();
-    let child = p.ssh(&ready, "echo in; exec sleep 60").await;
-    p.until("open", |s| s.sessions.len() == 1).await;
+    let mut child = p.ssh(&ready, "echo in; exec sleep 60").await;
+    // It is listed as open before the login is through
+    let said = child.stdout.as_mut().unwrap().read_u8();
+    let said = tokio::time::timeout(Duration::from_secs(60), said).await;
+    assert_eq!(said.expect("ssh hangs").unwrap(), b'i');
+    assert_eq!(p.status().sessions.len(), 1);
     assert!(p.status().requests.is_empty() && p.status().devices.is_empty());
     let kept = |p: &Pair| std::fs::read_to_string(p.dirs[1].join("ssh.json")).unwrap();
     assert!(!kept(&p).contains(&p.me(1).to_base64()), "nothing is kept");
@@ -1137,7 +1141,7 @@ async fn allowed_once_is_asked_about_again() {
     assert!(next.await.unwrap().is_err());
     p.until("cut off", |s| s.sessions.is_empty()).await;
     let (ok, out, _) = text(child).await;
-    assert!(!ok && out == "in\n", "{out:?}");
+    assert!(!ok && out == "n\n", "{out:?}");
 }
 
 /// The account terminals open in is the only one that may let anyone in
