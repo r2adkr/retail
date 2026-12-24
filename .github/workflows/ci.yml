@@ -16,7 +16,29 @@ permissions:
   contents: read
 
 jobs:
+  # A commit that passed its rehearsal is not tested again when `main` gets it
+  passed:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      run: ${{ steps.find.outputs.run }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - id: find
+        if: github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          run=$(scripts/passed.sh)
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+
   check:
+    needs: passed
+    if: needs.passed.outputs.run == ''
     strategy:
       fail-fast: false
       matrix:
@@ -56,6 +78,8 @@ jobs:
 
   # Terminals on another device, with the daemon in its unit's sandbox
   terminals:
+    needs: passed
+    if: needs.passed.outputs.run == ''
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -72,6 +96,8 @@ jobs:
 
   # The main app (gpui) is a workspace of its own with a newer compiler
   app:
+    needs: passed
+    if: needs.passed.outputs.run == ''
     strategy:
       fail-fast: false
       matrix:
@@ -98,6 +124,8 @@ jobs:
   # The small-machine builds the release ships: 64-bit ARM natively, 32-bit ARM
   # cross-compiled; all three programs, since the installer is the tray app
   arm:
+    needs: passed
+    if: needs.passed.outputs.run == ''
     strategy:
       fail-fast: false
       matrix:
@@ -135,6 +163,9 @@ jobs:
         shell: bash
         run: scripts/what-failed.sh test.log
 
-  # The Android app, run in an emulator against a network on the runner
+  # The Android app, run in an emulator against a network on the runner. In a
+  # rehearsal release.yml does that.
   android:
+    needs: passed
+    if: needs.passed.outputs.run == '' && github.ref != 'refs/heads/release-rehearsal'
     uses: ./.github/workflows/android.yml

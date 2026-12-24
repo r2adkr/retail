@@ -18,7 +18,8 @@ on:
     tags: ['v*']
     branches: [release-rehearsal]
   # A rehearsal (a push to the release-rehearsal branch, or run by hand):
-  # builds the installers and the image and tries them, publishes nothing
+  # builds the installers and the image and tries them, publishes nothing.
+  # A tag on the same commit then publishes what the rehearsal built.
   workflow_dispatch:
 
 # A newer rehearsal ends an older one, which would only hold up the runners
@@ -32,56 +33,68 @@ permissions:
   contents: read
 
 jobs:
-  # The programs of each system, kept as artifacts of this run only
-  build:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-22.04
-            variant: linux-x86_64
-            ext: ""
-          # Raspberry Pi 3/4/5 and other 64-bit ARM boards, built natively.
-          # On 22.04 so the programs need no newer glibc than Debian 12 has
-          - os: ubuntu-22.04-arm
-            variant: linux-aarch64
-            ext: ""
-          # 32-bit ARM (Raspberry Pi Zero 2 / 2 / 3 on a 32-bit OS, routers), cross-compiled
-          - os: ubuntu-22.04
-            variant: linux-arm
-            target: armv7-unknown-linux-gnueabihf
-            ext: ""
-          - os: windows-latest
-            variant: windows-x86_64
-            ext: ".exe"
-          # Built on Intel too: GitHub often has no Apple silicon runner free,
-          # and a job that gets none in 15 minutes fails the release. The
-          # macos job runs them on Apple silicon.
-          - os: macos-15-intel
-            variant: macos-aarch64
-            target: aarch64-apple-darwin
-            ext: ""
-          - os: macos-15-intel
-            variant: macos-x86_64
-            ext: ""
-    runs-on: ${{ matrix.os }}
+  # A tag on a commit whose rehearsal passed (and ci) publishes the very files
+  # that were built and tried there. Any other tag builds and tries them first.
+  passed:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      run: ${{ steps.find.outputs.run }}
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
-      - name: Tag matches the crate version
-        if: github.ref_type == 'tag'
-        shell: bash
-        run: |
-          version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
-          [ "v$version" = "$GITHUB_REF_NAME" ] || { echo "tag $GITHUB_REF_NAME, Cargo.toml $version"; exit 1; }
       # The main app has a workspace of its own
-      - name: The main app has the same version
-        shell: bash
+      - name: One version everywhere
         run: |
           version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
           app=$(sed -n 's/^version = "\(.*\)"/\1/p' crates/retail-app/Cargo.toml | head -1)
           [ "$version" = "$app" ] || { echo "Cargo.toml $version, crates/retail-app/Cargo.toml $app"; exit 1; }
+          [ "$GITHUB_REF_TYPE" != tag ] || [ "v$version" = "$GITHUB_REF_NAME" ] || {
+            echo "tag $GITHUB_REF_NAME, Cargo.toml $version"; exit 1; }
+      - id: find
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          run=$(scripts/passed.sh)
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+
+  # The programs of each system, kept as artifacts of the run only. The main
+  # app is built beside the others, since it takes longest.
+  build:
+    needs: passed
+    if: needs.passed.outputs.run == ''
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [linux-x86_64, linux-aarch64, linux-arm, windows-x86_64]
+        part: [programs, app]
+        # Those machines are routers and small boards
+        exclude:
+          - variant: linux-arm
+            part: app
+        include:
+          - variant: linux-x86_64
+            os: ubuntu-22.04
+          # Raspberry Pi 3/4/5 and other 64-bit ARM boards, built natively.
+          # On 22.04 so the programs need no newer glibc than Debian 12 has
+          - variant: linux-aarch64
+            os: ubuntu-22.04-arm
+          # 32-bit ARM (Raspberry Pi Zero 2 / 2 / 3 on a 32-bit OS, routers), cross-compiled
+          - variant: linux-arm
+            os: ubuntu-22.04
+            target: armv7-unknown-linux-gnueabihf
+          - variant: windows-x86_64
+            os: windows-latest
+            ext: ".exe"
+    runs-on: ${{ matrix.os }}
+    steps: &build
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
       - run: rustup show active-toolchain || rustup toolchain install
       - name: Cross toolchain
         if: matrix.variant == 'linux-arm'
@@ -94,15 +107,15 @@ jobs:
       # from an earlier run (a cache missing a crate, as ksni once was on
       # ARM, or one written by another workflow) ends up in what ships
       - name: Build
+        if: matrix.part == 'programs'
         shell: bash
         run: |
           target="${{ matrix.target }}"
           if [ -n "$target" ]; then rustup target add "$target"; fi
           cargo build --release --locked -p retail-tray -p retail-daemon -p retail-cli ${target:+--target $target}
-      # The main app (gpui), with its own compiler and lock file. Not for
-      # 32-bit ARM: those machines are routers and small boards
+      # The main app (gpui), with its own compiler and lock file
       - name: Main app
-        if: matrix.variant != 'linux-arm'
+        if: matrix.part == 'app'
         shell: bash
         run: |
           if [ "$RUNNER_OS" = Linux ]; then
@@ -118,15 +131,16 @@ jobs:
         shell: bash
         run: |
           mkdir dist
-          if [ "${{ matrix.variant }}" != linux-arm ]; then
+          if [ "${{ matrix.part }}" = app ]; then
             cp "crates/retail-app/target/${{ matrix.target || '' }}/release/retail-app${{ matrix.ext }}" "dist/retail-app-${{ matrix.variant }}${{ matrix.ext }}"
+            exit 0
           fi
           out=target/${{ matrix.target || '' }}/release
           for b in retail-tray retaild retail; do
             cp "$out/$b${{ matrix.ext }}" "dist/$b-${{ matrix.variant }}${{ matrix.ext }}"
           done
       - name: wintun.dll
-        if: matrix.variant == 'windows-x86_64'
+        if: matrix.variant == 'windows-x86_64' && matrix.part == 'programs'
         shell: bash
         run: |
           curl -fsSL --retry 5 --retry-all-errors --retry-delay 5 -o wintun.zip https://www.wintun.net/builds/wintun-0.14.1.zip
@@ -137,8 +151,26 @@ jobs:
           cp wintun/bin/amd64/wintun.dll dist/wintun-windows-x86_64.dll
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
-          name: programs-${{ matrix.variant }}
+          name: programs-${{ matrix.variant }}-${{ matrix.part }}
           path: dist/*
+
+  # On their own: they take longest, and only the macOS installer needs them.
+  # On Intel too: GitHub often has no Apple silicon runner free, and a job that
+  # gets none in 15 minutes fails the release. The macos job runs them on both.
+  build-macos:
+    needs: passed
+    if: needs.passed.outputs.run == ''
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15-intel]
+        variant: [macos-aarch64, macos-x86_64]
+        part: [programs, app]
+        include:
+          - variant: macos-aarch64
+            target: aarch64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    steps: *build
 
   # Windows and Linux installers: the programs put together (scripts/bundle.py)
   installers:
@@ -152,7 +184,7 @@ jobs:
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           path: dist
-          pattern: programs-*
+          pattern: programs-{linux,windows}-*
           merge-multiple: true
       # Windows: the installer itself. Linux: a .deb per processor that runs
       # it (data uncompressed, so daemons and servers read the installer in place)
@@ -184,14 +216,6 @@ jobs:
             echo "$f"
             RETAIL_BUNDLE_PACKED="$PWD/$f" cargo test --locked -p retail-proto bundle_py_packed -- --nocapture
           done
-      # Terminals on another device, with the daemon in its unit's sandbox
-      - name: Try SSH terminals
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq openssh-server iperf3 jq
-          mkdir bin && cp dist/retaild-linux-x86_64 bin/retaild && cp dist/retail-linux-x86_64 bin/retail && chmod +x bin/*
-          set -o pipefail
-          sudo bash scripts/netns-test.sh bin ssh 2>&1 | tee test.log || { scripts/what-failed.sh test.log all; exit 1; }
       # As a user would: the package through apt (the daemon then runs from
       # systemd), and after removing it, the one-line script without apt
       - name: Try the Linux package and the install script
@@ -245,7 +269,7 @@ jobs:
   # those before 1.3.2 read it in front of the data of an image of their own
   # (scripts/bundle.py --dmg)
   macos:
-    needs: build
+    needs: build-macos
     # Apple silicon runners are often all taken, and the job is then cancelled
     runs-on: macos-15-intel
     timeout-minutes: 30
@@ -631,16 +655,22 @@ jobs:
           if (Test-Path "C:\Program Files\retail") { Get-ChildItem "C:\Program Files\retail"; throw "the program folder stayed" }
           exit 0
 
-  # The server image (retaild and retail, no tunnel of its own) for
-  # 64-bit Intel and ARM, from the same programs as the release
   # Built and tried in an emulator; signed in `publish`
   android:
+    needs: passed
+    if: needs.passed.outputs.run == ''
     uses: ./.github/workflows/android.yml
 
+  # The server image (retaild and retail, no tunnel of its own) for
+  # 64-bit Intel and ARM, from the same programs as the release
   image:
-    needs: build
+    needs: [passed, build]
+    if: >-
+      !cancelled() && needs.passed.result == 'success' &&
+      (needs.passed.outputs.run != '' || needs.build.result == 'success')
     runs-on: ubuntu-latest
     permissions:
+      actions: read
       contents: read
       packages: write
     steps:
@@ -650,8 +680,11 @@ jobs:
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           path: dist
-          pattern: programs-linux-*
+          pattern: programs-linux-*-programs
           merge-multiple: true
+          # Of the rehearsal that passed, or of this run
+          run-id: ${{ needs.passed.outputs.run || github.run_id }}
+          github-token: ${{ needs.passed.outputs.run && github.token || '' }}
       - name: Programs by Docker platform
         run: |
           for pair in amd64:x86_64 arm64:aarch64; do
@@ -699,9 +732,15 @@ jobs:
 
   # Everything the release holds, checked; created only for a tag
   publish:
-    needs: [installers, macos, windows, android, image]
+    needs: [passed, installers, macos, windows, android, image]
+    if: >-
+      !cancelled() && needs.passed.result == 'success' && needs.image.result == 'success' &&
+      (needs.passed.outputs.run != '' ||
+       (needs.installers.result == 'success' && needs.macos.result == 'success' &&
+        needs.windows.result == 'success' && needs.android.result == 'success'))
     runs-on: ubuntu-latest
     permissions:
+      actions: read
       contents: write
     steps:
       # Only the installers (named after their system)
@@ -710,12 +749,18 @@ jobs:
           path: dist
           pattern: installers-*
           merge-multiple: true
+          # Of the rehearsal that passed, or of this run
+          run-id: ${{ needs.passed.outputs.run || github.run_id }}
+          github-token: ${{ needs.passed.outputs.run && github.token || '' }}
       # Signed with a key made from the release signing key: Android takes an
       # update only from the key that signed the installed app
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           path: android
           name: android-unsigned
+          # Of the rehearsal that passed, or of this run
+          run-id: ${{ needs.passed.outputs.run || github.run_id }}
+          github-token: ${{ needs.passed.outputs.run && github.token || '' }}
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           path: android-src
