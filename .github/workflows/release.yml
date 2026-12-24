@@ -587,6 +587,22 @@ jobs:
           $server = & $retail server status | Out-String
           if ($server -match 'not running') { $server; throw "the server did not come back after the self-update" }
           if ((Get-Content -Raw C:\ProgramData\retail\retaild.log) -notmatch 'restarting through Task Scheduler') { throw "the log does not say how retaild restarted" }
+          # An installer older than the newest release has that one put in
+          # place, and ends once the daemon is back
+          $log = 'C:\ProgramData\retail\retaild.log'
+          $had = (Select-String -Path $log -Pattern 'updated to 9.9.9' -SimpleMatch).Count
+          $t = [Diagnostics.Stopwatch]::StartNew()
+          $code = Run-Installer newest.txt @('--yes','--no-autostart')
+          "installing and then updating took $($t.Elapsed.TotalSeconds) s"
+          if ($code -ne 0) { Show-Why; throw "an older installer: exit $code" }
+          $has = (Select-String -Path $log -Pattern 'updated to 9.9.9' -SimpleMatch).Count
+          if ($has -ne $had + 1) { Show-Why; throw "an older installer did not get the newest version ($had, then $has)" }
+          & $retail status
+          if ($LASTEXITCODE -ne 0) { Show-Why; throw "retaild is not back when the installer ends" }
+          # Unless it is told not to
+          $code = Run-Installer keep.txt @('--yes','--no-autostart','--no-update')
+          if ($code -ne 0) { throw "--no-update: exit $code" }
+          if ((Select-String -Path $log -Pattern 'updated to 9.9.9' -SimpleMatch).Count -ne $has) { throw "--no-update updated all the same" }
           # Stopped, it stays stopped: the minute's trigger is off until
           # the next registration
           & "C:\Program Files\retail\retaild.exe" service stop

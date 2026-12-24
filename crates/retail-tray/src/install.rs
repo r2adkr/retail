@@ -16,7 +16,8 @@
 //! `--uninstall`, `--package-info`, `--invite-file` and `--result` (how the
 //! raised step and what started it talk), and for tests `--prefix DIR` (install
 //! under DIR), `--no-service` (start the daemon directly instead of
-//! registering it), `--no-autostart`.
+//! registering it), `--no-autostart`. `--no-update` stays with the version of
+//! this installer though a newer one is out.
 
 use std::fs::File;
 use std::io::{Read, Write};
@@ -40,6 +41,8 @@ pub enum Stage {
     Copying = 1,
     Service = 2,
     Joining = 3,
+    /// A newer version is out than this installer has
+    Newest = 4,
 }
 
 impl Stage {
@@ -48,6 +51,7 @@ impl Stage {
             1 => Stage::Copying,
             2 => Stage::Service,
             3 => Stage::Joining,
+            4 => Stage::Newest,
             _ => Stage::Permission,
         }
     }
@@ -89,6 +93,8 @@ struct Opts {
     prefix: Option<PathBuf>,
     service: bool,
     autostart: bool,
+    /// Install the newest version though this installer has an older one
+    newest: bool,
     /// The user agreed to leave the network this device is in
     switch: bool,
     /// Typed, or given on the command line, in place of the package's
@@ -116,6 +122,7 @@ impl Opts {
             prefix: value("--prefix").map(PathBuf::from),
             service: !args.iter().any(|a| a == "--no-service"),
             autostart: !args.iter().any(|a| a == "--no-autostart"),
+            newest: !args.iter().any(|a| a == "--no-update"),
             switch: args.iter().any(|a| a == "--switch"),
             invite: value("--invite").filter(|i| !i.trim().is_empty()),
             invite_file: value("--invite-file").map(PathBuf::from),
@@ -164,6 +171,9 @@ impl Opts {
         }
         if !self.service {
             out.push("--no-service".into());
+        }
+        if !self.newest {
+            out.push("--no-update".into());
         }
         if self.switch {
             out.push("--switch".into());
@@ -479,7 +489,7 @@ pub fn run(args: &[String]) -> Option<i32> {
     let done = match (&invite, opts.switch) {
         (Some(_), true) => trf("This computer switched to {network}.", &[("network", &network)]),
         (Some(_), false) => trf("retail is installed and this computer joined {network}.", &[("network", &network)]),
-        (None, _) if installed => trf("retail is updated to version {version}.", &[("version", &version)]),
+        (None, _) if installed => trf("retail is updated to version {version}.", &[("version", &installed_version())]),
         (None, _) if desktop => tr("retail is installed. Join a network from the retail icon.").to_string(),
         (None, _) => tr("retail is installed. Join a network with `retail up --invite <code>`, or host one with `retail server start`.").to_string(),
     };
@@ -754,10 +764,68 @@ fn privileged(source: &Path, m: &Manifest, o: &Opts) -> Result<(), String> {
     match o.code(m) {
         Some(invite) => {
             set_stage(Stage::Joining, o);
-            join(invite, o.switch)
+            join(invite, o.switch)?
         }
-        None => wait_for_daemon().map(|_| ()),
+        None => wait_for_daemon().map(|_| ())?,
     }
+    if o.newest && o.service && !through {
+        newest(o);
+    }
+    Ok(())
+}
+
+/// Without any news for this long, what is installed is left as it is
+const NEWS_WITHIN: Duration = Duration::from_secs(90);
+
+/// An installer may be kept for months, and one from a server is as old as the
+/// server: has the daemon it just installed update itself, as the user could a
+/// minute later. That checks the release's signature. The computer has a
+/// working retail by now, so not getting there (it may be offline) is no error.
+fn newest(o: &Opts) {
+    let addr = api_addr();
+    let post = |path| {
+        let wait = Duration::from_secs(15);
+        let s = retail_client::local::call(addr, "POST", path, Some(""), wait);
+        s.map(|s: retail_proto::api::StatusResponse| s.update)
+    };
+    match post("/update/check") {
+        Ok(u) if u.available => {}
+        Ok(_) => return,
+        Err(e) => return eprintln!("retail: could not look for a newer version: {e}"),
+    }
+    set_stage(Stage::Newest, o);
+    let mut last = match post("/update/install") {
+        Ok(u) => u,
+        Err(e) => return eprintln!("retail: could not install the newer version: {e}"),
+    };
+    let mut news = Instant::now();
+    while news.elapsed() < NEWS_WITHIN {
+        std::thread::sleep(Duration::from_millis(500));
+        // Not there while it restarts
+        let Ok(s) = retail_client::local::trusted_status(addr) else {
+            continue;
+        };
+        // Over once it failed, or runs anew
+        if !s.update.installing {
+            if let Some(e) = s.update.error {
+                eprintln!("retail: could not install the newer version: {e}");
+            }
+            return;
+        }
+        if s.update != last {
+            (last, news) = (s.update, Instant::now());
+        }
+    }
+    eprintln!("retail: the newer version is taking long; it goes on by itself");
+}
+
+/// The version now on this computer, which can be newer than this installer
+pub fn installed_version() -> String {
+    retail_client::local::status_blocking(api_addr())
+        .map(|s| s.update.current)
+        .ok()
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").into())
 }
 
 /// Stops the installing user's tray. Other sessions restart their own trays

@@ -2895,7 +2895,7 @@ mod preview {
         let fonts = Fonts::load()?;
         let kind = match state {
             "update" => Kind::Update,
-            "join" | "joining" | "done-joined" => Kind::Join {
+            "join" | "joining" | "newest" | "done-joined" => Kind::Join {
                 network: crate::i18n::trf("the retail network \"{name}\"", &[("name", &"family")]),
             },
             "switch" => Kind::Switch {
@@ -2919,7 +2919,7 @@ mod preview {
         };
         st.step = match state {
             "network" | "network-error" => Step::Network,
-            "working" | "joining" => Step::Working,
+            "working" | "joining" | "newest" => Step::Working,
             "done" | "done-joined" => Step::Done,
             "failed" => Step::Failed("retaild did not start: the local API port 127.0.0.1:41112 is taken by another program".into()),
             _ => Step::Welcome,
@@ -2927,6 +2927,9 @@ mod preview {
         // `working` mid-way: copied, starting the service
         if state == "working" || state == "joining" {
             st.stage = crate::install::Stage::Service;
+        }
+        if state == "newest" {
+            st.stage = crate::install::Stage::Newest;
         }
         if state == "network" {
             st.input.set("retail1qw3er5ty7ui9op0as2df4gh6jk8l");

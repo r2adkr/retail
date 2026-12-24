@@ -489,6 +489,9 @@ impl Setup {
         // Once permission is given there is nothing left to do but wait
         let granted = self.elevated || self.stage > Stage::Permission;
         let hint = match (granted, self.os) {
+            (true, _) if self.stage == Stage::Newest => {
+                tr("A newer version is out. This can take a few minutes. Keep this window open.")
+            }
             (true, _) => tr("This takes a few seconds. Keep this window open."),
             (false, Os::Windows) => {
                 tr("Allow retail to make changes when Windows asks, and keep this window open.")
@@ -508,6 +511,10 @@ impl Setup {
         ];
         if joins {
             rows.push((Stage::Joining, tr("Joining the network")));
+        }
+        // Only where there is one
+        if self.stage == Stage::Newest {
+            rows.push((Stage::Newest, tr("Getting the newest version")));
         }
         // Granted before this window opened: nothing to wait for
         let stage = if self.elevated {
@@ -1292,6 +1299,7 @@ mod window {
                         self.setup.network = None;
                     }
                     self.setup.step = Step::Done;
+                    self.setup.version = crate::install::installed_version();
                 }
                 Err(e) => self.setup.step = Step::Failed(e),
             }

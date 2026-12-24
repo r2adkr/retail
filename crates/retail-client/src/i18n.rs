@@ -527,6 +527,8 @@ const TABLE: &[[&str; 5]] = &[
     ["Copying the programs", "프로그램 복사", "プログラムのコピー", "复制程序", "Copiando los programas"],
     ["Starting the background service", "백그라운드 서비스 시작", "バックグラウンドサービスの起動", "启动后台服务", "Iniciando el servicio en segundo plano"],
     ["Joining the network", "네트워크 참여", "ネットワークに参加", "加入网络", "Uniéndose a la red"],
+    ["Getting the newest version", "최신 버전 받기", "最新バージョンの取得", "获取最新版本", "Obteniendo la versión más reciente"],
+    ["A newer version is out. This can take a few minutes. Keep this window open.", "새 버전이 나와 있어 받는 중입니다. 몇 분 걸릴 수 있으니 이 창은 열어 두세요.", "新しいバージョンを取得しています。数分かかることがあります。このウィンドウは開いたままにしてください。", "已有新版本，正在获取。可能需要几分钟，请保持此窗口打开。", "Hay una versión más reciente. Puede tardar unos minutos. Deja esta ventana abierta."],
     ["This takes a few seconds. Keep this window open.", "몇 초면 끝납니다. 이 창은 열어 두세요.", "数秒で終わります。このウィンドウは開いたままにしてください。", "只需几秒钟。请保持此窗口打开。", "Tarda unos segundos. Deja esta ventana abierta."],
     ["Updates are not available here", "이 시스템은 업데이트를 지원하지 않습니다", "このシステムではアップデートできません", "此系统不支持更新", "Las actualizaciones no están disponibles aquí"],
     ["There are no official builds for this system.", "이 시스템용 공식 빌드가 없습니다.", "このシステム向けの公式ビルドはありません。", "此系统没有官方构建版本。", "No hay compilaciones oficiales para este sistema."],
