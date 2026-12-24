@@ -285,7 +285,9 @@ impl Notice {
     fn lines(&self, fonts: &Fonts) -> Vec<String> {
         crate::text::wrap(fonts, &self.text(), TEXT_PX, WIDTH - TEXT_X - PAD - 20.0)
             .into_iter()
-            .take(8)
+            // Enough for the longest request with the longest name, whose last
+            // words matter
+            .take(12)
             .collect()
     }
 

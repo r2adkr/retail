@@ -11,9 +11,10 @@ use retail_proto::api::{
     WireguardReach,
 };
 
+use crate::groups::Value;
 use crate::i18n::{tr, trf};
 use crate::local::{Stream, api_error, call};
-use crate::words::{Tone, few};
+use crate::words::Tone;
 
 /// Systems an installer can be made for: (`<os>-<arch>`, label)
 pub const CLIENTS: [(&str, &str); 5] = [
@@ -249,51 +250,107 @@ fn date(unix: i64) -> (i64, i64, i64) {
     (y, m, doy - (153 * mp + 2) / 5 + 1)
 }
 
-/// What a device is and does in the network, below its name
-pub fn about(s: &ServerStatus, n: &ServerNode) -> String {
-    let os = match n.os.as_str() {
+/// What a device runs, below its name
+pub fn system(n: &ServerNode) -> &str {
+    match n.os.as_str() {
         "macos" => "macOS",
         "windows" => "Windows",
         "linux" => "Linux",
         "wireguard" => "WireGuard",
         other => other,
-    };
-    let mut parts = vec![os.to_string()];
-    let mut add = |on: bool, text: &'static str| {
-        if on {
-            parts.push(tr(text).into());
-        }
-    };
-    add(n.exit_node, "Exit node");
-    add(s.helper_device == Some(n.id), "Helper node");
-    add(s.admins.contains(&n.id), "Can manage");
-    let live = |r: &&retail_proto::route::Ipv4Net| n.approved_routes.contains(r);
-    let live: Vec<_> = (n.advertised_routes.iter().filter(live))
-        .map(ToString::to_string)
-        .collect();
-    if !live.is_empty() {
-        parts.push(trf("Routes {nets}", &[("nets", &few(&live, 2))]));
     }
-    // All of them are in the form for the tags
-    if !n.tags.is_empty() {
-        let tags: Vec<_> = n.tags.iter().map(|t| format!("#{t}")).collect();
-        parts.push(few(&tags, 3));
-    }
-    parts.join(" · ")
 }
 
-/// Networks a device offers to route that wait for the administrator
-pub fn offers(n: &ServerNode) -> Option<String> {
-    let new = |r: &&retail_proto::route::Ipv4Net| !n.approved_routes.contains(r);
-    let nets: Vec<_> = (n.advertised_routes.iter().filter(new))
+/// Something about a device or a group, shown once its row is opened
+#[derive(Debug, PartialEq)]
+pub struct Detail {
+    pub label: &'static str,
+    pub value: Value,
+    /// Wants the administrator's attention
+    pub warns: bool,
+}
+
+/// All there is to know about a device besides what its row says
+pub fn about(s: &ServerStatus, n: &ServerNode) -> Vec<Detail> {
+    let mut details = Vec::new();
+    let mut add = |label, value, warns| {
+        let empty = match &value {
+            Value::Text(t) => t.is_empty(),
+            Value::List(l) => l.is_empty(),
+        };
+        if !empty {
+            details.push(Detail {
+                label: tr(label),
+                value,
+                warns,
+            });
+        }
+    };
+    let groups = crate::groups::list(&s.groups, &n.groups);
+    let groups = if groups.is_empty() {
+        Value::Text(tr("No group").into())
+    } else {
+        Value::List(groups)
+    };
+    add("Groups", groups, false);
+    let roles = [
+        (s.own == Some(n.id), "Runs the server"),
+        (n.exit_node, "Exit node"),
+        (s.helper_device == Some(n.id), "Helper node"),
+        (s.admins.contains(&n.id), "Can manage"),
+    ];
+    let roles = (roles.iter())
+        .filter(|(on, _)| *on)
+        .map(|(_, role)| tr(role).into());
+    add("Role", Value::List(roles.collect()), false);
+    if let Some(host) = cut_off(s, n) {
+        let text = "Allowed to manage, but none of its groups lets it connect to {host}.";
+        add("Role", Value::Text(trf(text, &[("host", &host)])), true);
+    }
+    let tags = n.tags.iter().map(|t| format!("#{t}")).collect();
+    add("Tags", Value::List(tags), false);
+    let live = (n.advertised_routes.iter())
+        .filter(|r| n.approved_routes.contains(r))
+        .map(ToString::to_string);
+    add("Routes", Value::List(live.collect()), false);
+    add("Waiting for approval", Value::List(waiting(n)), true);
+    add(
+        "Name on the network",
+        Value::Text(n.dns_name.clone()),
+        false,
+    );
+    let key = key_state(n).unwrap_or_default();
+    add("Key", Value::Text(key), n.expired);
+    details
+}
+
+/// What wants attention about a device, in a few words for its row
+pub fn attention(s: &ServerStatus, n: &ServerNode) -> Option<&'static str> {
+    if !waiting(n).is_empty() {
+        Some(tr("Routes to approve"))
+    } else {
+        cut_off(s, n).map(|_| tr("Can't manage yet"))
+    }
+}
+
+/// The hosting device, if this one may manage the network but not reach it
+fn cut_off(s: &ServerStatus, n: &ServerNode) -> Option<String> {
+    (s.admins.contains(&n.id))
+        .then(|| kept_from(s, n))
+        .flatten()
+}
+
+/// Whether to say on the row itself how long the key lasts
+pub fn key_soon(n: &ServerNode) -> bool {
+    n.expired || n.expires_at.is_some_and(|t| t - unix_now() < 7 * 24 * 3600)
+}
+
+/// Networks a device offers to route that wait for approval
+pub fn waiting(n: &ServerNode) -> Vec<String> {
+    (n.advertised_routes.iter())
+        .filter(|r| !n.approved_routes.contains(r))
         .map(ToString::to_string)
-        .collect();
-    (!nets.is_empty()).then(|| {
-        trf(
-            "Offers to route {nets} · not approved yet",
-            &[("nets", &few(&nets, 2))],
-        )
-    })
+        .collect()
 }
 
 /// What the hosting device is called, if none of a device's groups lets it
@@ -631,11 +688,23 @@ mod tests {
             ..Default::default()
         };
         let n = &s.nodes[0];
+        let list = |of: &[&str]| Value::List(of.iter().map(ToString::to_string).collect());
+        let said: Vec<_> = (about(&s, n).into_iter())
+            .map(|d| (d.label, d.value, d.warns))
+            .collect();
         assert_eq!(
-            about(&s, n),
-            "Linux · Helper node · Can manage · Routes 192.168.1.0/24 · #home"
+            said,
+            [
+                ("Groups", Value::Text("No group".into()), false),
+                ("Role", list(&["Helper node", "Can manage"]), false),
+                ("Tags", list(&["#home"]), false),
+                ("Routes", list(&["192.168.1.0/24"]), false),
+                ("Waiting for approval", list(&["10.0.0.0/8"]), true),
+                ("Key", Value::Text("Key expires in 3 d".into()), false),
+            ]
         );
-        assert!(offers(n).unwrap().contains("10.0.0.0/8 ·"));
+        assert_eq!((system(n), key_soon(n)), ("Linux", true));
+        assert_eq!(attention(&s, n), Some("Routes to approve"));
         assert_eq!(key_state(n).unwrap(), "Key expires in 3 d");
         assert_eq!(selectors(&s), ["*", "tag:home", "id:3"]);
         assert_eq!(

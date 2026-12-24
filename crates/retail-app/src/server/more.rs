@@ -481,7 +481,7 @@ impl Server {
     pub(super) fn acts(&self, s: &ServerStatus, n: &ServerNode) -> Vec<(&'static str, Act)> {
         let (host, me) = (s.own == Some(n.id), self.me(s) == Some(n.id));
         let mut acts = vec![(tr("Edit tags…"), Act::Tags)];
-        if server::offers(n).is_some() {
+        if !server::waiting(n).is_empty() {
             acts.push((tr("Approve routes"), Act::Approve));
         }
         if !n.approved_routes.is_empty() {
@@ -1154,34 +1154,16 @@ fn heading(text: &'static str) -> gpui::Div {
         .child(div().font_weight(FontWeight::SEMIBOLD).child(text))
 }
 
-/// The name of a device and what it is and does, with what wants attention
-pub(super) fn who(s: &ServerStatus, n: &ServerNode, me: bool, c: Colors) -> impl IntoElement {
-    let host = s.own == Some(n.id) && !me;
-    let kind = server::about(s, n);
-    let kind = if host {
-        format!("{kind} · {}", tr("Runs the server"))
-    } else {
-        kind
-    };
-    let kept = (s.admins.contains(&n.id)).then(|| server::kept_from(s, n));
-    let kept = kept.flatten().map(|host| {
-        trf(
-            "Allowed to manage, but none of its groups lets it connect to {host}.",
-            &[("host", &host)],
-        )
-    });
+/// What a device runs and what wants attention, below its name
+pub(super) fn below(s: &ServerStatus, n: &ServerNode, c: Colors) -> gpui::Div {
+    let system = server::system(n).to_string();
     div()
-        .flex_1()
-        .min_w_0()
-        .child(div().truncate().child(device(s, n)))
-        .child(prose(kind).text_xs().text_color(c.dim))
-        .children(
-            (server::offers(n).into_iter().chain(kept))
-                .map(|t| prose(t).text_xs().text_color(c.amber)),
-        )
+        .text_xs()
+        .child(div().truncate().text_color(c.dim).child(system))
+        .children(server::attention(s, n).map(|t| prose(t).text_color(c.amber)))
 }
 
-/// Whether it is connected, and how long its key lasts
+/// Whether it is connected, and that its key ends soon
 pub(super) fn state(n: &ServerNode, seen: String, dot: AnyElement, c: Colors) -> gpui::Div {
     cell(super::STATUS)
         .text_color(c.dim)
@@ -1193,10 +1175,14 @@ pub(super) fn state(n: &ServerNode, seen: String, dot: AnyElement, c: Colors) ->
                 .child(dot)
                 .child(div().min_w_0().truncate().child(seen)),
         )
-        .children(server::key_state(n).map(|t| {
-            div()
-                .text_xs()
-                .when(n.expired, |d| d.text_color(c.red))
-                .child(t)
-        }))
+        .children(
+            server::key_state(n)
+                .filter(|_| server::key_soon(n))
+                .map(|t| {
+                    div()
+                        .text_xs()
+                        .when(n.expired, |d| d.text_color(c.red))
+                        .child(t)
+                }),
+        )
 }

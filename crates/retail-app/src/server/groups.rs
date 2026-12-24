@@ -11,14 +11,16 @@ use gpui_component::input::Input;
 use gpui_component::scroll::ScrollableElement;
 use gpui_component::switch::Switch;
 use gpui_component::{Disableable, Icon, IconName, Sizable};
-use retail_client::groups::{self, Whose};
+use retail_client::groups::{self, Value, Whose};
 use retail_client::i18n::{tr, trf};
-use retail_client::server::invite_title;
+use retail_client::server::{Detail, invite_title};
 use retail_client::words;
 use retail_proto::api::ServerStatus;
 use retail_proto::group::{self, Group, MINE, Reach};
 
-use super::{Editing, MENU, Said, Server, Step, cell, explained, item, notice, row, table, title};
+use super::{
+    Editing, MENU, Part, Said, Server, Step, cell, explained, item, notice, row, said, table, title,
+};
 use crate::view::{Colors, prose};
 
 /// Widths of the columns beside the group's name and what it reaches
@@ -54,20 +56,42 @@ pub fn fill_in(s: &mut ServerStatus) {
     }
 }
 
-/// A column that may list a lot: the start of it. The form shows the rest.
-fn few_of(list: &str) -> gpui::Div {
-    let names: Vec<String> = list.split(", ").map(|n| words::cut(n, 20)).collect();
-    prose(words::few(&names, 3)).flex_1().min_w_0().text_sm()
+/// A column that may list a lot: the first, and how many more there are
+fn first_of(names: &[String], none: &'static str, c: Colors) -> gpui::Div {
+    let Some(first) = names.first() else {
+        return div().text_sm().text_color(c.dim).child(none);
+    };
+    let more = names.len() - 1;
+    div()
+        .min_w_0()
+        .flex()
+        .text_sm()
+        .child(div().min_w_0().truncate().child(first.clone()))
+        .when(more > 0, |d| {
+            d.child(div().flex_none().child(words::and_more("", more)))
+        })
 }
 
 /// The groups `ids` as a column of a table
-pub fn names_cell(s: &ServerStatus, ids: &[i64], c: Colors) -> impl IntoElement {
-    let names = groups::names(&s.groups, ids);
-    if names.is_empty() {
-        few_of(tr("No group")).text_color(c.dim)
-    } else {
-        few_of(&names)
+pub fn names_cell(s: &ServerStatus, ids: &[i64], c: Colors) -> gpui::Div {
+    first_of(&groups::list(&s.groups, ids), tr("No group"), c)
+}
+
+/// What a group allows and who is in it, once its row is opened
+fn facts(s: &ServerStatus, g: &Group) -> Vec<Detail> {
+    let fact = |label, value| Detail {
+        label,
+        value,
+        warns: false,
+    };
+    let mut facts = Vec::new();
+    if g.id != MINE {
+        let allowed = groups::permissions(s, None, &[g.id]).into_iter();
+        facts.extend(allowed.map(|p| fact(p.label, p.what)));
     }
+    let members = groups::members(s, g.id).map(|n| groups::device(s, n));
+    facts.push(fact(tr("Devices"), Value::List(members.collect())));
+    facts
 }
 
 /// Said with a code: the groups of whoever joins with it
@@ -130,6 +154,7 @@ impl Server {
         if let Some(Ok(s)) = &self.status
             && let Some(ids) = whose.groups(s)
         {
+            self.listed = false;
             self.chosen = ids.to_vec();
             self.regrouping = Some((whose, ids.to_vec()));
         }
@@ -303,31 +328,23 @@ impl Server {
                     }))
             })
         });
-        row(c)
+        let key = (Part::Groups, id);
+        let cells = div()
             .map(|d| {
                 if id == MINE {
                     let always = tr("Every permission, always. This group can't be changed.");
-                    return d.child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .child(name)
-                            .child(prose(always).text_xs().text_color(c.dim)),
-                    );
+                    let always = prose(always).text_xs().text_color(c.dim);
+                    return d.child(self.folded(key, name, Some(always), c, cx));
                 }
-                let reach = groups::reach(s, g);
-                d.child(div().flex_1().min_w_0().truncate().child(name))
-                    .child(
-                        few_of(reach.as_deref().unwrap_or(tr("None")))
-                            .when(reach.is_none(), |d| d.text_color(c.dim)),
-                    )
+                d.child(self.folded(key, name, None, c, cx))
+                    .child(first_of(&groups::targets(s, g), tr("None"), c).flex_1())
             })
             .child(mark(FILES, g.files))
             .child(mark(SSH, g.ssh))
             .child(mark(EXIT, g.exit_node))
-            .child(cell(COUNT).child(groups::members(s, id).count().to_string()))
-            .child(cell(MENU).children(menu))
-            .into_any_element()
+            .child(cell(COUNT).child(groups::members(s, id).count().to_string()));
+        let menu = cell(MENU).children(menu);
+        self.folding(key, cells, menu, || facts(s, g), c, cx)
     }
 
     /// The groups to choose from, those chosen in blue
@@ -412,7 +429,7 @@ impl Server {
                             .children(way_back.map(|text| {
                                 notice(text, c.amber).debug_selector(|| "way-back".into())
                             }))
-                            .child(self.allowed(s, id, c))
+                            .child(self.allowed(s, id, c, cx))
                     }
                     Whose::Invite(_) => d
                         .child(self.choice(s, tr("Devices that join go in"), c, cx))
@@ -437,33 +454,48 @@ impl Server {
 
     /// What the device `of` may do in the groups chosen, and which of them
     /// allows it
-    fn allowed(&self, s: &ServerStatus, of: i64, c: Colors) -> AnyElement {
+    fn allowed(&self, s: &ServerStatus, of: i64, c: Colors, cx: &mut Context<Self>) -> AnyElement {
         if self.chosen.is_empty() {
             let none = tr("In no group, a device can only answer others.");
             return notice(none.into(), c.gray).into_any_element();
+        }
+        let list = div().flex().flex_col().gap_2().child(
+            div().flex().ml(px(-8.)).child(
+                Button::new("listed")
+                    .debug_selector(|| "listed".into())
+                    .ghost()
+                    .small()
+                    .icon(if self.listed {
+                        IconName::ChevronDown
+                    } else {
+                        IconName::ChevronRight
+                    })
+                    .label(tr("Permissions"))
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.listed = !this.listed;
+                        cx.notify();
+                    })),
+            ),
+        );
+        if !self.listed {
+            return list.into_any_element();
         }
         let permissions = groups::permissions(s, Some(of), &self.chosen);
         let rows = permissions.into_iter().map(|p| {
             let value = div().flex_1().min_w_0();
             row(c)
+                .items_start()
                 .child(cell(PERMISSION).text_color(c.dim).child(prose(p.label)))
-                .child(match p.what {
-                    Some(what) => {
-                        let from = trf("from {groups}", &[("groups", &p.from)]);
-                        value
-                            .child(prose(what))
-                            .child(prose(from).text_xs().text_color(c.dim))
-                    }
-                    None => value.text_color(c.dim).child(tr("None")),
+                .child({
+                    let from = (p.what != Value::List(vec![]))
+                        .then(|| trf("from {groups}", &[("groups", &p.from)]));
+                    value
+                        .child(said(p.what, c))
+                        .children(from.map(|t| prose(t).mt_1().text_xs().text_color(c.dim)))
                 })
                 .into_any_element()
         });
-        div()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .child(small(tr("Permissions"), c))
-            .child(table([], rows.collect(), c))
+        list.child(table([], rows.collect(), c))
             .children(groups::rules_note(s).map(|t| small(t, c)))
             .into_any_element()
     }

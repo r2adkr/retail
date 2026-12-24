@@ -31,9 +31,18 @@ fn device(dir: &Path) -> Arc<Backend> {
     Arc::new(b.unwrap())
 }
 
+/// One that nothing else takes before it is used, or between a stop and the
+/// next start: below those that systems give out by themselves
 fn free_port() -> u16 {
-    let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().port()
+    use std::sync::atomic::{AtomicU16, Ordering};
+    static NEXT: AtomicU16 = AtomicU16::new(0);
+    let first = 20_000 + (std::process::id() % 100) as u16 * 100;
+    loop {
+        let port = first + NEXT.fetch_add(1, Ordering::Relaxed);
+        if std::net::TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
 }
 
 async fn serve(dir: &Path, port: u16) -> Server {
@@ -91,6 +100,8 @@ async fn host(b: &Arc<Backend>, port: u16, join: bool) {
         let e = format!("{e:#}");
         assert!(join && !e.contains("registration rejected"), "{e}");
         assert!(!e.contains("different server key"), "{e}");
+        assert!(b.host.pin().await.is_some(), "it does not run: {e}");
+        eprintln!("hosting on {port}, but not connected: {e}");
     }
 }
 

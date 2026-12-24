@@ -23,7 +23,6 @@ h1{font-size:15px;margin:0;font-weight:650}
 .side-bar nav button[aria-current] svg{color:var(--accent)}
 .side-bar .n{margin-left:auto;font-size:12px;font-weight:400;color:var(--dim)}
 .side-bar .n.alert{width:8px;height:8px;border-radius:50%;background:var(--amber)}
-.side-bar footer{margin-top:auto;padding:14px 10px 2px;font-size:12px;color:var(--dim);overflow-wrap:anywhere}
 main{padding:24px 28px 56px;max-width:1080px;width:100%}
 .head{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:0 0 16px;min-height:34px}
 .head>:first-child{flex:1 1 auto}
@@ -72,6 +71,13 @@ button:disabled{opacity:.5;cursor:default}
 .muted{color:var(--dim)}
 .small{font-size:12.5px}
 .empty{color:var(--dim);padding:14px 0}
+.fold{display:inline-flex;align-items:baseline;gap:6px;padding:0;border:0;background:none!important;color:inherit;font:inherit;text-align:left;white-space:normal;overflow-wrap:anywhere;min-width:0}
+.fold::before,.opens>summary::before{content:"";flex:none;width:6px;height:6px;margin:0 3px 0 1px;border:solid var(--dim);border-width:0 1.5px 1.5px 0;transform:translateY(-2px) rotate(-45deg)}
+.fold[aria-expanded=true]::before,.opens[open]>summary::before{transform:translateY(-3px) rotate(45deg)}
+.unfolded{grid-column:1/-1;flex:1 1 100%;padding:2px 0 6px 18px}
+@media(min-width:561px){.unfolded .perms{grid-template-columns:160px 1fr}}
+.opens>summary{display:flex;align-items:baseline;gap:6px;list-style:none;cursor:pointer;font-weight:600;margin-top:14px}
+.opens>summary::-webkit-details-marker{display:none}
 details.menu{position:relative}
 details.menu>summary{list-style:none}
 details.menu>summary::-webkit-details-marker{display:none}
@@ -88,7 +94,7 @@ details.menu>summary::-webkit-details-marker{display:none}
 .field input:focus,.field select:focus{border-color:var(--accent)}
 .field select{font:inherit;border:1px solid var(--line);background:var(--card);color:var(--text);border-radius:9px;padding:8px 10px;outline:none}
 .pill.bad{background:var(--warn-soft);color:var(--bad)}
-.meta.warn{color:var(--warn)}
+.meta.warn,.attention{color:var(--warn)}
 .code{font:12px ui-monospace,Consolas,monospace;background:var(--chip);padding:8px 10px;border-radius:9px;overflow-wrap:anywhere;max-height:96px;overflow:auto}
 .share{display:flex;gap:14px;align-items:flex-start;flex-wrap:wrap}
 .share .qr{width:148px;height:148px;background:#fff;border-radius:10px;padding:6px;flex:none}
@@ -97,7 +103,7 @@ details.menu>summary::-webkit-details-marker{display:none}
 .pick{max-height:45vh;overflow:auto}
 .pick label{display:flex;align-items:center;gap:10px;padding:8px 0;border-top:1px solid var(--line);color:var(--text);font-size:14px}
 .pick label:first-child{border-top:0}
-.pick .meta{display:block}
+.pick .meta{display:block;overflow-wrap:anywhere}
 .field .pick{max-height:none}
 .pick .sub{color:var(--dim);font-size:12.5px;padding:10px 0 2px;border-top:1px solid var(--line)}
 .say:not(:empty){margin-top:12px}
@@ -112,9 +118,10 @@ details.menu>summary::-webkit-details-marker{display:none}
 .addrule input{flex:1 1 160px}
 .chips{display:flex;flex-wrap:wrap;align-items:center;gap:4px 6px;padding:0;border:0;background:none;color:var(--dim);font-size:12.5px;text-align:left;white-space:normal}
 .chip{font-size:12px;padding:0 8px;border:1px solid var(--line);border-radius:99px;color:var(--text);overflow-wrap:anywhere}
+.chip.attention{color:var(--warn);border-color:currentColor}
 .chip.none{border-style:dashed;color:var(--dim)}
-.chips:hover .chip{border-color:var(--accent)}
-.perms{display:grid;grid-template-columns:max-content 1fr;gap:2px 14px;margin:4px 0 0;font-size:12.5px}
+button.chips:hover .chip{border-color:var(--accent)}
+.perms{display:grid;grid-template-columns:max-content 1fr;gap:6px 14px;margin:4px 0 0;font-size:12.5px}
 .perms dt{color:var(--dim)}.perms dd{margin:0;overflow-wrap:anywhere}
 .tag{font-size:12px;padding:1px 7px;border-radius:99px;background:var(--chip);color:var(--dim)}
 .file{display:flex;align-items:center;justify-content:space-between;gap:10px}
@@ -131,7 +138,6 @@ dialog h3{margin:0 0 4px;font-size:17px;overflow-wrap:anywhere}
 .side-bar nav{display:flex;overflow-x:auto;scrollbar-width:none}
 .side-bar nav button{flex:none;padding:7px 10px}
 .side-bar nav svg,.side-bar .n:not(.alert){display:none}
-.side-bar footer{display:none}
 main{padding:18px 14px 48px}
 .table>.cols{display:none}
 .table>.row{display:flex;flex-wrap:wrap;gap:6px 14px}
@@ -157,7 +163,6 @@ main{padding:18px 14px 48px}
 <button type="button" data-part="connection"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.6 2.6 3.8 5.6 3.8 9S14.6 18.4 12 21c-2.6-2.6-3.8-5.6-3.8-9S9.4 5.6 12 3z"/></svg><span data-t>Connection</span><span class="n" id="n-connection"></span></button>
 <button type="button" data-part="backup"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16v13H4zM3 3h18v4H3zM10 11h4"/></svg><span data-t>Backup</span><span class="n" id="n-backup"></span></button>
 </nav>
-<footer id="meshNote"></footer>
 </div>
 <main>
 <div id="error" class="notice" role="alert" hidden></div>
@@ -300,7 +305,6 @@ const TR={
 "Allow managing from this device":["이 기기에서 관리 허용","このデバイスからの管理を許可","允许从此设备管理","Permitir gestionar desde este dispositivo"],
 "Remove device":["기기 제거","デバイスを削除","移除设备","Quitar dispositivo"],
 "No devices have joined yet.":["아직 참여한 기기가 없습니다.","まだ参加したデバイスはありません。","还没有设备加入。","Aún no se ha unido ningún dispositivo."],
-"Devices allowed to manage can open this page at {url} while connected to retail.":["관리를 허용한 기기는 retail에 연결된 상태에서 {url} 로 이 페이지를 열 수 있습니다.","管理を許可したデバイスは、retail に接続中に {url} でこのページを開けます。","获准管理的设备在连接 retail 时可通过 {url} 打开此页面。","Los dispositivos con permiso pueden abrir esta página en {url} mientras estén conectados a retail."],
 "Invite '{name}'":["'{name}' 초대","招待「{name}」","邀请“{name}”","Invitación «{name}»"],
 "Make a new code for '{name}'? The old code and installers that contain it stop working; devices that already joined stay.":["'{name}' 초대의 새 코드를 만듭니다. 이전 코드와 그 코드가 든 설치 파일은 더 이상 쓸 수 없고, 이미 참여한 기기는 그대로입니다.","「{name}」の新しいコードを作成しますか？以前のコードとそれを含むインストーラーは使えなくなります。参加済みのデバイスはそのままです。","要为“{name}”生成新代码吗？旧代码和包含它的安装程序将失效；已加入的设备不受影响。","¿Crear un código nuevo para «{name}»? El código anterior y los instaladores que lo contienen dejarán de funcionar; los dispositivos ya unidos se quedan."],
 "New code made":["새 코드를 만들었습니다","新しいコードを作成しました","已生成新代码","Código nuevo creado"],
@@ -413,6 +417,17 @@ const TR={
 "Rule removed":["규칙을 삭제했습니다","ルールを削除しました","已删除规则","Regla quitada"],
 "Edit tags…":["태그 편집…","タグを編集…","编辑标签…","Editar etiquetas…"],
 "Tags for {host}, separated by commas (e.g. server, family):":["{host}의 태그를 쉼표로 구분해 입력하세요 (예: server, family):","{host} のタグをカンマ区切りで入力してください（例: server, family）:","输入 {host} 的标签，用逗号分隔（例如 server, family）：","Etiquetas de {host}, separadas por comas (p. ej. server, family):"],
+"Runs the server":["서버 실행 중","サーバーを実行中","运行服务器","Ejecuta el servidor"],
+"{names} and {n} more":["{names} 및 +{n}","{names} ほか{n}件","{names} 等另外 {n} 个","{names} y {n} más"],
+"Waiting for approval":["승인 대기 중","承認待ち","等待批准","Por aprobar"],
+"Manages at":["관리 주소","管理用アドレス","管理地址","Administra en"],
+"Role":["역할","役割","角色","Función"],
+"Tags":["태그","タグ","标签","Etiquetas"],
+"Routes":["라우팅","ルーティング","路由","Rutas"],
+"Key":["키","キー","密钥","Clave"],
+"Name on the network":["네트워크 이름","ネットワークでの名前","网络中的名称","Nombre en la red"],
+"Routes to approve":["승인할 라우팅이 있음","承認待ちのルーティングあり","有待批准的路由","Rutas por aprobar"],
+"Can't manage yet":["아직 관리할 수 없음","まだ管理できません","尚无法管理","Aún no puede administrar"],
 "Tags saved":["태그를 저장했습니다","タグを保存しました","标签已保存","Etiquetas guardadas"],
 "Use as helper node":["보조 노드로 쓰기","補助ノードとして使う","用作辅助节点","Usar como nodo auxiliar"],
 "Stop using as helper node":["보조 노드 해제","補助ノードの使用をやめる","停止用作辅助节点","Dejar de usar como nodo auxiliar"],
@@ -430,7 +445,6 @@ const TR={
 "{host} is the helper node now":["이제 {host} 기기가 보조 노드입니다","{host} が補助ノードになりました","{host} 现在是辅助节点","{host} es ahora el nodo auxiliar"],
 "Helper node removed":["보조 노드를 해제했습니다","補助ノードを解除しました","已移除辅助节点","Nodo auxiliar quitado"],
 "Routes {nets}":["라우팅 {nets}","ルーティング {nets}","路由 {nets}","Enruta {nets}"],
-"Offers to route {nets} · not approved yet":["{nets} 라우팅을 제공함 · 아직 승인하지 않음","{nets} のルーティングを提供 · まだ承認していません","提供 {nets} 的路由 · 尚未批准","Ofrece enrutar {nets} · aún sin aprobar"],
 "Approve routes":["라우팅 승인","ルーティングを承認","批准路由","Aprobar rutas"],
 "Stop routing its networks":["라우팅 승인 취소","ルーティングの承認を取り消す","取消路由批准","Dejar de enrutar sus redes"],
 "{host} will route {nets} for the other devices. Devices with full access to {host} can then reach the hosts there. Continue?":["다른 기기가 {host} 기기를 거쳐 {nets} 네트워크에 접속할 수 있게 합니다. {host}에 제한 없이 연결할 수 있는 모든 기기에 적용됩니다. 계속할까요?","{host} が他のデバイスのために {nets} をルーティングします。{host} に制限なくアクセスできるデバイスは、そのネットワークの機器に接続できるようになります。続けますか？","{host} 将为其他设备路由 {nets}。可不受限制访问 {host} 的设备将能访问该网络中的主机。继续吗？","{host} enrutará {nets} para los demás dispositivos. Los que tengan acceso completo a {host} podrán llegar a los equipos de esa red. ¿Continuar?"],
@@ -515,6 +529,16 @@ function copy(text){navigator.clipboard?.writeText(text).then(()=>toast(t("Copie
 function closeMenus(except){document.querySelectorAll("details.menu[open]").forEach(d=>{if(d!==except)d.open=false})}
 document.addEventListener("click",e=>{if(!e.target.closest("details.menu"))closeMenus()});
 document.addEventListener("toggle",e=>{if(e.target.matches?.("details.menu")&&e.target.open)closeMenus(e.target)},true);
+// Rows say only what is needed at a glance; a click on the name shows the rest.
+// Which are open is kept here, as the page is drawn anew every few seconds.
+const unfolded=new Set();
+function unfold(key){unfolded.has(key)?unfolded.delete(key):unfolded.add(key);render();document.querySelector(`[data-fold="${key}"]`)?.focus()}
+const fold=(key,name)=>`<button class="fold" data-fold="${key}" aria-expanded="${unfolded.has(key)}" onclick="unfold('${key}')"><span>${name}</span></button>`;
+// The first `n` of a list, and how many more there are
+const andMore=(names,n)=>t("{names} and {n} more",{names,n});
+const few=(list,n)=>list.length>n?andMore(list.slice(0,n).join(", "),list.length-n):list.join(", ");
+// Names each in a frame of its own: a name may take several words
+const chipList=(names,cls="")=>`<span class="chips">${names.map(n=>`<span class="chip${cls}">${esc(n)}</span>`).join("")}</span>`;
 const menu=(label,items,cls="")=>`<details class="menu"><summary class="btn ${cls}" aria-label="${label==="⋯"?esc(t("More")):esc(label)}">${esc(label)}</summary><div class="pop">${items}</div></details>`;
 function expires(at){if(at>=9e18)return t("Never expires");const h=Math.round((at-Date.now()/1000)/3600);return h<=0?t("Expired"):h<48?t("Expires in {n} h",{n:h}):t("Expires in {n} d",{n:Math.round(h/24)})}
 function keyExpires(at){const h=Math.round((at-Date.now()/1000)/3600);return h<48?t("Key expires in {n} h",{n:Math.max(h,1)}):t("Key expires in {n} d",{n:Math.round(h/24)})}
@@ -545,17 +569,17 @@ function networks(reach,of){return view.server.nodes.filter(n=>n.id!==of&&reach.
 // by which of them. The networks come last, and only if there are any.
 function permissions(of,ids,from){
   const devices=by=>[...new Set(by.flatMap(targets))],nets=by=>networks(by.map(g=>g.reach),of);
-  const first=devices(groupsIn(ids)).join(", ");
+  const first=devices(groupsIn(ids)).join();
   const rows=[["Connects to",()=>true,devices],["Sends files to",g=>g.files,devices],["Opens terminals on",g=>g.ssh,devices],["Uses the internet through",g=>g.exit_node,devices],["Reaches the networks",()=>true,nets]]
     // The WireGuard app only connects
     .slice(0,view.server.nodes.find(n=>n.id===of)?.wireguard?1:5).map(([label,allows,covered])=>{
     let by=groupsIn(ids).filter(g=>allows(g)&&covered([g]).length);
     // Every device is all there is to say
     const all=by.find(g=>g.reach.all);if(all)by=[all];
-    const what=covered(by).join(", ");
+    const list=covered(by),what=list.length;
     if(!what&&covered===nets)return"";
-    const same=label!=="Connects to"&&what===first&&what.includes(", ");
-    return`<dt>${esc(t(label))}</dt><dd>${what?esc(same?t("The same devices"):what):`<span class="muted">${esc(t("None"))}</span>`}${what&&from?` <span class="muted">·&nbsp;${esc(t("from {groups}",{groups:by.map(groupName).join(", ")}))}</span>`:""}</dd>`});
+    const same=label!=="Connects to"&&what>1&&list.join()===first;
+    return`<dt>${esc(t(label))}</dt><dd>${what?same?esc(t("The same devices")):chipList(list):`<span class="muted">${esc(t("None"))}</span>`}${what&&from?` <span class="muted">·&nbsp;${esc(t("from {groups}",{groups:by.map(groupName).join(", ")}))}</span>`:""}</dd>`});
   return`<dl class="perms">${rows.join("")}</dl>`;
 }
 // What to know about the groups chosen, said below them
@@ -584,9 +608,9 @@ function merged(opened,mine,now){
 }
 const tick=(attrs,on,label,meta)=>`<label><input type="checkbox" ${attrs}${on?" checked":""}><span class="main"><span class="name">${esc(label)}</span>${meta?`<span class="meta">${esc(meta)}</span>`:""}</span></label>`;
 const ticked=id=>[...$(id).querySelectorAll("input:checked")].map(e=>Number(e.value));
-function groupTicks(id,ids,changed){return`<div class="pick" id="${id}" onchange="${changed}">${view.server.groups.map(g=>tick(`value="${g.id}"`,ids.includes(g.id),groupName(g),`${t("Connects to")}: ${targets(g).join(", ")||t("None")}`)).join("")}</div>`}
+function groupTicks(id,ids,changed){return`<div class="pick" id="${id}" onchange="${changed}">${view.server.groups.map(g=>tick(`value="${g.id}"`,ids.includes(g.id),groupName(g),`${t("Connects to")}: ${few(targets(g),2)||t("None")}`)).join("")}</div>`}
 // The groups of a device or an invite, which open what changes them
-function groupChips(ids,open){return`<button class="chips" title="${esc(t("Change groups…"))}" onclick="${open}">${groupsIn(ids).map(g=>`<span class="chip">${esc(groupName(g))}</span>`).join("")||`<span class="chip none">${esc(t("No group"))}</span>`}</button>`}
+function groupChips(ids,open){return`<button class="chips" title="${esc(t("Change groups…"))}" onclick="${open}">${groupsIn(ids).slice(0,1).map(g=>`<span class="chip">${esc(groupName(g))}</span>${groupsIn(ids).length>1?`<span>${esc(andMore("",groupsIn(ids).length-1).trim())}</span>`:""}`).join("")||`<span class="chip none">${esc(t("No group"))}</span>`}</button>`}
 // The device with the server, if the groups of the device `id` keep it from
 // connecting there
 function keptFrom(id,{own,nodes,groups}=view.server){
@@ -621,7 +645,6 @@ function render(){
   $("#error").hidden=true;
   $("#meshCidrCurrent").textContent=currentMeshCidr();
   $("#state").textContent=t(s.running?"Running":"Off");$("#state").className="pill"+(s.running?" on":"");
-  $("#meshNote").textContent=s.running&&view.mesh_url?t("Devices allowed to manage can open this page at {url} while connected to retail.",{url:view.mesh_url}):"";
   showPart();
   if(!s.running){
     $("#stopBox").innerHTML="";
@@ -669,17 +692,18 @@ function render(){
     const helper=s.helper_device===n.id;
     const kept=allowed&&keptFrom(n.id);
     const open=`openGroupsOf('nodes',${n.id})`;
-    const tags=(n.tags||[]).map(g=>`<span class="tag">#${esc(g)}</span>`).join("");
     const adv=n.advertised_routes||[],ok=n.approved_routes||[];
     const live=adv.filter(r=>ok.includes(r)),waiting=adv.filter(r=>!ok.includes(r));
     const keyMenu=self?"":n.expired||n.expires_at!=null?`<button onclick="renewKey(${k},false)">${esc(t("Renew key"))}</button><button onclick="renewKey(${k},true)">${esc(t("Key never expires"))}</button>`:s.key_expiry_days?`<button onclick="renewKey(${k},false)">${esc(t("Key expires as set for the network"))}</button>`:"";
     const routeMenu=(waiting.length?`<button onclick="approveRoutes(${k})">${esc(t("Approve routes"))}</button>`:"")+(ok.length?`<button onclick="stopRoutes(${k})">${esc(t("Stop routing its networks"))}</button>`:"");
-    return`<div class="row"><div class="name-cell"><div class="name"><span><span class="dot${n.online?" on":""}"></span> ${esc(n.hostname)}</span>${self?`<span class="pill">${esc(t("This device"))}</span>`:""}${n.expired?`<span class="pill bad">${esc(t("Key expired"))}</span>`:""}${n.exit_node?`<span class="pill">${esc(t("Exit node"))}</span>`:""}${live.length?`<span class="pill on">${esc(t("Routes {nets}",{nets:live.join(", ")}))}</span>`:""}${helper?`<span class="pill on">${esc(t("Helper node"))}</span>`:""}${allowed&&!self?`<span class="pill on">${esc(t("Can manage"))}</span>`:""}${tags}</div>
-    <div class="meta">${esc([OS[n.os]||n.os,n.dns_name].filter(Boolean).join(" · "))}</div>
-    ${waiting.length?`<div class="meta warn">${esc(t("Offers to route {nets} · not approved yet",{nets:waiting.join(", ")}))}</div>`:""}${kept?`<div class="meta warn">${esc(t("Allowed to manage, but none of its groups lets it connect to {host}.",{host:kept}))}</div>`:""}
+    const key=n.expires_at!=null&&!n.expired,soon=key&&n.expires_at-Date.now()/1000<7*86400;
+    const roles=[[self,"Runs the server"],[n.exit_node,"Exit node"],[helper,"Helper node"],[allowed,"Can manage"]].filter(r=>r[0]).map(r=>t(r[1]));
+    const more=()=>`<dl class="perms unfolded">${[["Groups",n.groups.length?groupsIn(n.groups).map(groupName):t("No group")],["Role",roles],["Role",kept&&t("Allowed to manage, but none of its groups lets it connect to {host}.",{host:kept}),true],["Manages at",allowed&&!self&&view.mesh_url],["Tags",(n.tags||[]).map(g=>"#"+g)],["Routes",live],["Waiting for approval",waiting,true],["Name on the network",n.dns_name],["Key",n.expired?t("Key expired"):key&&keyExpires(n.expires_at)]].filter(r=>r[1]?.length).map(([label,what,warn])=>`<dt>${esc(t(label))}</dt><dd${warn?' class="attention"':""}>${Array.isArray(what)?chipList(what,warn?" attention":""):esc(what)}</dd>`).join("")}</dl>`;
+    return`<div class="row"><div class="name-cell"><div class="name">${fold("n"+n.id,`<span class="dot${n.online?" on":""}"></span> ${esc(n.hostname)}`)}${self?`<span class="pill">${esc(t("This device"))}</span>`:""}${n.expired?`<span class="pill bad">${esc(t("Key expired"))}</span>`:""}</div>
+    <div class="meta">${esc(OS[n.os]||n.os)}${waiting.length||kept?` · <span class="attention">${esc(t(waiting.length?"Routes to approve":"Can't manage yet"))}</span>`:""}</div>
     </div><div>${groupChips(n.groups,open)}</div><div class="small">${esc(n.ip)}</div>
-    <div class="small${n.online?"":" muted"}">${esc(n.online?t("Connected"):ago(n.last_seen))}${n.expires_at!=null&&!n.expired?`<div class="meta">${esc(keyExpires(n.expires_at))}</div>`:""}</div>
-    <div class="side">${menu("⋯",`<button onclick="${open}">${esc(t("Change groups…"))}</button><button onclick="editTags(${k})">${esc(t("Edit tags…"))}</button>${routeMenu}${keyMenu}${self?"":`<button onclick="setAdmin(${k},${!allowed})">${esc(t(allowed?"Stop allowing management":"Allow managing from this device"))}</button><button onclick="setHelper(${k},${!helper})">${esc(t(helper?"Stop using as helper node":"Use as helper node"))}</button><button class="danger" onclick="removeNode(${k})">${esc(t("Remove device"))}</button>`}`,"icon")}</div></div>`}).join(""):`<div class="empty">${esc(t("No devices have joined yet."))}</div>`;
+    <div class="small${n.online?"":" muted"}">${esc(n.online?t("Connected"):ago(n.last_seen))}${soon?`<div class="meta">${esc(keyExpires(n.expires_at))}</div>`:""}</div>
+    <div class="side">${menu("⋯",`<button onclick="${open}">${esc(t("Change groups…"))}</button><button onclick="editTags(${k})">${esc(t("Edit tags…"))}</button>${routeMenu}${keyMenu}${self?"":`<button onclick="setAdmin(${k},${!allowed})">${esc(t(allowed?"Stop allowing management":"Allow managing from this device"))}</button><button onclick="setHelper(${k},${!helper})">${esc(t(helper?"Stop using as helper node":"Use as helper node"))}</button><button class="danger" onclick="removeNode(${k})">${esc(t("Remove device"))}</button>`}`,"icon")}</div>${unfolded.has("n"+n.id)?more():""}</div>`}).join(""):`<div class="empty">${esc(t("No devices have joined yet."))}</div>`;
   const late=nodes.filter(n=>n.removal_pending).map(device);
   $("#pendingNote").hidden=!late.length;
   $("#pendingNote").textContent=late.length?t("Not told of the last removal yet: {hosts}. They will be as soon as they reach the server; until then they may still talk to the removed device directly.",{hosts:late.join(", ")}):"";
@@ -725,7 +749,7 @@ function renderGroups(s){
   $("#rulesNote").hidden=!s.acl;
   $("#groups").innerHTML=s.groups.map(g=>{
     const members=nodes.filter(n=>n.groups.includes(g.id)),n=members.length,mine=g.id===MINE;
-    return`<div class="item"><div class="main"><div class="name">${esc(groupName(g))} <span class="pill" title="${esc(members.map(device).join(", "))}">${esc(t(n===1?"1 device":"{n} devices",{n}))}</span></div>${mine?`<div class="meta">${esc(t("Every permission, always. This group can't be changed."))}</div>`:permissions(null,[g.id])}</div>
+    return`<div class="item"><div class="main"><div class="name">${fold("g"+g.id,esc(groupName(g)))} <span class="pill">${esc(t(n===1?"1 device":"{n} devices",{n}))}</span></div>${mine?`<div class="meta">${esc(t("Every permission, always. This group can't be changed."))}</div>`:unfolded.has("g"+g.id)?"":`<div class="meta">${esc(t("Connects to"))}: ${esc(few(targets(g),2)||t("None"))}</div>`}${unfolded.has("g"+g.id)?`<div class="unfolded">${mine?"":permissions(null,[g.id])}<dl class="perms"><dt>${esc(t("Devices"))}</dt><dd>${members.length?chipList(members.map(device)):esc(t("None"))}</dd></dl></div>`:""}</div>
     ${mine?"":`<div class="side"><button onclick="openGroup(${g.id})">${esc(t("Edit group"))}</button>${g.id===GUESTS?"":menu("⋯",`<button class="danger" onclick="deleteGroup(${g.id})">${esc(t("Delete group"))}</button>`,"icon")}</div>`}</div>`}).join("");
 }
 // The group in the editor, as it was when opened. A new one has the id 0.
@@ -788,7 +812,8 @@ function drawGroupsOf(){
   if(invite){$("#ofSay").innerHTML=groupsNote(ids);return}
   // Nothing new for a device that is among the administrator's own already
   const note=ids.includes(MINE)&&!changing.had.includes(MINE)?groupsNote(ids):"";
-  $("#ofSay").innerHTML=note+(ids.length?`<h4>${esc(t("Permissions"))}</h4>${permissions(changing.id,ids,true)}${view.server.acl?`<p class="muted small" style="margin-top:8px">${esc(t("Access rules are on: a connection also needs a rule that allows it, whatever the groups say."))}</p>`:""}`:`<p class="muted small">${esc(t("In no group, a device can only answer others."))}</p>`)+wayBack(changing.id,ids);
+  const open=$("#ofSay details")?.open;
+  $("#ofSay").innerHTML=note+(ids.length?`<details class="opens"${open?" open":""}><summary>${esc(t("Permissions"))}</summary>${permissions(changing.id,ids,true)}</details>${view.server.acl?`<p class="muted small" style="margin-top:8px">${esc(t("Access rules are on: a connection also needs a rule that allows it, whatever the groups say."))}</p>`:""}`:`<p class="muted small">${esc(t("In no group, a device can only answer others."))}</p>`)+wayBack(changing.id,ids);
 }
 async function saveGroupsOf(){$("#ofSave").disabled=true;
   const {what,id,had}=changing;

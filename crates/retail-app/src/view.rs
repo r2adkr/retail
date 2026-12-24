@@ -1572,6 +1572,12 @@ mod tests {
         server.update(cx, |s, cx| s.answer(hosted(), cx));
         cx.run_until_parked();
         assert!(cx.debug_bounds("node-3").is_some());
+        // What else there is to know of a device opens on a click, and closes
+        assert!(cx.debug_bounds("facts").is_none());
+        click(cx, "unfold-Devices-3");
+        assert!(cx.debug_bounds("facts").is_some());
+        click(cx, "unfold-Devices-3");
+        assert!(cx.debug_bounds("facts").is_none());
         click(cx, "Invites");
         assert!(cx.debug_bounds("invite-5").is_some());
         assert!(cx.debug_bounds("node-3").is_none());

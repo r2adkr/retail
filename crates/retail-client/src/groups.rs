@@ -21,8 +21,21 @@ pub fn name(g: &Group) -> String {
 /// The groups `ids`, by name, in the order the server lists them. Empty for
 /// none.
 pub fn names(all: &[Group], ids: &[i64]) -> String {
-    let names: Vec<_> = (all.iter().filter(|g| ids.contains(&g.id)).map(name)).collect();
-    names.join(", ")
+    list(all, ids).join(", ")
+}
+
+/// The same, one by one
+pub fn list(all: &[Group], ids: &[i64]) -> Vec<String> {
+    (all.iter().filter(|g| ids.contains(&g.id)).map(name)).collect()
+}
+
+/// Something said, or several names: these are shown apart from each other,
+/// as a name may hold spaces and commas
+#[derive(Debug, Clone, PartialEq)]
+pub enum Value {
+    Text(String),
+    /// Empty: nothing
+    List(Vec<String>),
 }
 
 /// `id` put in or taken out of a choice of groups
@@ -73,8 +86,7 @@ pub fn note(all: &[Group], ids: &[i64]) -> Option<Note> {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Permission {
     pub label: &'static str,
-    /// `None`: nothing
-    pub what: Option<String>,
+    pub what: Value,
     pub from: String,
 }
 
@@ -89,7 +101,7 @@ pub fn device(s: &ServerStatus, n: &ServerNode) -> String {
 }
 
 /// What the devices a group reaches are called
-fn targets(s: &ServerStatus, g: &Group) -> Vec<String> {
+pub fn targets(s: &ServerStatus, g: &Group) -> Vec<String> {
     if g.reach.all {
         return vec![tr("Every device").into()];
     }
@@ -97,12 +109,6 @@ fn targets(s: &ServerStatus, g: &Group) -> Vec<String> {
     let nodes = (s.nodes.iter()).filter(|n| g.reach.nodes.contains(&n.id));
     let groups = groups.map(|o| trf("devices in {group}", &[("group", &name(o))]));
     groups.chain(nodes.map(|n| device(s, n))).collect()
-}
-
-/// The devices a group reaches, in words; `None` for none
-pub fn reach(s: &ServerStatus, g: &Group) -> Option<String> {
-    let t = targets(s, g);
-    (!t.is_empty()).then(|| t.join(", "))
 }
 
 /// Networks behind the devices these cover, and through which: who may
@@ -145,7 +151,7 @@ pub fn permissions(s: &ServerStatus, of: Option<i64>, ids: &[i64]) -> Vec<Permis
         }
         Permission {
             label: tr(label),
-            what: (!what.is_empty()).then(|| what.join(", ")),
+            what: Value::List(what),
             from: from.into_iter().map(name).collect::<Vec<_>>().join(", "),
         }
     };
@@ -163,8 +169,8 @@ pub fn permissions(s: &ServerStatus, of: Option<i64>, ids: &[i64]) -> Vec<Permis
     // Said once, unless it is as short as saying so
     let all = out[0].what.clone();
     for p in &mut out[1..] {
-        if p.what == all && all.as_ref().is_some_and(|w| w.contains(", ")) {
-            p.what = Some(tr("The same devices").into());
+        if p.what == all && matches!(&all, Value::List(w) if w.len() > 1) {
+            p.what = Value::Text(tr("The same devices").into());
         }
     }
     let mut from: Vec<&Group> = (s.groups.iter())
@@ -177,7 +183,7 @@ pub fn permissions(s: &ServerStatus, of: Option<i64>, ids: &[i64]) -> Vec<Permis
         let reach: Vec<&Reach> = from.iter().map(|g| &g.reach).collect();
         out.push(Permission {
             label: tr("Reaches the networks"),
-            what: Some(networks(s, &reach, of).join(", ")),
+            what: Value::List(networks(s, &reach, of)),
             from: from.into_iter().map(name).collect::<Vec<_>>().join(", "),
         });
     }
@@ -300,6 +306,10 @@ pub fn rules_note(s: &ServerStatus) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn some(names: &[&str]) -> Value {
+        Value::List(names.iter().map(ToString::to_string).collect())
+    }
     use crate::i18n::{self, LangPref};
     use retail_proto::api::ServerInvite;
     use retail_proto::group::{BUILT_IN_NAMES, Reach};
@@ -328,18 +338,18 @@ mod tests {
         });
         let p = permissions(&s, None, &[GUESTS, 10]);
         assert_eq!(p.len(), 4, "no networks to tell of");
-        assert_eq!(p[0].what.as_deref(), Some("devices in Guests, mac-mini"));
+        assert_eq!(p[0].what, some(&["devices in Guests", "mac-mini"]));
         assert_eq!(p[0].from, "Games");
         // Guests may send files, but reach no one
-        assert!(p[1].what.is_none() && p[1].from.is_empty() && p[3].what.is_none());
-        assert!(p[2].what.is_none());
+        assert!(p[1].what == some(&[]) && p[1].from.is_empty() && p[3].what == some(&[]));
+        assert_eq!(p[2].what, some(&[]));
         s.groups[2].ssh = true;
         let p = permissions(&s, None, &[GUESTS, 10]);
         assert_eq!(p[2].label, "Opens terminals on");
-        assert_eq!(p[2].what.as_deref(), Some("The same devices"));
+        assert_eq!(p[2].what, Value::Text("The same devices".into()));
         assert_eq!(p[2].from, p[0].from);
         let p = permissions(&s, None, &[MINE, 10]);
-        assert!(p.iter().all(|p| p.what.as_deref() == Some("Every device")));
+        assert!(p.iter().all(|p| p.what == some(&["Every device"])));
         assert!(p.iter().all(|p| p.from == "My devices"));
 
         assert_eq!(names(&s.groups, &[10, MINE]), "My devices, Games");
@@ -389,8 +399,8 @@ mod tests {
         s.groups[1].reach.nodes = vec![7, 8];
         // Two of the same hostname are told apart
         let p = permissions(&s, None, &[GUESTS]);
-        assert_eq!(p[0].what.as_deref(), Some("nas, nas-1"));
-        assert_eq!(p[4].what.as_deref(), Some("192.168.1.0/24 (nas)"));
+        assert_eq!(p[0].what, some(&["nas", "nas-1"]));
+        assert_eq!(p[4].what, some(&["192.168.1.0/24 (nas)"]));
         assert_eq!(p[4].from, "Guests");
         assert!(permissions(&s, Some(7), &[GUESTS]).len() == 4, "its own");
         assert!(permissions(&s, None, &[MINE]).len() == 5);

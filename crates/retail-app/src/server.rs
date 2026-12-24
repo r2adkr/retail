@@ -22,10 +22,11 @@ use gpui_component::scroll::ScrollableElement;
 use gpui_component::switch::Switch;
 use gpui_component::theme::ActiveTheme;
 use gpui_component::{Disableable, Icon, IconName, Sizable};
+use retail_client::groups::Value;
 use retail_client::groups::{Whose, device};
 use retail_client::i18n::{tr, trf};
 use retail_client::manage::At;
-use retail_client::server;
+use retail_client::server::{self, Detail};
 use retail_client::words::Tone;
 use retail_proto::api::{
     InviteRequest, InviteResponse, RemoveInvitedRequest, RemoveRequest, ServerInvite, ServerNode,
@@ -143,6 +144,10 @@ pub struct Server {
     picked: bool,
     /// Answers of the other device that did not come, one after the other
     misses: u8,
+    /// The row with its details open
+    unfolded: Option<(Part, i64)>,
+    /// What a device may do is listed under the choice of its groups
+    listed: bool,
     /// Goes up when the page is left: a code that arrives later is not shown
     visit: usize,
     _subscriptions: Vec<Subscription>,
@@ -214,6 +219,8 @@ impl Server {
             there: false,
             picked: false,
             misses: 0,
+            unfolded: None,
+            listed: false,
             visit: 0,
             _subscriptions: subscriptions,
         }
@@ -1262,6 +1269,106 @@ impl Server {
             .into_any_element()
     }
 
+    fn unfold(&mut self, row: (Part, i64), cx: &mut Context<Self>) {
+        self.unfolded = (self.unfolded != Some(row)).then_some(row);
+        cx.notify();
+    }
+
+    /// A name with the arrow that opens its row, and more below it
+    fn folded(
+        &self,
+        key: (Part, i64),
+        name: String,
+        below: Option<gpui::Div>,
+        c: Colors,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let id = format!("unfold-{:?}-{}", key.0, key.1);
+        let selector = id.clone();
+        let icon = if self.unfolded == Some(key) {
+            IconName::ChevronDown
+        } else {
+            IconName::ChevronRight
+        };
+        div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap_1()
+            .child(
+                div().flex_none().ml(px(-6.)).text_color(c.dim).child(
+                    Button::new(SharedString::from(id))
+                        .debug_selector(move || selector.clone())
+                        .ghost()
+                        .xsmall()
+                        .icon(icon)
+                        .accessibility_label(name.clone())
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            // Not once more for the row around it
+                            cx.stop_propagation();
+                            this.unfold(key, cx);
+                        })),
+                ),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .child(div().truncate().child(name))
+                    .children(below),
+            )
+    }
+
+    /// A row whose `cells` open it, with `facts` below while it is
+    fn folding(
+        &self,
+        key: (Part, i64),
+        cells: gpui::Div,
+        menu: impl IntoElement,
+        facts: impl FnOnce() -> Vec<Detail>,
+        c: Colors,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let cells = cells
+            .id(SharedString::from(format!("row-{:?}-{}", key.0, key.1)))
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap(px(GAP))
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| this.unfold(key, cx)));
+        div()
+            .child(row(c).child(cells).child(menu))
+            .when(self.unfolded == Some(key), |d| {
+                d.child(
+                    div()
+                        .debug_selector(|| "facts".into())
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .pl(px(38.))
+                        .pr_4()
+                        .pb_3()
+                        .text_sm()
+                        .children(facts().into_iter().map(|f| {
+                            div()
+                                .flex()
+                                .gap(px(GAP))
+                                .child(cell(FACT).text_color(c.dim).child(prose(f.label)))
+                                .child(
+                                    said(f.value, c)
+                                        .flex_1()
+                                        .min_w_0()
+                                        .when(f.warns, |d| d.text_color(c.amber)),
+                                )
+                        })),
+                )
+            })
+            .into_any_element()
+    }
+
     /// What can be done with a row, as the last thing in it
     fn more(
         &self,
@@ -1339,15 +1446,16 @@ impl Server {
                 s.step(Step::RemoveBoth(id), cx)
             }))
         });
-        row(c)
-            .child(more::who(s, n, me, c))
+        let key = (Part::Devices, id);
+        let cells = div()
+            .child(self.folded(key, name, Some(more::below(s, n, c)), c, cx))
             // The words of the second click take the place of the rest
             .map(|d| match armed {
-                Some(step) => d.child(
+                Some(step) => d.child(apart(
                     self.danger("again", "", step, cx)
                         .debug_selector(move || format!("again-{id}"))
                         .small(),
-                ),
+                )),
                 None => d
                     .child(cell(GROUPS).child(groups::names_cell(s, &n.groups, c)))
                     .child(cell(ADDRESS).child(n.ip.to_string()))
@@ -1355,9 +1463,8 @@ impl Server {
                         let on = if n.online { c.accent } else { c.gray };
                         more::state(n, seen, dot(on).into_any_element(), c)
                     }),
-            })
-            .child(menu)
-            .into_any_element()
+            });
+        self.folding(key, cells, menu, || server::about(s, n), c, cx)
     }
 
     fn invites(&self, s: &ServerStatus, c: Colors, cx: &mut Context<Self>) -> AnyElement {
@@ -1440,15 +1547,16 @@ impl Server {
                 menu
             },
         );
-        row(c)
-            .child(explained(
-                server::invite_title(i),
-                server::invite_state(i),
-                c,
-            ))
+        let key = (Part::Invites, id);
+        let state = div()
+            .text_xs()
+            .text_color(c.dim)
+            .child(prose(server::invite_state(i)));
+        let cells = div()
+            .child(self.folded(key, server::invite_title(i), Some(state), c, cx))
             .map(|d| match armed {
-                Some(step) => d.child(self.danger("again", "", step, cx).small()),
-                None => d.child(groups::names_cell(s, &i.groups, c)).child(
+                Some(step) => d.child(apart(self.danger("again", "", step, cx).small())),
+                None => d.child(groups::names_cell(s, &i.groups, c).flex_1()).child(
                     cell(CODE).flex().justify_end().when(named, |d| {
                         d.child(
                             Button::new(SharedString::from(format!("show-{id}")))
@@ -1458,14 +1566,22 @@ impl Server {
                                 .label(tr("Show code and QR"))
                                 .disabled(self.busy)
                                 .on_click(cx.listener(move |this, _, _, cx| {
+                                    // The row stays as it is
+                                    cx.stop_propagation();
                                     this.code(id, false, cx);
                                 })),
                         )
                     }),
                 ),
-            })
-            .child(menu)
-            .into_any_element()
+            });
+        let facts = || {
+            vec![Detail {
+                label: tr("Groups"),
+                value: Value::List(retail_client::groups::list(&s.groups, &i.groups)),
+                warns: false,
+            }]
+        };
+        self.folding(key, cells, menu, facts, c, cx)
     }
 
     /// Where the server is reached, the tunnel, what stands in the way, and
@@ -1586,6 +1702,38 @@ impl Render for Server {
 }
 
 /// Widths of the columns beside the first, which takes the rest
+/// A text, or names each in a frame of its own: a name may take several words
+fn said(value: Value, c: Colors) -> gpui::Div {
+    match value {
+        Value::Text(t) => prose(t),
+        Value::List(names) if names.is_empty() => div().text_color(c.dim).child(tr("None")),
+        Value::List(names) => div()
+            .flex()
+            .flex_wrap()
+            .gap(px(6.))
+            .children(names.into_iter().map(|n| {
+                div()
+                    .max_w_full()
+                    .px_2()
+                    .rounded(px(6.))
+                    .border_1()
+                    .border_color(c.border)
+                    .bg(c.bg)
+                    .child(prose(n))
+            })),
+    }
+}
+
+/// What is in a row that opens on a click, but does something else itself
+fn apart(what: impl IntoElement) -> impl IntoElement {
+    div()
+        .id("apart")
+        .on_click(|_, _, cx| cx.stop_propagation())
+        .child(what)
+}
+
+/// The labels of what a row unfolds
+const FACT: f32 = 150.;
 const GROUPS: f32 = 128.;
 const ADDRESS: f32 = 108.;
 const STATUS: f32 = 112.;

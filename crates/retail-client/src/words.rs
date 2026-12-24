@@ -139,7 +139,7 @@ pub fn own_devices(s: &StatusResponse) -> String {
     if names.is_empty() {
         return tr("Saved in Downloads without asking.").into();
     }
-    few(&names, 4)
+    few(&names, 2)
 }
 
 /// The first `n` of `names`, and how many more there are
@@ -149,8 +149,14 @@ pub fn few<T: AsRef<str>>(names: &[T], n: usize) -> String {
     let shown: Vec<&str> = names.iter().take(n).map(AsRef::as_ref).collect();
     match names.len().saturating_sub(n) {
         0 => shown.join(", "),
-        more => format!("{} +{more}", shown.join(", ")),
+        more => and_more(&shown.join(", "), more),
     }
+}
+
+/// `names` and `n` that are not named; only the latter if `names` is empty
+pub fn and_more(names: &str, n: usize) -> String {
+    let n = n.to_string();
+    trf("{names} and {n} more", &[("names", &names), ("n", &n)])
 }
 
 /// At most `n` characters of `text`

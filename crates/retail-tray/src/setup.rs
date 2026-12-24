@@ -234,7 +234,11 @@ impl Setup {
     /// The steps across the top, the current one highlighted
     fn stepper(&self, c: &mut Canvas, t: &Theme) {
         let with_network = matches!(self.kind, Kind::Install | Kind::Update) && !self.joined;
-        let mut names = vec![tr("Install")];
+        let mut names = vec![match self.kind {
+            Kind::Update => tr("Update"),
+            Kind::Switch { .. } => tr("Switch"),
+            Kind::Install | Kind::Join { .. } => tr("Install"),
+        }];
         if with_network {
             names.push(tr("Network"));
         }
@@ -343,16 +347,18 @@ impl Setup {
         let y = self.title(c, t, &title, &body);
         // What it means for the user, and what comes next
         let card_y = y + 18.0;
-        let mut rows = vec![
-            (
+        let mut rows = Vec::new();
+        // Whoever has retail already knows it
+        if matches!(self.kind, Kind::Install | Kind::Join { .. }) {
+            rows.push((
                 tr("Connects on its own"),
                 tr("Keeps your devices connected from startup"),
-            ),
-            (
+            ));
+            rows.push((
                 tr("Everything from one icon"),
                 tr("Status, devices and settings, by the clock or in the menu bar"),
-            ),
-        ];
+            ));
+        }
         if !self.elevated {
             rows.push((
                 tr("Asks for permission once"),
@@ -360,7 +366,9 @@ impl Setup {
             ));
         }
         let card_h = 22.0 + rows.len() as f32 * 46.0;
-        c.fill_rrect(PAD, card_y, WIDTH - 2.0 * PAD, card_h, 12.0, t.surface);
+        if !rows.is_empty() {
+            c.fill_rrect(PAD, card_y, WIDTH - 2.0 * PAD, card_h, 12.0, t.surface);
+        }
         for (i, (name, what)) in rows.iter().enumerate() {
             let ry = card_y + 16.0 + i as f32 * 46.0;
             c.circle(PAD + 22.0, ry + 15.0, 4.0, t.accent);
@@ -564,7 +572,11 @@ impl Setup {
                     &[("version", &self.version)],
                 ),
             ),
-            (Kind::Switch { .. }, Some(n)) | (_, Some(n)) => (
+            (Kind::Switch { .. }, Some(n)) => (
+                tr("You're connected").to_string(),
+                trf("This computer switched to {network}.", &[("network", n)]),
+            ),
+            (_, Some(n)) => (
                 tr("You're connected").to_string(),
                 trf(
                     "retail is installed and this computer joined {network}.",
