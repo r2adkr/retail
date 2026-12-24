@@ -1793,6 +1793,7 @@ mod tests {
         for what in [
             "ssh-own",
             "ssh-answer-true",
+            "ssh-always-true",
             "ssh-answer-false",
             "ssh-block",
             "ssh-end",
@@ -1896,6 +1897,7 @@ mod tests {
         assert!(has(cx, "ssh-answer-true"));
         page(cx, status(Some(4_000_000_000), 7));
         assert!(!has(cx, "asking") && !has(cx, "ssh-answer-true"));
+        assert!(!has(cx, "ssh-always-true"));
         assert!(has(cx, "ssh-answer-false") && has(cx, "ssh-block"));
         let mut off = status(me, 7);
         off["on"] = false.into();

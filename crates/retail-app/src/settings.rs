@@ -1053,7 +1053,7 @@ impl Settings {
         let text = if r.renamed {
             "{device} wants to open a terminal here. It has the name of a device you allowed or blocked before, but is a different one. Allow it only if you set it up anew."
         } else {
-            "{device} wants to open a terminal here. Allowed, it can do all that you can on this computer, and is not asked about again."
+            "{device} wants to open a terminal here, in which it can do all that you can on this computer. \"Allow\" is for this one time."
         };
         let mut text = trf(text, &[("device", &r.name)]);
         if r.guest {
@@ -1062,14 +1062,19 @@ impl Settings {
         }
         let (id, node_key) = (r.id, r.node_key);
         let moved = self.settled.waits();
-        let answer = |allow: bool, label: &'static str, cx: &mut Context<Self>| {
-            Button::new(("ssh-answer", id * 2 + u64::from(allow)))
-                .debug_selector(move || format!("ssh-answer-{allow}"))
+        let answer = |allow: bool, always: bool, label: &'static str, cx: &mut Context<Self>| {
+            let what = if always { "always" } else { "answer" };
+            Button::new((what, id * 2 + u64::from(allow)))
+                .debug_selector(move || format!("ssh-{what}-{allow}"))
                 .label(label)
                 .disabled(moved || (allow && self.allowing))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     let path = format!("/ssh/requests/{id}");
-                    let answer = SshAnswer { allow, node_key };
+                    let answer = SshAnswer {
+                        allow,
+                        always,
+                        node_key,
+                    };
                     this.ask_ssh(path, answer, allow, cx);
                 }))
         };
@@ -1098,9 +1103,10 @@ impl Settings {
                     .justify_end()
                     .gap_2()
                     .child(block)
-                    .child(answer(false, tr("Don't allow"), cx).outline())
+                    .child(answer(false, false, tr("Don't allow"), cx).outline())
                     .when(mine && on, |d| {
-                        d.child(answer(true, tr("Allow"), cx).primary())
+                        d.child(answer(true, true, tr("Always allow"), cx).outline())
+                            .child(answer(true, false, tr("Allow"), cx).primary())
                     }),
             )
             .into_any_element()
@@ -1166,7 +1172,7 @@ impl Settings {
         };
         // Allowing, or no longer refusing, is for that account only
         let actions = [
-            (tr("Allow"), SshAction::Allow),
+            (tr("Always allow"), SshAction::Allow),
             (tr("Ask again next time"), SshAction::Forget),
             (tr("Block"), SshAction::Block),
         ];

@@ -236,10 +236,11 @@ retail ssh nas                 # a shell
 retail ssh nas -- df -h        # one command
 ```
 
-The first time, the computer asks its user: in a notice, and in the main app under **Settings → SSH**. Once allowed, that device gets in without being asked about. On a computer without a screen, `retail ssh-access` shows who is asking and which devices may get in:
+The first time, the computer asks its user: in a notice, and in the main app under **Settings → SSH**. **Allow** opens this one terminal, and the next one is asked about again. **Always allow** lets that device in from then on without asking. On a computer without a screen, `retail ssh-access` shows who is asking and which devices may get in:
 
 ```sh
-retail ssh-access allow laptop
+retail ssh-access allow laptop             # it asks now: this time only
+retail ssh-access allow laptop --always    # from now on without asking
 retail ssh-access block laptop    # refuses it, and closes its terminals at once
 retail ssh-access forget laptop   # asks again the next time
 retail ssh-access off             # refuses everyone, and closes all terminals
@@ -247,7 +248,7 @@ retail ssh-access off             # refuses everyone, and closes all terminals
 
 - Who may ask is up to [groups](#groups-what-each-device-may-do): your own devices may, guests may not. The computer decides after that, and what it blocks stays out whatever the groups say.
 - **Always allow SSH from my devices** (`retail ssh-access always`) skips the question for every device in **My devices**, those you add later too. The network's server says which ones these are, so whoever controls the server could get in as well. Without it, a device you have not allowed cannot get in even then. While a device is blocked, those that have not been here before are asked about all the same.
-- A device that is allowed can do all that your account can. If you lose it, block it here, which closes its terminals at once, and remove it on the server together with its invite: `retail server remove laptop --revoke-invite`. A block alone does not stop whoever has the invite from joining again as a new device.
+- A device that is allowed can do all that your account can, also if only this once. If you lose it, block it here, which closes its terminals at once, and remove it on the server together with its invite: `retail server remove laptop --revoke-invite`. A block alone does not stop whoever has the invite from joining again as a new device.
 - If a name belongs to another device than last time, opening a terminal stops and says so, in the app and in `retail ssh`. That is expected after setting a device up anew.
 - A terminal closes when retail restarts, so automatic updates wait while one is open. If you install retail from inside such a terminal, it restarts about 15 seconds later, once the installation is done, and you can connect again after that. Retail cannot be removed from inside one.
 - When a terminal closes or its connection is lost, what runs in it ends. On a Mac, `nohup` and `tmux` keep a program running, as usual; what `tmux` runs goes on even after you block the device, so end it yourself then. On Linux everything started in the terminal ends with it, `tmux` included, except what was started as root (`sudo`, `su`): that can go on, also after a block. If you stop `retail ssh` itself with Ctrl+Z, the other device gives it up after about a minute.

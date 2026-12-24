@@ -67,6 +67,8 @@ const LINGER: Duration = Duration::from_secs(2);
 /// seconds, and a command may take less.
 const TOLD_FOR: Duration = Duration::from_secs(30);
 
+const LATE: &str = "something was turned off or blocked in the meantime; try again";
+
 pub struct Ssh {
     state: Mutex<State>,
     /// Held while the settings change and are written: not `state`, which
@@ -118,12 +120,16 @@ impl State {
 struct Request {
     id: u64,
     peer: SshPeer,
+    /// The user has let it in, this one time
+    once: bool,
 }
 
 struct Session {
     id: u64,
     peer: SshPeer,
     since: Instant,
+    /// The user let in this terminal, not the device from now on
+    once: bool,
     /// The system's server runs
     started: bool,
 }
@@ -256,7 +262,7 @@ impl Ssh {
                 .collect(),
             // In the network served now, which may not be the one shown yet
             requests: (s.requests.iter())
-                .filter(|_| s.serving == Some(*me))
+                .filter(|r| s.serving == Some(*me) && !r.once)
                 .map(|r| SshRequest {
                     id: r.id,
                     node_key: r.peer.key,
@@ -279,7 +285,11 @@ impl Ssh {
     /// `takes`
     fn begin(&self, takes: bool) -> u64 {
         let mut s = self.state.lock().unwrap();
-        s.taken += u64::from(takes);
+        if takes {
+            s.taken += 1;
+            // Let in, but not in yet: it is asked about again if it still may
+            s.requests.iter_mut().for_each(|r| r.once = false);
+        }
         s.taken
     }
 
@@ -358,7 +368,6 @@ impl Ssh {
     }
 
     fn give(&self, me: &Key, since: u64, changed: impl Fn(&State) -> (Net, Net)) -> Result<()> {
-        const LATE: &str = "something was turned off or blocked in the meantime; try again";
         let _one = self.changing.lock().unwrap();
         let copy = {
             let s = self.state.lock().unwrap();
@@ -578,7 +587,16 @@ impl Ssh {
         };
         let name = name.context("the request is no longer there")?;
         self.may_allow(me, caller)?;
-        self.change(me, since, |n| n.allow(answer.node_key, &name))
+        if answer.always {
+            return self.change(me, since, |n| n.allow(answer.node_key, &name));
+        }
+        let mut s = self.state.lock().unwrap();
+        ensure!(s.taken == since, LATE);
+        let request = s.requests.iter_mut().find(|r| r.id == id);
+        request.context("the request is no longer there")?.once = true;
+        drop(s);
+        self.changed();
+        Ok(())
     }
 
     pub fn end_session(&self, id: u64) {
@@ -806,9 +824,12 @@ impl Ssh {
         let Some(peer) = peer.filter(|_| s.serving == Some(me)) else {
             return Some(Err(Reply::No));
         };
-        match s.store.net(&me).verdict(&peer) {
+        let verdict = s.store.net(&me).verdict(&peer);
+        let mine = |r: &&Request| asked.as_ref().is_some_and(|a| a.id == r.id);
+        let once = verdict == Verdict::Ask && s.requests.iter().find(mine).is_some_and(|r| r.once);
+        match verdict {
             Verdict::Refuse => Some(Err(Reply::No)),
-            Verdict::Open => {
+            _ if once || verdict == Verdict::Open => {
                 let mine = s.sessions.iter().filter(|t| t.peer.key == peer.key);
                 if mine.count() >= MAX_PER_DEVICE || s.sessions.len() >= MAX_SESSIONS {
                     return Some(Err(Reply::Busy));
@@ -818,11 +839,12 @@ impl Ssh {
                     id,
                     peer,
                     since: Instant::now(),
+                    once,
                     started: false,
                 });
                 Some(Ok(id))
             }
-            Verdict::Ask => {
+            _ => {
                 if let Some(a) = asked {
                     // Gone: answered no, or the device asked anew
                     let waits = s.requests.iter().any(|r| r.id == a.id);
@@ -838,7 +860,11 @@ impl Ssh {
                 }
                 let id = new_id();
                 tracing::info!(from = %peer.name, "a device asks for a terminal");
-                s.requests.push(Request { id, peer });
+                s.requests.push(Request {
+                    id,
+                    peer,
+                    once: false,
+                });
                 *asked = Some(Asked {
                     ssh: self,
                     id,
@@ -866,8 +892,9 @@ impl Ssh {
                 .ssh_peer(&t.peer.key, t.peer.ip)
                 .is_some_and(|p| match net.verdict(&p) {
                     Verdict::Open => true,
-                    // Opened as an own device's, which it no longer is
-                    Verdict::Ask => p.own || !t.peer.own,
+                    // Not if it was opened as an own device's, which it no
+                    // longer is
+                    Verdict::Ask => t.once || p.own || !t.peer.own,
                     Verdict::Refuse => false,
                 })
     }

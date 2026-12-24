@@ -754,7 +754,11 @@ pub enum SshAction {
 /// `POST /ssh/requests/{id}`
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SshAnswer {
+    /// Only for the terminal it asks for now, unless `always`
     pub allow: bool,
+    /// It is not asked about again
+    #[serde(default)]
+    pub always: bool,
     /// The device that was shown
     pub node_key: Key,
 }

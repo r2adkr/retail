@@ -215,7 +215,11 @@ async fn from_the_question_to_the_end() {
     assert!(request.name == "n1" && request.node_key == p.me(1));
     assert!(!request.renamed && !request.guest);
     // Answering for a device that was not the one shown does nothing
-    let answer = |allow, node_key| SshAnswer { allow, node_key };
+    let answer = |allow, node_key| SshAnswer {
+        allow,
+        always: true,
+        node_key,
+    };
     let other = p
         .takes
         .answer(&p.me(2), None, request.id, answer(true, p.me(2)));
@@ -1070,6 +1074,7 @@ async fn a_no_is_quiet_for_a_while_and_a_hang_up_takes_the_question_back() {
     let r = p.status().requests[0].clone();
     let answer = |allow| SshAnswer {
         allow,
+        always: false,
         node_key: r.node_key,
     };
     assert!(p.takes.answer(&p.me(2), None, id, answer(true)).is_err());
@@ -1078,6 +1083,61 @@ async fn a_no_is_quiet_for_a_while_and_a_hang_up_takes_the_question_back() {
     assert!(p.status().devices.is_empty(), "a no is not a block");
     let (third, _s3) = p.ask().await;
     assert!(third.await.unwrap().is_err(), "not asked again at once");
+}
+
+/// "Allow" is for the terminal asked for, "Always allow" for the device
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn allowed_once_is_asked_about_again() {
+    if no_sshd() {
+        return;
+    }
+    let p = Pair::new("once");
+    p.turn_on().await;
+    let me = p.me(2);
+    let once = |r: &SshRequest| {
+        let answer = SshAnswer {
+            allow: true,
+            always: false,
+            node_key: r.node_key,
+        };
+        p.takes.answer(&me, None, r.id, answer)
+    };
+    let (opening, _s) = p.ask().await;
+    p.until("asked", |s| s.requests.len() == 1).await;
+    let first = p.status().requests[0].clone();
+    once(&first).unwrap();
+    let ready = opening.await.unwrap().unwrap();
+    let child = p.ssh(&ready, "echo in; exec sleep 60").await;
+    p.until("open", |s| s.sessions.len() == 1).await;
+    assert!(p.status().requests.is_empty() && p.status().devices.is_empty());
+    let kept = |p: &Pair| std::fs::read_to_string(p.dirs[1].join("ssh.json")).unwrap();
+    assert!(!kept(&p).contains(&p.me(1).to_base64()), "nothing is kept");
+
+    // While it is open, the next one is a question again
+    let (next, _s2) = p.ask().await;
+    p.until("asked again", |s| s.requests.len() == 1).await;
+    assert!(once(&first).is_err(), "the answer was for the first");
+    // What another decision changes does not close it
+    p.takes.changed();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(p.status().sessions.len(), 1);
+
+    // Let in, but turned off before it is in
+    let since = p.status().requests[0].clone();
+    {
+        let mut s = p.takes.state.lock().unwrap();
+        s.requests[0].once = true;
+        drop(s);
+        p.takes.begin(true);
+    }
+    assert_eq!(p.status().requests, [since], "it is a question again");
+
+    // A block ends both
+    p.allow(SshAction::Block);
+    assert!(next.await.unwrap().is_err());
+    p.until("cut off", |s| s.sessions.is_empty()).await;
+    let (ok, out, _) = text(child).await;
+    assert!(!ok && out == "in\n", "{out:?}");
 }
 
 /// The account terminals open in is the only one that may let anyone in
@@ -1097,8 +1157,14 @@ async fn another_account_can_only_take_away() {
     let me = p.me(2);
     let answer = |allow| SshAnswer {
         allow,
+        always: false,
         node_key: r.node_key,
     };
+    let always = SshAnswer {
+        always: true,
+        ..answer(true)
+    };
+    assert!(p.takes.answer(&me, Some(501), r.id, always).is_err());
     assert!(p.takes.answer(&me, Some(501), r.id, answer(true)).is_err());
     let own = SshAccess {
         always_own: Some(true),

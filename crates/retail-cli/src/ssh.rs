@@ -10,8 +10,8 @@ use anyhow::{Context, Result, bail};
 use clap::Subcommand;
 use retail_client::i18n::{tr, trf};
 use retail_proto::api::{
-    SshAccess, SshAction, SshDeviceRequest, SshKnown, SshOpen, SshOpening, SshReady, SshRefusal,
-    SshStatus, SshUnavailable, StatusResponse,
+    SshAccess, SshAction, SshAnswer, SshDeviceRequest, SshKnown, SshOpen, SshOpening, SshReady,
+    SshRefusal, SshRequest, SshStatus, SshUnavailable, StatusResponse,
 };
 use serde_json::Value;
 
@@ -33,8 +33,13 @@ pub enum AccessCmd {
     Off,
     /// Show the settings, waiting requests, devices and open terminals
     List,
-    /// Let a device in from now on without asking (also answers its request)
-    Allow { device: String },
+    /// Let in a device that asks now, for this terminal only
+    Allow {
+        device: String,
+        /// Let it in from now on without asking, also if it does not ask now
+        #[arg(long)]
+        always: bool,
+    },
     /// Refuse a device without asking, and close its terminals
     Block { device: String },
     /// Ask again the next time a device wants a terminal
@@ -83,7 +88,21 @@ pub async fn access(client: &Client, cmd: Option<AccessCmd>) -> Result<()> {
             })
             .await?
         }
-        AccessCmd::Allow { device: d } => device(d, SshAction::Allow).await?,
+        AccessCmd::Allow {
+            device: d,
+            always: true,
+        } => device(d, SshAction::Allow).await?,
+        AccessCmd::Allow { device: d, .. } => {
+            let st: StatusResponse = client.get("/status").await?;
+            let r = asking(&st.ssh.context("not in a network")?, &d)?;
+            let answer = SshAnswer {
+                allow: true,
+                always: false,
+                node_key: r.node_key,
+            };
+            let path = format!("/ssh/requests/{}", r.id);
+            client.post::<_, Value>(&path, Some(&answer)).await?;
+        }
         AccessCmd::Block { device: d } => device(d, SshAction::Block).await?,
         AccessCmd::Forget { device: d } => device(d, SshAction::Forget).await?,
         AccessCmd::List => {}
@@ -92,6 +111,20 @@ pub async fn access(client: &Client, cmd: Option<AccessCmd>) -> Result<()> {
     let ssh = st.ssh.context("not in a network")?;
     print!("{}", describe(&ssh));
     Ok(())
+}
+
+/// The request of the device called `device`, or with that key
+fn asking(s: &SshStatus, device: &str) -> Result<SshRequest> {
+    let meant =
+        |r: &&SshRequest| r.name.eq_ignore_ascii_case(device) || r.node_key.to_base64() == device;
+    let all: Vec<_> = s.requests.iter().filter(meant).collect();
+    match all[..] {
+        [one] => Ok(one.clone()),
+        [] => bail!(
+            "{device} does not ask for a terminal now; `retail ssh-access allow {device} --always` lets it in whenever it does"
+        ),
+        _ => bail!("several devices ask under the name {device}; choose in the settings of retail"),
+    }
 }
 
 /// The user who runs this with `sudo`
@@ -138,7 +171,7 @@ fn describe(s: &SshStatus) -> String {
             ""
         };
         out += &format!(
-            "Asking now: {0}{new}{guest}: `retail ssh-access allow {0}` or `block {0}`\n",
+            "Asking now: {0}{new}{guest}: `retail ssh-access allow {0}` (this time), `allow {0} --always` or `block {0}`\n",
             r.name
         );
     }
@@ -689,5 +722,11 @@ mod tests {
         assert!(text.contains("in the account me"), "{text}");
         assert!(text.contains("retail ssh-access allow laptop"), "{text}");
         assert!(describe(&SshStatus::default()).contains("off"));
+        assert_eq!(asking(&s, "Laptop").unwrap().id, 1);
+        let none = asking(&s, "phone").unwrap_err().to_string();
+        assert!(none.contains("allow phone --always"), "{none}");
+        let mut two = s.clone();
+        two.requests.push(s.requests[0].clone());
+        assert!(asking(&two, "laptop").is_err());
     }
 }

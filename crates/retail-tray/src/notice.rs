@@ -261,7 +261,7 @@ impl Notice {
                     if *renamed {
                         "{device} wants to open a terminal here. It has the name of a device you allowed or blocked before, but is a different one. Allow it only if you set it up anew."
                     } else {
-                        "{device} wants to open a terminal here. Allowed, it can do all that you can on this computer, and is not asked about again."
+                        "{device} wants to open a terminal here, in which it can do all that you can on this computer. \"Allow\" is for this one time."
                     },
                     &[("device", name)],
                 );
@@ -313,6 +313,10 @@ impl Notice {
         }
         if self.has_buttons() {
             h += 12.0 + BUTTON_H;
+        }
+        if let Body::Request { .. } = self.body {
+            // Two rows
+            h += 8.0 + BUTTON_H;
         }
         (h + PAD).max(PAD * 2.0 + LOGO)
     }
@@ -455,11 +459,13 @@ impl Notice {
                 let answers = [
                     (tr("Block"), Answer::Block),
                     (tr("Don't allow"), Answer::No),
+                    (tr("Always allow"), Answer::Always),
                     (tr("Allow"), Answer::Allow),
                 ];
-                let bw = (WIDTH - TEXT_X - PAD - 16.0) / 3.0;
+                let bw = (WIDTH - TEXT_X - PAD - 8.0) / 2.0;
                 for (i, (label, answer)) in answers.into_iter().enumerate() {
-                    let x = TEXT_X + i as f32 * (bw + 8.0);
+                    let x = TEXT_X + (i % 2) as f32 * (bw + 8.0);
+                    let y = y + (i / 2) as f32 * (BUTTON_H + 8.0);
                     let (main, what) =
                         (answer == Answer::Allow, Action::Answer(id, device, answer));
                     self.button(&mut c, &t, label, x, y + 12.0, bw, main, what);
@@ -592,7 +598,7 @@ mod tests {
     }
 
     #[test]
-    fn a_request_for_a_terminal_has_three_answers() {
+    fn a_request_for_a_terminal_has_four_answers() {
         let fonts = Fonts::load().unwrap();
         let device = Key([5; 32]);
         let mut n = Notice::new(
@@ -611,11 +617,13 @@ mod tests {
         let mut pix = Pixmap::new(WIDTH as u32, h as u32).unwrap();
         n.render(&fonts, &mut pix, 1.0);
         n.settled = Instant::now();
-        let at = |x: f32| n.action_at(x, h - PAD - 10.0);
+        let at = |x: f32, up: f32| n.action_at(x, h - PAD - 10.0 - up);
         let answer = |a| Some(Action::Answer(3, device, a));
-        assert_eq!(at(TEXT_X + 10.0), answer(Answer::Block));
-        assert_eq!(at((TEXT_X + WIDTH - PAD) / 2.0), answer(Answer::No));
-        assert_eq!(at(WIDTH - PAD - 10.0), answer(Answer::Allow));
+        let (left, right, up) = (TEXT_X + 10.0, WIDTH - PAD - 10.0, BUTTON_H + 8.0);
+        assert_eq!(at(left, up), answer(Answer::Block));
+        assert_eq!(at(right, up), answer(Answer::No));
+        assert_eq!(at(left, 0.0), answer(Answer::Always));
+        assert_eq!(at(right, 0.0), answer(Answer::Allow));
         // One that slides under a pointer about to click
         let allow = |n: &Notice| n.action_at(WIDTH - PAD - 10.0, h - PAD - 10.0);
         n.placed(1.0, 2.0, 3.0);

@@ -15,7 +15,9 @@ use crate::notice::Body;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Answer {
+    /// This time
     Allow,
+    Always,
     /// Not this time
     No,
     /// Never
@@ -130,7 +132,8 @@ pub fn answer(api: SocketAddr, id: u64, device: Key, answer: Answer) -> Option<B
         return act(api, device, SshAction::Block);
     }
     let req = SshAnswer {
-        allow: answer == Answer::Allow,
+        allow: matches!(answer, Answer::Allow | Answer::Always),
+        always: answer == Answer::Always,
         node_key: device,
     };
     post(api, &format!("/ssh/requests/{id}"), &req)
