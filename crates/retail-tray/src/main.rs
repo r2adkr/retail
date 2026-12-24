@@ -4,7 +4,8 @@
 //!
 //! `retail-tray --preview out.png [--settings | --server] [--dark] [--lang <en|ko|ja|zh|es>] [--state <name>]`
 //! renders a window to a PNG without opening it. Popup states are `connected`,
-//! `stopped`, `login`, `offline`, `many`, `exit` and `exit-menu`. Settings
+//! `stopped`, `login`, `offline`, `many`, `exit`, `exit-menu`, `exits` and
+//! `gear`. Settings
 //! adds `change`. The server window takes `idle`, `running`, `many`, `cgnat`,
 //! `tunnel`, `invite-menu`, and the form for an invite as `create`,
 //! `create-group`, `create-mine`, `create-many` or `create-once`.
@@ -448,6 +449,7 @@ impl App {
         };
         let Some(p) = &self.popup else { return };
         self.ui.set_animations(popup_animations_enabled());
+        self.ui.arrange();
         let size =
             LogicalSize::new(ui::WIDTH as f64, self.ui.height() as f64).to_physical(p.scale());
         let _ = p.window.request_inner_size(size);
@@ -467,6 +469,7 @@ impl App {
         }
         self.ui.cursor = None;
         self.ui.gear = false;
+        self.ui.exits = false;
         self.ui.set_animations(false);
         self.hidden_at = Some(Instant::now());
         self.update_poll_rate();
@@ -531,6 +534,29 @@ impl App {
                 self.hide_popup();
                 self.in_background(move || ssh::open(&device));
             }
+            Action::OpenApp => {
+                self.hide_popup();
+                self.on_ask(el, Ask::Show);
+            }
+            Action::Reconnect => {
+                self.ui.gear = false;
+                let View::Status(s) = &self.ui.view else {
+                    return;
+                };
+                let Some(server) = s.server.clone() else {
+                    return;
+                };
+                // Connecting while connected starts anew. In one step: should
+                // this program end meanwhile, it does not stay off
+                let _ = self.commands.send(Command::Up {
+                    server,
+                    auth_key: None,
+                    hostname: None,
+                    invite: None,
+                    origin: Origin::Popup,
+                });
+                self.ui.toast = Some((tr("Reconnecting…").into(), Instant::now()));
+            }
             Action::OpenSettings => {
                 self.ui.gear = false;
                 self.hide_popup();
@@ -549,18 +575,26 @@ impl App {
             }
             Action::Menu(key) => {
                 self.ui.gear = false;
+                self.ui.exits = false;
                 self.ui.menu = if self.ui.menu == Some(key) {
                     None
                 } else {
                     Some(key)
                 };
             }
+            Action::Exits => {
+                self.ui.menu = None;
+                self.ui.gear = false;
+                self.ui.exits = !self.ui.exits;
+            }
             Action::Gear => {
                 self.ui.menu = None;
+                self.ui.exits = false;
                 self.ui.gear = !self.ui.gear;
             }
             Action::Dismiss => {
                 self.ui.menu = None;
+                self.ui.exits = false;
                 self.ui.gear = false;
             }
             Action::Update => {
@@ -569,6 +603,7 @@ impl App {
             Action::StartDaemon => self.start_daemon(),
             Action::SetExit(key) => {
                 self.ui.menu = None;
+                self.ui.exits = false;
                 let req = retail_proto::api::PrefsRequest {
                     exit_node: Some(key),
                     ..Default::default()
@@ -2572,6 +2607,7 @@ mod preview {
         let mut ui = Ui::new(dark);
         ui.transparent_corners = true;
         ui.view = sample(state);
+        ui.arrange();
         if state == "restarting" {
             ui.view = View::Offline;
             ui.daemon = crate::ui::DaemonWait {
@@ -2583,11 +2619,13 @@ mod preview {
         if state == "exit-menu" {
             // Open the "⋯" menu of desktop-home, which offers itself as exit node
             ui.menu = Some(Key([2; 32]));
+        } else if state == "exits" {
+            ui.exits = true;
         } else if state == "gear" {
             ui.gear = true;
         } else {
             // Hover the second device row to show the hover style
-            ui.cursor = Some((150.0, 72.0 + 4.0 + 64.0 + 8.0 + 36.0 + 52.0 + 20.0));
+            ui.cursor = Some((150.0, 72.0 + 4.0 + 64.0 + 44.0 + 8.0 + 36.0 + 52.0 + 20.0));
         }
         save(out, crate::ui::WIDTH, ui.height(), |pix, s| {
             ui.render(&fonts, pix, s, std::time::Instant::now())
@@ -3091,16 +3129,83 @@ mod preview {
             ui.gear = true;
             ui.render(&fonts, &mut frame, 1.0, start);
 
-            // Three menu rows, eight pixels of padding, and a 48-pixel footer.
-            let menu_top = ui.height() - 48.0 - 110.0 + 4.0;
+            // Four menu rows, eight pixels of padding, and a 48-pixel footer.
+            let menu_top = ui.height() - 48.0 - 144.0 + 4.0;
             assert_eq!(ui.action_at(300.0, menu_top + 6.0), Some(Action::Gear));
 
             ui.render(&fonts, &mut frame, 1.0, start + Duration::from_millis(200));
-            assert_eq!(
-                ui.action_at(300.0, menu_top + 6.0),
-                Some(Action::OpenServer)
-            );
+            assert_eq!(ui.action_at(300.0, menu_top + 6.0), Some(Action::OpenApp));
             assert_eq!(ui.needs_timer(), None);
+        }
+
+        #[test]
+        fn devices_that_are_off_come_last_and_stay_put_while_open() {
+            let fonts = Fonts::load().unwrap();
+            let mut ui = Ui::new(false);
+            let first = |ui: &mut Ui| {
+                let mut frame = Pixmap::new(WIDTH as u32, ui.height() as u32).unwrap();
+                ui.render(&fonts, &mut frame, 1.0, Instant::now());
+                let top = 72.0 + 4.0 + 64.0 + 44.0 + 8.0 + 36.0;
+                (0..6)
+                    .map(|i| ui.action_at(100.0, top + 20.0 + 52.0 * i as f32))
+                    .collect::<Vec<_>>()
+            };
+            let ip = |n: u8| Some(Action::Copy(format!("100.64.0.{n}")));
+            ui.view = sample("many");
+            ui.arrange();
+            // .5 and .8 are off
+            let rows = vec![ip(2), ip(3), ip(6), ip(4), ip(9), ip(10)];
+            assert_eq!(first(&mut ui), rows);
+            if let View::Status(s) = &mut ui.view {
+                s.peers[0].online = false;
+            }
+            assert_eq!(first(&mut ui), rows);
+            ui.arrange();
+            assert_eq!(first(&mut ui)[0], ip(3));
+
+            // All in sight: nothing moves
+            ui.view = sample("connected");
+            if let View::Status(s) = &mut ui.view {
+                s.peers[0].online = false;
+            }
+            ui.arrange();
+            assert_eq!(first(&mut ui)[0], ip(2));
+        }
+
+        #[test]
+        fn exit_nodes_are_chosen_from_their_list() {
+            let fonts = Fonts::load().unwrap();
+            let mut ui = Ui::new(false);
+            let draw = |ui: &mut Ui| {
+                let mut frame = Pixmap::new(WIDTH as u32, ui.height() as u32).unwrap();
+                ui.render(&fonts, &mut frame, 1.0, Instant::now());
+            };
+            ui.view = sample("connected");
+            draw(&mut ui);
+            // Under this device's card
+            let row = 72.0 + 4.0 + 64.0 + 26.0;
+            assert_eq!(ui.action_at(200.0, row), Some(Action::Exits));
+
+            ui.exits = true;
+            draw(&mut ui);
+            let first = row + 18.0 + 4.0 + 4.0 + 17.0;
+            let desktop = Action::SetExit(Key([2; 32]).to_base64());
+            assert_eq!(
+                ui.action_at(200.0, first),
+                Some(Action::SetExit(String::new()))
+            );
+            assert_eq!(ui.action_at(200.0, first + 34.0), Some(desktop));
+            assert_eq!(ui.action_at(20.0, 75.0), Some(Action::Dismiss));
+
+            // Without one there is nothing to choose
+            ui.exits = false;
+            let with = ui.height();
+            if let View::Status(s) = &mut ui.view {
+                s.peers.iter_mut().for_each(|p| p.exit_node = false);
+            }
+            assert_eq!(ui.height(), with - 44.0);
+            draw(&mut ui);
+            assert_ne!(ui.action_at(200.0, row), Some(Action::Exits));
         }
 
         #[test]

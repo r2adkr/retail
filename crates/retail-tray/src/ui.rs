@@ -12,7 +12,7 @@ use crate::i18n::{tr, trf};
 use crate::page::{ListWheel, Turn};
 use crate::text::{Fonts, Weight};
 use retail_client::words::{
-    Tone, ago, conflict_text, duration, error_text, path_line, status_line,
+    Tone, ago, conflict_text, duration, error_text, exit_in_use, path_line, status_line,
 };
 use retail_proto::quality::{self, Grade};
 
@@ -21,6 +21,10 @@ const PAD: f32 = 16.0;
 const HEADER_H: f32 = 72.0;
 const FOOTER_H: f32 = 48.0;
 const CARD_H: f32 = 64.0;
+/// The exit node's row under this device's card
+const EXIT_H: f32 = 44.0;
+/// More than these are left to the devices' own menus
+const MAX_EXITS: usize = 8;
 const SECTION_H: f32 = 36.0;
 const ROW_H: f32 = 52.0;
 const MAX_ROWS: usize = 6;
@@ -63,14 +67,20 @@ pub enum View {
 pub enum Action {
     Toggle,
     Copy(String),
+    /// The main app
+    OpenApp,
     OpenSettings,
     /// The server dashboard (hosting a network here)
     OpenServer,
+    /// End the connection and make it anew
+    Reconnect,
     Quit,
     /// Open (or close) the "⋯" menu of the device with this node key
     Menu(Key),
     /// Use this exit node (node key, base64), or none ("")
     SetExit(String),
+    /// Open (or close) the list of exit nodes
+    Exits,
     /// A click that hit nothing, which closes an open menu
     Dismiss,
     /// Open (or close) the menu behind the gear at the bottom right
@@ -171,11 +181,33 @@ pub fn progress_bar(c: &mut Canvas, t: &Theme, x: f32, y: f32, w: f32, f: f32) {
 struct MenuItem {
     label: String,
     action: Action,
+    /// Has a check mark
+    chosen: bool,
+}
+
+impl MenuItem {
+    fn new(label: &str, action: Action) -> Self {
+        MenuItem {
+            label: label.into(),
+            action,
+            chosen: false,
+        }
+    }
+}
+
+fn menu_height(items: &[MenuItem]) -> f32 {
+    items.len() as f32 * MENU_ITEM_H + 8.0
+}
+
+/// Whether there is an exit node to choose, or one chosen
+fn has_exits(s: &StatusResponse) -> bool {
+    s.prefs.exit_node.is_some() || s.peers.iter().any(|p| p.exit_node)
 }
 
 #[derive(Clone, Copy, PartialEq)]
 enum PopupMenu {
     Gear,
+    Exits,
     Device(Key),
 }
 
@@ -211,6 +243,10 @@ pub struct Ui {
     pub menu: Option<Key>,
     /// The gear menu is open
     pub gear: bool,
+    /// The list of exit nodes is open
+    pub exits: bool,
+    /// Devices that were off when the popup opened
+    last: Vec<Key>,
     pub daemon: DaemonWait,
     regions: Vec<(Rect, Action)>,
     animations: bool,
@@ -232,6 +268,8 @@ impl Ui {
             transparent_corners: false,
             menu: None,
             gear: false,
+            exits: false,
+            last: Vec::new(),
             daemon: DaemonWait::default(),
             regions: Vec::new(),
             animations: false,
@@ -280,7 +318,8 @@ impl Ui {
         let menu = self
             .menu
             .map(PopupMenu::Device)
-            .or(self.gear.then_some(PopupMenu::Gear));
+            .or(self.gear.then_some(PopupMenu::Gear))
+            .or(self.exits.then_some(PopupMenu::Exits));
         let Some(menu) = menu.filter(|_| self.animations) else {
             self.menu_motion = None;
             return 0.0;
@@ -320,7 +359,8 @@ impl Ui {
                     Some(_) => 44.0,
                     None => 0.0,
                 };
-                CARD_H + 12.0 + SECTION_H + rows * ROW_H + error + 8.0
+                let exits = if has_exits(s) { EXIT_H } else { 0.0 };
+                CARD_H + exits + 12.0 + SECTION_H + rows * ROW_H + error + 8.0
             }
             Some(_) => MESSAGE_H,
             // Room for a hint over two lines
@@ -357,9 +397,24 @@ impl Ui {
             .find(|(r, _)| contains(r, x, y))
             .map(|(_, a)| a.clone());
         match hit {
-            None if self.menu.is_some() || self.gear => Some(Action::Dismiss),
+            None if self.menu.is_some() || self.gear || self.exits => Some(Action::Dismiss),
             hit => hit,
         }
+    }
+
+    /// In a list too long to show whole, the devices that are off come last.
+    /// Decided as the popup opens: a row must not move away under the pointer
+    /// when a device comes or goes.
+    pub fn arrange(&mut self) {
+        let off = match self.status() {
+            Some(s) if s.peers.len() > MAX_ROWS => (s.peers.iter())
+                .filter(|p| !p.online)
+                .map(|p| p.node_key)
+                .collect(),
+            _ => Vec::new(),
+        };
+        self.last = off;
+        self.scroll = 0;
     }
 
     /// Scrolls the devices; true if they moved
@@ -477,6 +532,12 @@ impl Ui {
             }
             View::Status(s) => {
                 y = self.device_card(&mut c, &t, &s, y + 4.0);
+                let exits = has_exits(&s);
+                if exits {
+                    self.exit_row(&mut c, &t, &s, y);
+                    y += EXIT_H;
+                }
+                let menu_y = y + 4.0 - menu_offset.min(4.0);
                 y = self.devices(&mut c, &t, &s, y + 8.0, menu_offset);
                 let (problem, color, fill) = match error_text(&s) {
                     Some(e) => (Some(e), t.red, t.red),
@@ -512,6 +573,10 @@ impl Ui {
                             Some(WIDTH - 2.0 * PAD - 24.0),
                         );
                     }
+                }
+                // Last, over the devices
+                if exits && self.exits {
+                    self.exit_menu(&mut c, &t, &s, menu_y);
                 }
             }
         }
@@ -758,7 +823,9 @@ impl Ui {
             );
             return y + ROW_H;
         }
-        let visible: Vec<&PeerStatus> = s.peers.iter().skip(self.scroll).take(MAX_ROWS).collect();
+        let mut peers: Vec<&PeerStatus> = s.peers.iter().collect();
+        peers.sort_by_key(|p| self.last.contains(&p.node_key));
+        let visible = peers.into_iter().skip(self.scroll).take(MAX_ROWS);
         let mut menu_at = None;
         for p in visible {
             let r = Rect::from_xywh(PAD - 8.0, y, WIDTH - 2.0 * PAD + 16.0, ROW_H).unwrap();
@@ -919,54 +986,67 @@ impl Ui {
         top: f32,
         offset: f32,
     ) {
-        let mut items = vec![MenuItem {
-            label: tr("Copy IP address").into(),
-            action: Action::Copy(p.ip.to_string()),
-        }];
+        let mut items = vec![MenuItem::new(
+            tr("Copy IP address"),
+            Action::Copy(p.ip.to_string()),
+        )];
         if !p.dns_name.is_empty() {
-            items.push(MenuItem {
-                label: tr("Copy name").into(),
-                action: Action::Copy(p.dns_name.clone()),
-            });
+            items.push(MenuItem::new(
+                tr("Copy name"),
+                Action::Copy(p.dns_name.clone()),
+            ));
         }
         if p.online && p.takes_files() {
-            items.push(MenuItem {
-                label: tr("Send a file or folder…").into(),
-                action: Action::Send(p.ip, p.hostname.clone()),
-            });
+            items.push(MenuItem::new(
+                tr("Send a file or folder…"),
+                Action::Send(p.ip, p.hostname.clone()),
+            ));
         }
         if p.online && p.takes_ssh {
-            items.push(MenuItem {
-                label: tr("Open terminal").into(),
-                action: Action::Terminal(p.node_key),
-            });
+            items.push(MenuItem::new(
+                tr("Open terminal"),
+                Action::Terminal(p.node_key),
+            ));
         }
         if !p.online && p.can_wake {
-            items.push(MenuItem {
-                label: tr("Wake up").into(),
-                action: Action::Wake(p.hostname.clone()),
-            });
+            items.push(MenuItem::new(
+                tr("Wake up"),
+                Action::Wake(p.hostname.clone()),
+            ));
         }
         let in_use = s.prefs.exit_node == Some(p.node_key);
         if in_use {
-            items.push(MenuItem {
-                label: tr("Stop using exit node").into(),
-                action: Action::SetExit(String::new()),
-            });
+            items.push(MenuItem::new(
+                tr("Stop using exit node"),
+                Action::SetExit(String::new()),
+            ));
         } else if p.exit_node && p.online {
-            items.push(MenuItem {
-                label: tr("Use as exit node").into(),
-                action: Action::SetExit(p.node_key.to_base64()),
-            });
+            items.push(MenuItem::new(
+                tr("Use as exit node"),
+                Action::SetExit(p.node_key.to_base64()),
+            ));
         }
-        let h = items.len() as f32 * MENU_ITEM_H + 8.0;
-        let x = WIDTH - PAD - MENU_W;
+        let h = menu_height(&items);
         let y = if top + h > self.height() - FOOTER_H {
             top - 36.0 - h + offset
         } else {
             // Only the menu padding can overlap its opener as it moves down.
             top - offset.min(4.0)
         };
+        self.menu_panel(c, t, y, items, Action::Menu(p.node_key));
+    }
+
+    /// An open menu at the right edge. A click on its padding does `opener`,
+    /// which closes it.
+    fn menu_panel(
+        &mut self,
+        c: &mut Canvas,
+        t: &Theme,
+        y: f32,
+        items: Vec<MenuItem>,
+        opener: Action,
+    ) {
+        let (x, h) = (WIDTH - PAD - MENU_W, menu_height(&items));
         c.fill_rrect(
             x,
             y + 2.0,
@@ -977,29 +1057,103 @@ impl Ui {
         );
         c.fill_rrect(x, y, MENU_W, h, 10.0, t.bg);
         c.stroke_rrect(x + 0.5, y + 0.5, MENU_W - 1.0, h - 1.0, 10.0, t.border);
-        // Swallow clicks on the panel's padding
-        self.regions.push((
-            Rect::from_xywh(x, y, MENU_W, h).unwrap(),
-            Action::Menu(p.node_key),
-        ));
+        self.regions
+            .push((Rect::from_xywh(x, y, MENU_W, h).unwrap(), opener));
         let mut iy = y + 4.0;
         for item in items {
             let r = Rect::from_xywh(x + 4.0, iy, MENU_W - 8.0, MENU_ITEM_H).unwrap();
             if self.hovered(&r) {
                 c.fill_rrect(r.x(), r.y(), r.width(), r.height(), 7.0, t.hover);
             }
+            let color = if item.action == Action::Quit {
+                t.red
+            } else {
+                t.text
+            };
             c.text(
                 &item.label,
                 x + 14.0,
                 iy + 22.0,
                 13.0,
                 Weight::Regular,
-                t.text,
-                Some(MENU_W - 28.0),
+                color,
+                Some(MENU_W - 28.0 - if item.chosen { 20.0 } else { 0.0 }),
             );
+            if item.chosen {
+                let (cx, cy) = (x + MENU_W - 24.0, iy + 17.0);
+                c.line((cx - 5.0, cy), (cx - 1.5, cy + 3.5), 1.6, t.accent);
+                c.line((cx - 1.5, cy + 3.5), (cx + 5.0, cy - 4.0), 1.6, t.accent);
+            }
             self.regions.push((r, item.action));
             iy += MENU_ITEM_H;
         }
+    }
+
+    /// Which exit node the internet goes through, with the others a click away
+    fn exit_row(&mut self, c: &mut Canvas, t: &Theme, s: &StatusResponse, y: f32) {
+        let (x, w) = (PAD, WIDTH - 2.0 * PAD);
+        let r = Rect::from_xywh(x, y + 8.0, w, EXIT_H - 8.0).unwrap();
+        let lit = self.exits || self.hovered(&r);
+        let fill = if lit { t.hover } else { t.surface };
+        c.fill_rrect(x, y + 8.0, w, EXIT_H - 8.0, 10.0, fill);
+        let label = tr("Exit node");
+        c.text(
+            label,
+            x + 14.0,
+            y + 30.5,
+            12.5,
+            Weight::Regular,
+            t.dim,
+            None,
+        );
+        let (value, color) = match exit_in_use(s) {
+            // Chosen, but the internet does not go through it: the line at
+            // the top says so
+            None if s.prefs.exit_node.is_some() => {
+                let chosen = (s.peers.iter()).find(|p| s.prefs.exit_node == Some(p.node_key));
+                let name = chosen.map_or(tr("Offline").to_string(), |p| p.hostname.clone());
+                (name, t.red)
+            }
+            None => (tr("Not used").to_string(), t.text),
+            Some((name, false)) => (name, t.accent),
+            Some((name, true)) if name.is_empty() => (tr("Offline").to_string(), t.red),
+            Some((name, true)) => (format!("{name} · {}", tr("Offline")), t.red),
+        };
+        let room = w - 60.0 - c.measure(label, 12.5, Weight::Regular);
+        let vw = c.measure(&value, 12.5, Weight::Semibold).min(room);
+        c.text(
+            &value,
+            x + w - 32.0 - vw,
+            y + 30.5,
+            12.5,
+            Weight::Semibold,
+            color,
+            Some(room),
+        );
+        let (cx, cy) = (x + w - 18.0, y + 26.0);
+        c.line((cx - 4.0, cy - 2.0), (cx, cy + 2.0), 1.5, t.dim);
+        c.line((cx, cy + 2.0), (cx + 4.0, cy - 2.0), 1.5, t.dim);
+        self.regions.push((r, Action::Exits));
+    }
+
+    fn exit_menu(&mut self, c: &mut Canvas, t: &Theme, s: &StatusResponse, y: f32) {
+        let used = s.prefs.exit_node;
+        let mut items = vec![MenuItem {
+            label: tr("Not used").into(),
+            action: Action::SetExit(String::new()),
+            chosen: used.is_none(),
+        }];
+        let offered = |p: &&PeerStatus| p.exit_node && p.online || used == Some(p.node_key);
+        items.extend(
+            (s.peers.iter().filter(offered))
+                .take(MAX_EXITS)
+                .map(|p| MenuItem {
+                    label: p.hostname.clone(),
+                    action: Action::SetExit(p.node_key.to_base64()),
+                    chosen: used == Some(p.node_key),
+                }),
+        );
+        self.menu_panel(c, t, y, items, Action::Exits);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1100,48 +1254,18 @@ impl Ui {
 
     /// Opens upwards from the gear
     fn gear_menu(&mut self, c: &mut Canvas, t: &Theme, footer_y: f32) {
-        let items = [
-            (tr("Manage server"), Action::OpenServer),
-            (tr("Settings"), Action::OpenSettings),
-            (tr("Quit"), Action::Quit),
-        ];
-        let h = items.len() as f32 * MENU_ITEM_H + 8.0;
-        let x = WIDTH - PAD - MENU_W;
-        let y = footer_y - h + 4.0;
-        c.fill_rrect(
-            x,
-            y + 2.0,
-            MENU_W,
-            h,
-            10.0,
-            with_alpha(Color::BLACK, if self.dark { 0.4 } else { 0.12 }),
-        );
-        c.fill_rrect(x, y, MENU_W, h, 10.0, t.bg);
-        c.stroke_rrect(x + 0.5, y + 0.5, MENU_W - 1.0, h - 1.0, 10.0, t.border);
-        self.regions
-            .push((Rect::from_xywh(x, y, MENU_W, h).unwrap(), Action::Gear));
-        let mut iy = y + 4.0;
-        for (label, action) in items {
-            let r = Rect::from_xywh(x + 4.0, iy, MENU_W - 8.0, MENU_ITEM_H).unwrap();
-            if self.hovered(&r) {
-                c.fill_rrect(r.x(), r.y(), r.width(), r.height(), 7.0, t.hover);
-            }
-            let color = if matches!(action, Action::Quit) {
-                t.red
-            } else {
-                t.text
-            };
-            c.text(
-                label,
-                x + 14.0,
-                iy + 22.0,
-                13.0,
-                Weight::Regular,
-                color,
-                Some(MENU_W - 28.0),
-            );
-            self.regions.push((r, action));
-            iy += MENU_ITEM_H;
+        let mut items = Vec::new();
+        // 32-bit ARM has no main app
+        if !cfg!(target_arch = "arm") {
+            items.push(MenuItem::new(tr("Open retail"), Action::OpenApp));
         }
+        items.push(MenuItem::new(tr("Manage server"), Action::OpenServer));
+        items.push(MenuItem::new(tr("Settings"), Action::OpenSettings));
+        if self.is_running() {
+            items.push(MenuItem::new(tr("Reconnect"), Action::Reconnect));
+        }
+        items.push(MenuItem::new(tr("Quit"), Action::Quit));
+        let y = footer_y - menu_height(&items) + 4.0;
+        self.menu_panel(c, t, y, items, Action::Gear);
     }
 }
