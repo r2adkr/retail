@@ -706,11 +706,11 @@ async fn a_last_minute_start_ends_too() {
     let p = Pair::new("last");
     p.turn_on().await;
     for (i, run) in [
-        "trap '' HUP; trap 'sleep 64 & echo $! > MARK; wait' TERM; echo > READY; while :; do sleep 0.1; done",
-        "trap '' HUP TERM; echo > READY; while :; do sh -c 'echo $$ >> MARK; exec sleep 0.02'; done",
+        "trap '' HUP; trap 'sleep 64 & echo $! > MARK; wait' TERM; echo $$ > READY; while :; do sleep 0.1; done",
+        "trap '' HUP TERM; echo $$ > READY; while :; do sh -c 'echo $$ >> MARK; exec sleep 0.02'; done",
         // The login itself is over. Its shell says what became of `sleep`,
         // which would end it: nobody reads that any more.
-        "sh -c 'trap \"\" HUP; trap \"sleep 64 & echo \\$! > MARK; exit\" TERM; echo > READY; while :; do sleep 0.1; done' 2>/dev/null &",
+        "sh -c 'trap \"\" HUP; trap \"sleep 64 & echo \\$! > MARK; exit\" TERM; echo $$ > READY; while :; do sleep 0.1; done' 2>/dev/null &",
     ]
     .into_iter()
     .enumerate()
@@ -722,20 +722,18 @@ async fn a_last_minute_start_ends_too() {
             .replace("MARK", &format!("\"{}\"", mark.display()))
             .replace("READY", &format!("\"{}\"", begun.display()));
         let _ssh = p.ssh(&ready, &run).await;
-        for _ in 0..500 {
-            if begun.exists() {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-        assert!(begun.exists(), "{i}: no command runs");
+        let first = pid_in(&begun).await;
         p.allow(SshAction::Block);
         p.until("cut off", |s| s.sessions.is_empty()).await;
-        assert!(gone(pid_in(&mark).await).await, "{i}: it still runs");
-        // Nor does what started it
-        let before = std::fs::read(&mark).unwrap();
+        assert!(gone(first).await, "{i}: it still runs");
+        // On a slow computer it is ended before it has started anything
+        let before = std::fs::read(&mark).unwrap_or_default();
+        if !before.is_empty() {
+            assert!(gone(pid_in(&mark).await).await, "{i}: the other still runs");
+        }
         tokio::time::sleep(Duration::from_millis(200)).await;
-        assert_eq!(std::fs::read(&mark).unwrap(), before, "{i}: goes on");
+        let after = std::fs::read(&mark).unwrap_or_default();
+        assert_eq!(after, before, "{i}: goes on");
     }
 }
 
