@@ -325,6 +325,9 @@ In the main app (**Manage server**) or on the web admin page: **Restore from a b
 
 - Devices keep their addresses, names, groups and rules. If the server's address stayed the same (same router, or a domain name pointed at the new machine), they reconnect on their own.
 - If the address changed, give each device a new invite from the restored server. Since it has the same key, the device recognises it as the same network: it keeps its address and name instead of joining as a new device.
+- The server is back as it was when the backup was made. A device that joined, or joined again with an invite, after that needs a new invite once more, even at the same address. One the backup has keeps its address and name; one it does not have joins as a new device. Keeping them takes version 1.5 or later on both the server and the device: with an older one the server answers that the key is registered already, and the device has to log out (`retail logout`) and join as a new device.
+- **Devices removed and invites expired after the backup was made are back too**, and such a device connects without asking. Look through **Devices** and **Invites** after restoring, and remove or expire them again.
+- The device that runs the server joins its own network again by itself when the server starts, unless it was started with `--no-join`.
 - Phones that use the WireGuard app connect to the device that hosts the network. On another one, give each a new code: **New QR** in the phone's ⋯ menu.
 - Devices also learn the server's current addresses while connected, so a change of the server's public address alone does not strand them.
 - Do not run the old server again after moving: two servers with the same key confuse the devices.

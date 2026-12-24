@@ -983,6 +983,7 @@ async fn a_full_line_to_the_server_holds_up_nothing_the_other_way() {
                 hostname: format!("n{n}"),
                 os: "test".into(),
                 token: None,
+                key_proof: None,
                 configurable_mesh: true,
             };
             let me = crate::control::register(&target, &req).await.unwrap();

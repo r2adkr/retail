@@ -307,9 +307,15 @@ impl Host {
             }
             None => None,
         };
-        let any = |p: u16| SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, p));
+        // Tests stay on this computer, and off the ports of a server it may run
+        let any = |p: u16| match cfg!(test) {
+            true => SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, p)),
+            false => SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, p)),
+        };
         // Devices learn the port from the server, so another one does as well
-        let stun_port = if retail_control::udp_port_free(DEFAULT_STUN_PORT) {
+        let stun_port = if cfg!(test) {
+            0
+        } else if retail_control::udp_port_free(DEFAULT_STUN_PORT) {
             DEFAULT_STUN_PORT
         } else {
             tracing::warn!(
@@ -324,13 +330,13 @@ impl Host {
                 .unwrap_or_else(|| rand::Rng::gen_range(&mut rand::rngs::OsRng, ALT_PORTS))
         });
         let mut extra_listen = Vec::new();
-        if port != HTTP_PORT && !req.insecure_http {
+        if port != HTTP_PORT && !req.insecure_http && !cfg!(test) {
             extra_listen.push(any(HTTP_PORT));
         }
         extra_listen.extend(alt_port.map(any));
         let server = retail_control::Server::start(retail_control::Config {
             data_dir: self.dir.clone(),
-            listen: SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port)),
+            listen: any(port),
             extra_listen,
             stun_listen: any(stun_port),
             stun_advertise: Vec::new(),
@@ -366,7 +372,8 @@ impl Host {
             (None, None)
         };
         // RETAIL_NO_PORTMAP leaves the router alone (tests, or a VPS with a public address)
-        let use_portmap = !req.insecure_http && std::env::var_os("RETAIL_NO_PORTMAP").is_none();
+        let use_portmap =
+            !req.insecure_http && !cfg!(test) && std::env::var_os("RETAIL_NO_PORTMAP").is_none();
         let portmap = use_portmap.then(|| {
             let mut ports = vec![
                 (Proto::Tcp, server.port()),
@@ -613,6 +620,14 @@ impl Host {
         let known =
             |s: &retail_control::Server| Ok(of.into_iter().find(|(id, key)| s.is_node(*id, key)));
         self.with_server(known).await.ok().flatten()
+    }
+
+    /// Whether the server takes this token: it may hold a backup from before
+    /// the token was given out
+    pub async fn accepts(&self, token: &str) -> bool {
+        self.with_server(|s| Ok(s.accepts(token)))
+            .await
+            .unwrap_or(false)
     }
 
     pub async fn set_expiry(

@@ -799,10 +799,15 @@ async fn register(
             StatusCode::UNAUTHORIZED,
             "invalid, used or expired auth key",
         ),
-        Err(RegisterError::KeyInUse) => api_error(
-            StatusCode::CONFLICT,
-            "this device key is registered already; only that device can register it again",
-        ),
+        Err(RegisterError::KeyInUse) => {
+            let error =
+                "this device key is registered already; only that device can register it again";
+            let body = retail_proto::api::KeyInUse {
+                error: error.into(),
+                challenge: state.db.challenge(),
+            };
+            (StatusCode::CONFLICT, Json(body)).into_response()
+        }
         Err(RegisterError::AddressSpaceExhausted) => {
             api_error(StatusCode::INSUFFICIENT_STORAGE, "no free addresses left")
         }
@@ -1295,6 +1300,7 @@ mod tests {
                 hostname: "n1".into(),
                 os: "linux".into(),
                 token: None,
+                key_proof: None,
                 configurable_mesh: true,
             };
             let node = state.db.register(&req).await.unwrap();
@@ -1400,6 +1406,7 @@ mod tests {
                 hostname: "x".repeat(63),
                 os: "a".repeat(16),
                 token: None,
+                key_proof: None,
                 configurable_mesh: true,
             };
             state.db.register(&req).await
@@ -1460,6 +1467,7 @@ mod tests {
                 hostname: "x".repeat(63),
                 os: "linux".into(),
                 token: None,
+                key_proof: None,
                 configurable_mesh: true,
             };
             last = state.db.register(&req).await.unwrap().node_id;
@@ -1624,6 +1632,7 @@ mod tests {
                 hostname: format!("n{n}"),
                 os: "linux".into(),
                 token: None,
+                key_proof: None,
                 configurable_mesh: true,
             };
             ids.push(state.db.register(&req).await.unwrap().node_id);
@@ -1723,6 +1732,7 @@ mod tests {
                 hostname: format!("n{n}"),
                 os: "linux".into(),
                 token: None,
+                key_proof: None,
                 configurable_mesh: true,
             };
             ids.push(state.db.register(&req).await.unwrap().node_id);

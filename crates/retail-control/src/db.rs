@@ -43,6 +43,8 @@ struct Store {
     /// refusals (`None`), and each device joining again
     repeats: std::collections::HashMap<Option<i64>, u32>,
     repeats_day: i64,
+    /// For devices whose token this server does not know (`proof.rs`)
+    challenge: crate::proof::Challenge,
 }
 
 /// More of the same are not written down that day, or they would push the
@@ -285,7 +287,8 @@ pub const MAX_WIREGUARD: usize = 100;
 #[derive(Debug)]
 pub enum RegisterError {
     InvalidAuthKey,
-    /// The key belongs to a node and the request lacks its token
+    /// The key belongs to a node, and the request has neither its token nor a
+    /// proof of its private key
     KeyInUse,
     AddressSpaceExhausted,
     /// `MAX_NODES`
@@ -474,6 +477,7 @@ impl Db {
                 audit: AuditLog::new(path.with_extension("audit.log")),
                 repeats: Default::default(),
                 repeats_day: 0,
+                challenge: crate::proof::Challenge::new(),
             })),
         })
     }
@@ -664,6 +668,11 @@ impl Db {
             .and_then(|k| k.secret.clone()))
     }
 
+    /// What a device proves its key against
+    pub fn challenge(&self) -> Key {
+        self.inner.lock().unwrap().challenge.public()
+    }
+
     pub async fn register(&self, req: &RegisterRequest) -> Result<RegisterResponse, RegisterError> {
         let now = now_unix();
         let mut s = self.inner.lock().unwrap();
@@ -685,9 +694,17 @@ impl Db {
             return Err(RegisterError::InvalidAuthKey);
         };
         // A key everyone can read in their netmap is no proof: re-registering
-        // a node needs its current token too, checked before the invite counts
+        // a node needs its current token too, checked before the invite counts.
+        // The private key will do as well: the token here may be older than
+        // the device's, from a backup. Never for a plain WireGuard device,
+        // which has no business here.
+        let proven = |n: &NodeRec| {
+            let has = |p: &str| s.challenge.verify(&n.node_key, &req.auth_key, p);
+            n.via.is_none() && req.key_proof.as_deref().is_some_and(has)
+        };
         if let Some(n) = s.data.nodes.iter().find(|n| n.node_key == req.node_key)
             && req.token.as_deref().map(hash_secret).as_deref() != Some(n.token_hash.as_str())
+            && !proven(n)
         {
             let e = retail_proto::api::AuditEntry {
                 node: Some(n.id),
@@ -956,13 +973,15 @@ impl Db {
     }
 
     pub async fn node_id_by_token(&self, token: &str) -> Result<Option<i64>> {
+        Ok(self.node_of(token))
+    }
+
+    /// The device a token belongs to
+    pub fn node_of(&self, token: &str) -> Option<i64> {
         let hash = hash_secret(token);
         let s = self.inner.lock().unwrap();
-        Ok(s.data
-            .nodes
-            .iter()
-            .find(|n| n.token_hash == hash)
-            .map(|n| n.id))
+        let mut nodes = s.data.nodes.iter();
+        nodes.find(|n| n.token_hash == hash).map(|n| n.id)
     }
 
     pub async fn all_nodes(&self) -> Result<Vec<NodeRow>> {
@@ -1719,6 +1738,7 @@ mod tests {
             hostname: "My Laptop".into(),
             os: "linux".into(),
             token: None,
+            key_proof: None,
             configurable_mesh: true,
         }
     }
@@ -1757,6 +1777,7 @@ mod tests {
         assert!(db.set_routes(a.node_id, &[route]).is_err());
         assert!(matches!(
             db.register(&RegisterRequest {
+                key_proof: None,
                 configurable_mesh: false,
                 ..req(&key, 3)
             })
@@ -1927,6 +1948,57 @@ mod tests {
         }
         assert!(db.delete_node(last.node_id, false).await.unwrap());
         db.register(&req(&key, 202)).await.unwrap();
+        let _ = std::fs::remove_file(path);
+    }
+
+    fn public(private: u8) -> Key {
+        let secret = x25519_dalek::StaticSecret::from([private; 32]);
+        Key(x25519_dalek::PublicKey::from(&secret).to_bytes())
+    }
+
+    /// The private key stands in for a token this server does not know. It
+    /// takes no invite's place, and no other device's.
+    #[tokio::test]
+    async fn a_private_key_proves_a_device_whose_token_is_unknown() {
+        let (db, path) = temp_db().await;
+        let hour = Duration::from_secs(3600);
+        let key = db.create_preauth(true, hour, &[group::MINE]).await.unwrap();
+        let with = |code: &str, node: u8, prover: u8| RegisterRequest {
+            node_key: public(node),
+            token: Some("from after the backup".into()),
+            key_proof: crate::proof::prove([prover; 32], &db.challenge(), code),
+            ..req(code, 0)
+        };
+        let a = db.register(&with(&key, 1, 1)).await.unwrap();
+        let again = db.register(&with(&key, 1, 1)).await.unwrap();
+        assert_eq!((again.node_id, again.ip), (a.node_id, a.ip));
+        assert_eq!(db.node_of(&a.token), None, "the old token is void");
+        assert_eq!(db.node_of(&again.token), Some(a.node_id));
+
+        // Another member, who knows the public key
+        let refused = db.register(&with(&key, 1, 2)).await;
+        assert!(matches!(refused, Err(RegisterError::KeyInUse)));
+        // An invite is needed all the same
+        let refused = db.register(&with("rtl-auth-void", 1, 1)).await;
+        assert!(matches!(refused, Err(RegisterError::InvalidAuthKey)));
+        // A proof made for one invite is of no use with another
+        let other = db.create_preauth(true, hour, &[group::MINE]).await.unwrap();
+        let mut moved = with(&key, 1, 1);
+        moved.auth_key = other;
+        let refused = db.register(&moved).await;
+        assert!(matches!(refused, Err(RegisterError::KeyInUse)));
+
+        // A phone's key is no way in for the phone's configuration
+        let groups = [group::MINE];
+        db.set_wireguard(None, "phone", public(3), public(1), &groups)
+            .unwrap();
+        let refused = db.register(&with(&key, 3, 3)).await;
+        assert!(matches!(refused, Err(RegisterError::KeyInUse)));
+
+        // Once removed, a device is a stranger: nothing of it comes back
+        assert!(db.delete_node(a.node_id, true).await.unwrap());
+        let refused = db.register(&with(&key, 1, 1)).await;
+        assert!(matches!(refused, Err(RegisterError::InvalidAuthKey)));
         let _ = std::fs::remove_file(path);
     }
 

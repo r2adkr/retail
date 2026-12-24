@@ -16,9 +16,23 @@ pub struct RegisterRequest {
     /// alone is public (every member sees it), so it never takes a node over.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub token: Option<String>,
+    /// Answers [`KeyInUse::challenge`]: the device has the private key, so it
+    /// is the one registered, though the server does not know its token
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_proof: Option<String>,
     /// The client can join a network using a configurable address range.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub configurable_mesh: bool,
+}
+
+/// The answer (HTTP 409) to a registration whose key a device has already,
+/// without that device's current token
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct KeyInUse {
+    pub error: String,
+    /// A public key of the server's, for proving to have the device's private
+    /// one. Servers before 1.5 send none.
+    pub challenge: Key,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

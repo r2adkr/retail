@@ -8,7 +8,7 @@ use futures_util::{Sink, SinkExt, StreamExt};
 use retail_proto::DEFAULT_STUN_PORT;
 use retail_proto::Key;
 use retail_proto::api::{
-    ApiError, ClientMessage, NetMap, RegisterRequest, RegisterResponse, ServerMessage,
+    ApiError, ClientMessage, KeyInUse, NetMap, RegisterRequest, RegisterResponse, ServerMessage,
 };
 use retail_proto::mesh::{self, CAPABILITY_HEADER};
 use retail_proto::route::Ipv4Net;
@@ -84,11 +84,41 @@ fn printable(s: &str) -> String {
     s.chars().filter(|c| !c.is_control()).take(300).collect()
 }
 
+/// Without a private key to prove, as devices before 1.5 do
+#[cfg(test)]
 pub async fn register(target: &Target, req: &RegisterRequest) -> Result<RegisterResponse> {
+    registered(post_register(target, req).await?)
+}
+
+/// Joins, or joins again. A server restored from a backup may know this device
+/// by an older token than it has; then its private key says who it is.
+pub async fn register_again(
+    target: &Target,
+    req: &RegisterRequest,
+    private_key: [u8; 32],
+) -> Result<RegisterResponse> {
+    let mut resp = post_register(target, req).await?;
+    if resp.status == 409
+        && let Ok(refused) = serde_json::from_slice::<KeyInUse>(&resp.body)
+        && let Some(proof) =
+            retail_control::proof::prove(private_key, &refused.challenge, &req.auth_key)
+    {
+        tracing::info!("the server does not know this device's token; proving its key");
+        let mut req = req.clone();
+        req.key_proof = Some(proof);
+        resp = post_register(target, &req).await?;
+    }
+    registered(resp)
+}
+
+async fn post_register(target: &Target, req: &RegisterRequest) -> Result<crate::http::Response> {
     let body = serde_json::to_vec(req)?;
-    let resp = crate::http::post_json(target, "/api/v1/register", &body)
+    crate::http::post_json(target, "/api/v1/register", &body)
         .await
-        .with_context(|| format!("contacting {}", target.url))?;
+        .with_context(|| format!("contacting {}", target.url))
+}
+
+fn registered(resp: crate::http::Response) -> Result<RegisterResponse> {
     if !(200..300).contains(&resp.status) {
         let msg = serde_json::from_slice::<ApiError>(&resp.body)
             .map(|e| printable(&e.error))
@@ -591,6 +621,7 @@ mod tests {
             hostname: "router".into(),
             os: "linux".into(),
             token: None,
+            key_proof: None,
             configurable_mesh: true,
         };
         let router = register(&reach(&server), &req).await.unwrap();
@@ -663,6 +694,7 @@ mod tests {
                 hostname: name.into(),
                 os: "linux".into(),
                 token: None,
+                key_proof: None,
                 configurable_mesh: true,
             };
             tokens.push(register(&target, &req).await.unwrap().token);
@@ -708,6 +740,7 @@ mod tests {
             hostname: "guest1".into(),
             os: "linux".into(),
             token: Some(tokens[0].clone()),
+            key_proof: None,
             configurable_mesh: true,
         };
         assert!(register(&target, &back).await.is_err());

@@ -318,7 +318,55 @@ impl Backend {
         Ok(())
     }
 
-    pub async fn up(&self, mut req: UpRequest) -> Result<()> {
+    pub async fn up(self: &Arc<Self>, req: UpRequest) -> Result<()> {
+        let me = self.clone();
+        to_the_end(async move { me.join(req, false).await }).await
+    }
+
+    /// `own`: the server runs on this device, which made the invite itself
+    async fn join(&self, req: UpRequest, own: bool) -> Result<()> {
+        let mut p = self.persisted.lock().await;
+        let previous = p.clone();
+        if let Err(e) = self.register(&mut p, req, own).await {
+            // Registered, but it could not be saved: going back to the token
+            // this device had there would be of no use
+            let renewed = previous.token.is_some()
+                && p.token.is_some()
+                && p.token != previous.token
+                && p.private_key == previous.private_key;
+            if !renewed {
+                *p = previous;
+            }
+            if p.want_running && p.token.is_some() && self.session.lock().await.is_none() {
+                let _ = self.start_locked(&p).await;
+            }
+            return Err(e);
+        }
+        self.stop_session().await;
+        let Err(e) = self.start_locked(&p).await else {
+            return Ok(());
+        };
+        // Joined, but not connected: back to the network that was, unless it
+        // is the same one or its server is no more. The new one stays saved.
+        if previous.want_running
+            && previous.server != p.server
+            && previous.private_key != p.private_key
+            && let Some(was) = previous.current()
+        {
+            p.load_profile(&was);
+            p.prefs = previous.prefs;
+            if let Err(e) = p.save(&self.state_path) {
+                tracing::warn!("{e:#}");
+            }
+            let _ = self.start_locked(&p).await;
+        }
+        Err(e)
+    }
+
+    /// Makes this device a member of the server's network, and that the
+    /// current one in `p`. On an error `p` may be anything, and the session
+    /// may have ended: `join` sees to both.
+    async fn register(&self, p: &mut Persisted, mut req: UpRequest, own: bool) -> Result<()> {
         let mut invite_reality = None;
         let mut target = match req
             .invite
@@ -358,13 +406,12 @@ impl Backend {
             None => crate::http::Target::url(control::normalize_server(&req.server)?),
         };
         let server = target.url.clone();
-        let mut p = self.persisted.lock().await;
-        let previous = p.clone();
         // The same server at a new address (moved, or restored from a backup
         // on another device) has the same key: this device stays the same
         // member, with its address and name, rather than joining anew
         if let Some(pin) = target.pin.map(|k| retail_proto::invite::encode_pin(&k))
-            && p.server.as_deref() != Some(server.as_str())
+            && (p.server.as_deref() != Some(server.as_str())
+                || own && p.server_pin.as_deref() != Some(pin.as_str()))
         {
             let current = p.token.is_some() && p.server_pin.as_deref() == Some(pin.as_str());
             let saved = p
@@ -390,6 +437,19 @@ impl Backend {
                 p.saved.retain(|s| s.server != old);
                 p.server = Some(server.clone());
             }
+        }
+        // This device's own server was replaced (restored from a backup) by
+        // one with another key at the same address: what is registered with
+        // the old one is void. Only for its own; an invite from elsewhere
+        // that names another key is refused below.
+        if own {
+            let pin = target.pin.as_ref().map(retail_proto::invite::encode_pin);
+            if p.server.as_deref() == Some(server.as_str()) && p.server_pin != pin {
+                self.stop_session().await;
+                p.clear_current();
+            }
+            p.saved
+                .retain(|s| s.server != server || s.server_pin == pin);
         }
         // Joining another server keeps the current one in the saved list, to
         // switch back to, and goes back to it if joining fails
@@ -445,7 +505,7 @@ impl Backend {
                     .as_ref()
                     .and_then(crate::reality::Params::from_invite);
             }
-            let registered = control::register(
+            let resp = control::register_again(
                 &target,
                 &RegisterRequest {
                     auth_key,
@@ -453,25 +513,12 @@ impl Backend {
                     hostname: hostname.clone(),
                     os: std::env::consts::OS.to_string(),
                     token,
+                    key_proof: None,
                     configurable_mesh: true,
                 },
+                secret.to_bytes(),
             )
-            .await;
-            let resp = match registered {
-                Ok(r) => r,
-                Err(e) => {
-                    if previous.server != p.server || previous.token != p.token {
-                        *p = previous;
-                        if p.want_running
-                            && p.token.is_some()
-                            && self.session.lock().await.is_none()
-                        {
-                            let _ = self.start_locked(&p).await;
-                        }
-                    }
-                    return Err(e);
-                }
-            };
+            .await?;
             tracing::info!(ip = %resp.ip, node_id = resp.node_id, "registered with {server}");
             p.server = Some(server);
             p.server_pin = target.pin.as_ref().map(retail_proto::invite::encode_pin);
@@ -495,9 +542,10 @@ impl Backend {
         p.want_running = true;
         p.remember_current();
         p.save(&self.state_path)?;
-
-        self.stop_session().await;
-        self.start_locked(&p).await
+        if own {
+            self.ssh.keep(&p.public_keys());
+        }
+        Ok(())
     }
 
     pub async fn down(&self) -> Result<()> {
@@ -527,7 +575,12 @@ impl Backend {
 
     /// Leaves the current server (kept in the saved list) and connects to a
     /// saved one with its own registration, no invite needed
-    pub async fn switch_server(&self, server: &str) -> Result<()> {
+    pub async fn switch_server(self: &Arc<Self>, server: &str) -> Result<()> {
+        let (me, server) = (self.clone(), server.to_string());
+        to_the_end(async move { me.switch_to(&server).await }).await
+    }
+
+    async fn switch_to(&self, server: &str) -> Result<()> {
         let mut p = self.persisted.lock().await;
         if p.token.is_some() && p.server.as_deref() == Some(server) {
             p.want_running = true;
@@ -890,7 +943,12 @@ impl Backend {
 
     /// Starts the server on this device and, unless told otherwise, makes
     /// this device the network's first member.
-    pub async fn server_start(&self, req: ServerStartRequest) -> Result<()> {
+    pub async fn server_start(self: &Arc<Self>, req: ServerStartRequest) -> Result<()> {
+        let me = self.clone();
+        to_the_end(async move { me.start_hosting(req).await }).await
+    }
+
+    async fn start_hosting(&self, req: ServerStartRequest) -> Result<()> {
         self.host.start(&req).await?;
         if !req.join {
             return Ok(());
@@ -898,10 +956,16 @@ impl Backend {
         let own = self.host.local_url().await;
         let pin = self.host.pin().await;
         // Its own server at the same address may hold other data now (a
-        // restored backup): only the same certificate is the same network
-        let joined = {
+        // restored backup): only the same certificate is the same network,
+        // and it may not know this device, or only an older token of it
+        let token = {
             let p = self.persisted.lock().await;
-            p.token.is_some() && own.is_some() && p.server == own && p.server_pin == pin
+            let same = own.is_some() && p.server == own && p.server_pin == pin;
+            p.token.clone().filter(|_| same)
+        };
+        let joined = match token {
+            Some(t) => self.host.accepts(&t).await,
+            None => false,
         };
         if joined {
             {
@@ -914,11 +978,11 @@ impl Backend {
             return Ok(());
         }
         let code = self.host.self_invite().await?;
-        self.up(UpRequest {
+        let req = UpRequest {
             invite: Some(code),
             ..Default::default()
-        })
-        .await?;
+        };
+        self.join(req, true).await?;
         self.exempt_own_node().await;
         Ok(())
     }
@@ -1715,6 +1779,15 @@ async fn caught<T>(fut: impl Future<Output = Result<T>>) -> Result<T> {
     run.await.unwrap_or_else(|p| Err(panicked(p)))
 }
 
+/// Changing networks leaves one before it joins the other, so it is not cut
+/// short when the program that asked for it ends or closes its connection
+async fn to_the_end(work: impl Future<Output = Result<()>> + Send + 'static) -> Result<()> {
+    tokio::spawn(caught(work)).await?
+}
+
+#[cfg(test)]
+mod rejoin_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1859,13 +1932,15 @@ mod tests {
             "server_pin": retail_proto::invite::encode_pin(&[7u8; 32]),
         });
         std::fs::write(dir.join("state.json"), serde_json::to_vec(&state).unwrap()).unwrap();
-        let b = Backend::new(Options {
-            state_dir: dir.clone(),
-            listen_port: 0,
-            tun_name: None,
-            memory_limit_mb: None,
-        })
-        .unwrap();
+        let b = Arc::new(
+            Backend::new(Options {
+                state_dir: dir.clone(),
+                listen_port: 0,
+                tun_name: None,
+                memory_limit_mb: None,
+            })
+            .unwrap(),
+        );
         let invite = retail_proto::invite::Invite {
             addrs: vec![addr.to_string()],
             pin: Some(retail_proto::invite::encode_pin(&[8u8; 32])),

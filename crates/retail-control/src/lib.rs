@@ -9,6 +9,7 @@ mod db;
 pub mod helper;
 mod net;
 pub mod passed_on;
+pub mod proof;
 pub mod reality;
 mod server;
 mod slots;
@@ -414,6 +415,11 @@ impl Server {
         let found = self.state.db.renew(id, never)?;
         self.state.notify();
         Ok(found)
+    }
+
+    /// Whether a device here has this token
+    pub fn accepts(&self, token: &str) -> bool {
+        self.state.db.node_of(token).is_some()
     }
 
     /// The hosting device's own membership never expires

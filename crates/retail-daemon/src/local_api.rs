@@ -339,7 +339,7 @@ async fn status(State(b): State<Arc<Backend>>) -> Response {
     Json(b.status().await).into_response()
 }
 
-async fn up(State(b): State<Arc<Backend>>, Json(req): Json<UpRequest>) -> Response {
+pub(crate) async fn up(State(b): State<Arc<Backend>>, Json(req): Json<UpRequest>) -> Response {
     match b.up(req).await {
         Ok(()) => Json(b.status().await).into_response(),
         Err(e) => not_reached(e),
