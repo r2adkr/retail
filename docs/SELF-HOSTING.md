@@ -48,7 +48,7 @@ Other devices join with `retail up --invite retail1.…`.
 
 ### VPN address range
 
-Open **Manage on the web → VPN address range** to use the default `100.64.0.0/10` or a private IPv4 range such as `10.87.0.0/24`. Choose a range that does not overlap a local network, advertised subnet, or another VPN used by participating devices.
+Open **Manage on the web → Connection → VPN address range** to use the default `100.64.0.0/10` or a private IPv4 range such as `10.87.0.0/24`. Choose a range that does not overlap a local network, advertised subnet, or another VPN used by participating devices.
 
 Update every device before changing an existing network. Updated devices reconnect with the selected range and keep their registrations, names, and invites. Update bookmarks and access rules outside retail that use the old IP addresses. If the web settings were open over the mesh, use the server device to reopen them during the change.
 
@@ -200,7 +200,7 @@ retail server groups device pc-kim                        # what it may do, and 
 
 ### Access rules
 
-Access rules narrow what groups allow, by device, tag or port; they never add to it. Without rules, groups alone decide. To add some, tag devices (web admin page, ⋯ → **Edit tags…**, or `retail server tag <device> <tags>`), then **Turn on access rules** on the web admin page (or `retail server acl allow --from … --to … [--ports …]`). A rule lets its sources start traffic to its destinations, optionally only to some ports (`tcp:443`, `udp:5000-5100`, `icmp`), where a group allows the connection too. Sending files needs `tcp:41618`, asking for a terminal `tcp:41619`. Replies always return. Devices that may not connect to each other in either direction are hidden from each other. **Turn on access rules** starts with one rule for everyone, so nothing breaks until you change it; `acl allow` starts with the rule you give, and nothing else gets through.
+Access rules narrow what groups allow, by device, tag or port; they never add to it. Without rules, groups alone decide. To add some, tag devices (web admin page, ⋯ → **Edit tags…**, or `retail server tag <device> <tags>`), then **Turn on access rules** under **Security** on the web admin page (or `retail server acl allow --from … --to … [--ports …]`). A rule lets its sources start traffic to its destinations, optionally only to some ports (`tcp:443`, `udp:5000-5100`, `icmp`), where a group allows the connection too. Sending files needs `tcp:41618`, asking for a terminal `tcp:41619`. Replies always return. Devices that may not connect to each other in either direction are hidden from each other. **Turn on access rules** starts with one rule for everyone, so nothing breaks until you change it; `acl allow` starts with the rule you give, and nothing else gets through.
 
 ```sh
 retail server tag nas server
@@ -300,7 +300,7 @@ The QR code is shown once and holds the phone's key: use it for one phone and ke
 
 ## Backups and moving the server
 
-A backup holds everything the server has: devices, invites, groups, access rules, settings, and the certificate and REALITY keys that devices trust. Make one in the web admin page (the **Backup** card, on the server's own device only) or with:
+A backup holds everything the server has: devices, invites, groups, access rules, settings, and the certificate and REALITY keys that devices trust. Make one in the web admin page (under **Backup**, on the server's own device only) or with:
 
 ```sh
 retail server backup retail-server.retail-backup

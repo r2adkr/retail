@@ -5,20 +5,35 @@
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>retail server</title>
 <style>
-:root{--bg:#f6f7f9;--card:#fff;--text:#1f2328;--dim:#646c76;--line:#e6e8ec;--accent:#2563eb;--accent-soft:#eef3fe;--ok:#1a7f37;--warn:#9a6700;--warn-soft:#fff8e5;--bad:#cf222e;--chip:#f0f2f5;--pop:#fff;--shadow:0 6px 24px #0002}
-@media(prefers-color-scheme:dark){:root{--bg:#16181d;--card:#1f2228;--text:#e6e8eb;--dim:#9aa1aa;--line:#2e333b;--accent:#3b82f6;--accent-soft:#1d2a44;--ok:#3fb950;--warn:#d29922;--warn-soft:#2b2412;--bad:#f85149;--chip:#2a2e36;--pop:#262a31;--shadow:0 6px 24px #0008}}
+:root{--bg:#fff;--side:#f4f4f6;--card:#fff;--text:#16161a;--dim:#6e6e78;--line:#e6e6ea;--accent:#2563eb;--accent-soft:#2563eb1f;--ok:#2563eb;--warn:#8a5a00;--warn-soft:#fdf3de;--amber:#e0950e;--bad:#d93a3a;--chip:#f0f0f3;--hover:#f7f7f9;--pop:#fff;--shadow:0 6px 24px #0002}
+@media(prefers-color-scheme:dark){:root{--bg:#1d1d20;--side:#27272b;--card:#1d1d20;--text:#f1f1f4;--dim:#9c9ca6;--line:#34343a;--accent:#3b82f6;--accent-soft:#3b82f62e;--ok:#3b82f6;--warn:#f0a92a;--warn-soft:#352b17;--amber:#f0a92a;--bad:#f05a5a;--chip:#303036;--hover:#242428;--pop:#27272b;--shadow:0 6px 24px #0008}}
 *{box-sizing:border-box}
+[hidden]{display:none!important}
 body{margin:0;background:var(--bg);color:var(--text);font:14px/1.5 system-ui,-apple-system,"Segoe UI","Malgun Gothic","Apple SD Gothic Neo","Yu Gothic UI","Hiragino Sans","Microsoft YaHei UI","PingFang SC",sans-serif}
 html[lang=ko] body{word-break:keep-all}
-main{max-width:820px;margin:0 auto;padding:24px 16px 56px}
-header{display:flex;align-items:center;gap:10px;margin-bottom:18px}
-h1{font-size:20px;margin:0;font-weight:650}
-.head{display:flex;align-items:center;justify-content:space-between;margin:28px 4px 10px}
-h2{font-size:13px;color:var(--dim);margin:0;font-weight:600}
+.shell{display:grid;grid-template-columns:216px minmax(0,1fr);min-height:100vh}
+.side-bar{background:var(--side);border-right:1px solid var(--line);padding:16px 10px;display:flex;flex-direction:column;gap:2px;position:sticky;top:0;height:100vh;overflow:auto}
+.side-bar header{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:2px 10px 14px}
+h1{font-size:15px;margin:0;font-weight:650}
+.side-bar nav{display:grid;gap:2px}
+.side-bar nav button{display:flex;align-items:center;gap:10px;border:0;background:none;border-radius:8px;padding:8px 10px;text-align:left}
+.side-bar nav button:hover{background:var(--chip)}
+.side-bar nav button[aria-current]{background:var(--accent-soft);font-weight:600}
+.side-bar nav svg{width:16px;height:16px;flex:none;fill:none;stroke:currentColor;stroke-width:1.6;stroke-linecap:round;stroke-linejoin:round;color:var(--dim)}
+.side-bar nav button[aria-current] svg{color:var(--accent)}
+.side-bar .n{margin-left:auto;font-size:12px;font-weight:400;color:var(--dim)}
+.side-bar .n.alert{width:8px;height:8px;border-radius:50%;background:var(--amber)}
+.side-bar footer{margin-top:auto;padding:14px 10px 2px;font-size:12px;color:var(--dim);overflow-wrap:anywhere}
+main{padding:24px 28px 56px;max-width:1080px;width:100%}
+.head{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:0 0 16px;min-height:34px}
+.head>:first-child{flex:1 1 auto}
+h2{font-size:20px;margin:0;font-weight:650}
+h2 .muted{font-size:13px;font-weight:400;margin-left:8px}
+h3.part{font-size:13px;color:var(--dim);font-weight:600;margin:24px 2px 8px}
 .pill{font-size:12px;padding:1px 8px;border-radius:99px;background:var(--chip);color:var(--dim);white-space:nowrap;font-weight:400}
 .pill.on{background:var(--accent-soft);color:var(--accent)}
-.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:4px 18px}
-.card.pad{padding:16px 18px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:10px;padding:0 14px}
+.card.pad{padding:16px}
 .rows{display:grid;grid-template-columns:130px 1fr;gap:8px 16px;margin:0 0 12px}
 .rows dt{color:var(--dim)}.rows dd{margin:0;overflow-wrap:anywhere}
 .notice{background:var(--warn-soft);color:var(--warn);border-radius:10px;padding:10px 12px;margin:0 0 12px}
@@ -28,8 +43,26 @@ button.primary{background:var(--accent);border-color:var(--accent);color:#fff}
 .danger{color:var(--bad)!important}
 button:disabled{opacity:.5;cursor:default}
 .icon{padding:6px 10px;letter-spacing:1px}
+.table .icon,.item .icon{border-color:transparent;background:none;color:var(--dim)}
+.table .icon:hover,.item .icon:hover,.menu[open]>.icon{background:var(--chip)!important;color:var(--text)}
+#keys select{max-width:320px}
+.table{display:grid;column-gap:16px}
+.table>.row,.table>.cols{display:grid;grid-column:1/-1;grid-template-columns:subgrid;align-items:center}
+.table>.cols{color:var(--dim);font-size:12px;padding:8px 0}
+.table>.row{border-top:1px solid var(--line);padding:9px 0;min-height:56px}
+.table>.row:hover{background:linear-gradient(var(--hover),var(--hover)) center/calc(100% + 28px) 100% no-repeat}
+.table>.empty{grid-column:1/-1}
+.table>.row>*{min-width:0}
+.devices{grid-template-columns:minmax(0,1.7fr) minmax(0,1fr) max-content minmax(96px,max-content) max-content}
+.invites{grid-template-columns:minmax(0,1.5fr) minmax(0,1fr) max-content max-content}
 .item{display:flex;align-items:center;gap:8px 12px;flex-wrap:wrap;padding:12px 0;border-top:1px solid var(--line)}
 .item:first-child{border-top:0}
+.item>.label{flex:0 0 150px;color:var(--dim)}
+.item>.value{flex:1 1 200px;min-width:0;overflow-wrap:anywhere}
+.switch{position:relative;flex:none;width:38px;height:22px;padding:0;border:0;border-radius:99px;background:var(--dim)}
+.switch::after{content:"";position:absolute;left:3px;top:3px;width:16px;height:16px;border-radius:50%;background:#fff;transition:left .15s}
+.switch[aria-checked=true]{background:var(--accent)}
+.switch[aria-checked=true]::after{left:19px}
 .main{flex:1 1 200px;min-width:0}
 .name{font-weight:600;display:flex;align-items:center;gap:6px;flex-wrap:wrap;overflow-wrap:anywhere}
 .meta{color:var(--dim);font-size:12.5px;margin-top:2px}
@@ -77,7 +110,7 @@ details.menu>summary::-webkit-details-marker{display:none}
 .addrule{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:12px}
 .addrule select,.addrule input{font:inherit;border:1px solid var(--line);background:var(--card);color:var(--text);border-radius:9px;padding:6px 8px;max-width:100%}
 .addrule input{flex:1 1 160px}
-.chips{display:flex;flex-wrap:wrap;align-items:center;gap:4px 6px;margin-top:5px;padding:0;border:0;background:none;color:var(--dim);font-size:12.5px;text-align:left;white-space:normal}
+.chips{display:flex;flex-wrap:wrap;align-items:center;gap:4px 6px;padding:0;border:0;background:none;color:var(--dim);font-size:12.5px;text-align:left;white-space:normal}
 .chip{font-size:12px;padding:0 8px;border:1px solid var(--line);border-radius:99px;color:var(--text);overflow-wrap:anywhere}
 .chip.none{border-style:dashed;color:var(--dim)}
 .chips:hover .chip{border-color:var(--accent)}
@@ -91,36 +124,77 @@ dialog h3{margin:0 0 4px;font-size:17px;overflow-wrap:anywhere}
 .actions{display:flex;justify-content:flex-end;gap:8px;margin-top:18px}
 .toast{position:fixed;inset:auto auto 18px 50%;margin:0;border:0;transform:translateX(-50%);background:var(--text);color:var(--bg);padding:8px 14px;border-radius:9px;opacity:0;transition:opacity .2s;pointer-events:none;max-width:90vw}
 .toast.show{opacity:1}
-@media(max-width:560px){.rows{grid-template-columns:1fr;gap:0}.rows dd{margin-bottom:10px}.perms{grid-template-columns:1fr;gap:0}.perms dd{margin-bottom:6px}}
+@media(max-width:760px){
+.shell{display:block}
+.side-bar{position:static;height:auto;border-right:0;border-bottom:1px solid var(--line);padding:12px 12px 8px}
+.side-bar header{padding:0 4px 8px}
+.side-bar nav{display:flex;overflow-x:auto;scrollbar-width:none}
+.side-bar nav button{flex:none;padding:7px 10px}
+.side-bar nav svg,.side-bar .n:not(.alert){display:none}
+.side-bar footer{display:none}
+main{padding:18px 14px 48px}
+.table>.cols{display:none}
+.table>.row{display:flex;flex-wrap:wrap;gap:6px 14px}
+.table>.row:hover{background:none}
+.table>.row:first-of-type{border-top:0}
+.table .name-cell{flex:1 1 70%;order:-2}
+.table .side{order:-1}
+.invites .side{order:0}
+.invites .name-cell{flex-basis:100%}
+}
+@media(max-width:560px){.item>.label{flex-basis:100%}.rows{grid-template-columns:1fr;gap:0}.rows dd{margin-bottom:10px}.perms{grid-template-columns:1fr;gap:0}.perms dd{margin-bottom:6px}}
 </style>
 </head>
 <body>
+<div class="shell">
+<div class="side-bar">
+<header><h1 data-t>My network</h1><span id="state" class="pill">…</span></header>
+<nav id="nav">
+<button type="button" data-part="devices"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg><span data-t>Devices</span><span class="n" id="n-devices"></span></button>
+<button type="button" data-part="groups"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="8" r="3.2"/><path d="M3 20c0-3.6 2.7-6 6-6s6 2.4 6 6M16 5.2a3.2 3.2 0 0 1 0 5.8M18 14.6c1.9.9 3 2.8 3 5.4"/></svg><span data-t>Groups</span><span class="n" id="n-groups"></span></button>
+<button type="button" data-part="invites"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="14" rx="2"/><path d="m4 7 8 6 8-6"/></svg><span data-t>Invites</span><span class="n" id="n-invites"></span></button>
+<button type="button" data-part="security"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 3 5 6v5c0 4.6 2.9 8.3 7 10 4.1-1.7 7-5.4 7-10V6z"/></svg><span data-t>Security</span><span class="n" id="n-security"></span></button>
+<button type="button" data-part="connection"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.6 2.6 3.8 5.6 3.8 9S14.6 18.4 12 21c-2.6-2.6-3.8-5.6-3.8-9S9.4 5.6 12 3z"/></svg><span data-t>Connection</span><span class="n" id="n-connection"></span></button>
+<button type="button" data-part="backup"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16v13H4zM3 3h18v4H3zM10 11h4"/></svg><span data-t>Backup</span><span class="n" id="n-backup"></span></button>
+</nav>
+<footer id="meshNote"></footer>
+</div>
 <main>
-<header><h1 data-t>retail server</h1><span id="state" class="pill">…</span></header>
-<section id="server"></section>
-<section id="meshCidrBox" hidden>
-<div class="head"><h2 data-t>VPN address range</h2></div>
-<div class="card"><div class="item"><div class="main"><code id="meshCidrCurrent"></code></div><button onclick="openMeshCidr()" data-t>Change range…</button></div></div>
-</section>
-<div id="networked" hidden>
-<div class="head"><h2 data-t>Invites</h2><button class="primary" onclick="openCreate()" data-t>Create invite</button></div>
-<div class="card"><div id="invites"></div></div>
-<div class="head"><h2 data-t>Devices</h2><span id="count" class="muted small"></span></div>
-<div class="card"><div id="nodes"></div></div>
+<div id="error" class="notice" role="alert" hidden></div>
+<section data-of="devices" hidden>
+<div class="head"><h2><span data-t>Devices</span><span id="count" class="muted"></span></h2><button class="primary" onclick="openCreate()" data-t>Create invite</button></div>
+<div class="card"><div id="nodes" class="table devices"></div></div>
 <p id="pendingNote" class="muted small" style="margin:10px 4px 0" hidden></p>
-<p id="meshNote" class="muted small" style="margin:10px 4px 0"></p>
-<div class="head"><h2 data-t>Groups</h2><button onclick="openGroup(0)" data-t>New group</button></div>
+</section>
+<section data-of="groups" hidden>
+<div class="head"><h2 data-t>Groups</h2><button class="primary" onclick="openGroup(0)" data-t>New group</button></div>
 <div id="rulesNote" class="notice" data-t hidden>Access rules are on: a connection also needs a rule that allows it, whatever the groups say.</div>
 <div class="card"><div id="groups"></div></div>
 <p class="muted small" style="margin:10px 4px 0" data-t>A device can be in several groups and may do everything any of them allows.</p>
-<div class="head"><h2 data-t>Access rules</h2></div>
+</section>
+<section data-of="invites" hidden>
+<div class="head"><h2 data-t>Invites</h2><button class="primary" onclick="openCreate()" data-t>Create invite</button></div>
+<div class="card"><div id="invites" class="table invites"></div></div>
+</section>
+<section data-of="security" hidden>
+<div class="head"><h2 data-t>Security</h2></div>
+<h3 class="part" style="margin-top:0" data-t>Access rules</h3>
 <div class="card pad"><div id="access"></div></div>
-<div class="head"><h2 data-t>Device keys</h2></div>
+<h3 class="part" data-t>Device keys</h3>
 <div class="card pad"><div id="keys"></div></div>
-<div id="backupBox" hidden><div class="head"><h2 data-t>Backup</h2></div>
-<div class="card pad"><p style="margin:0 0 12px" data-t>A backup holds this server's devices, groups, invites, rules and keys. Restore it on another device to move the server there; the devices keep their addresses and names.</p><button onclick="openBackup()" data-t>Download backup…</button></div></div>
-</div>
+</section>
+<section data-of="connection" hidden>
+<div class="head"><h2 data-t>Connection</h2></div>
+<div id="server"></div>
+<div class="card" id="meshCidrBox" style="margin-top:16px"><div class="item"><div class="main"><div data-t>VPN address range</div><div class="meta" id="meshCidrCurrent"></div></div><button onclick="openMeshCidr()" data-t>Change range…</button></div></div>
+<div id="stopBox"></div>
+</section>
+<section data-of="backup" hidden>
+<div class="head"><h2 data-t>Backup</h2></div>
+<div class="card pad"><p style="margin:0 0 12px" data-t>A backup holds this server's devices, groups, invites, rules and keys. Restore it on another device to move the server there; the devices keep their addresses and names.</p><button onclick="openBackup()" data-t>Download backup…</button></div>
+</section>
 </main>
+</div>
 
 <dialog id="createDlg"><div id="createBody"></div></dialog>
 <dialog id="shareDlg"><h3 id="shareTitle"></h3><p class="muted small" style="margin:0 0 14px" data-t>Scan it with a phone, or copy the code and paste it into retail settings on the other device.</p><div class="share" id="shareBody"></div><div class="actions"><button onclick="$('#shareDlg').close()" data-t>Close</button></div></dialog>
@@ -162,6 +236,12 @@ const TR={
 "retail server":["retail 서버 관리","retail サーバー管理","retail 服务器管理","Servidor retail"],
 "Invites":["초대","招待","邀请","Invitaciones"],
 "Create invite":["초대 만들기","招待を作成","创建邀请","Crear invitación"],
+"Exit node":["출구 노드","出口ノード","出口节点","Nodo de salida"],
+"My network":["내 네트워크","マイネットワーク","我的网络","Mi red"],
+"Connection":["연결","接続","连接","Conexión"],
+"Security":["보안","セキュリティ","安全","Seguridad"],
+"Address":["주소","アドレス","地址","Dirección"],
+"Status":["상태","状態","状态","Estado"],
 "Devices":["기기","デバイス","设备","Dispositivos"],
 "Scan it with a phone, or copy the code and paste it into retail settings on the other device.":["휴대폰으로 찍거나, 코드를 복사해 상대 기기의 retail 설정에 붙여 넣으세요.","スマートフォンで読み取るか、コードをコピーして相手のデバイスの retail 設定に貼り付けてください。","用手机扫码，或复制代码并粘贴到对方设备的 retail 设置中。","Escanéalo con el móvil o copia el código y pégalo en los ajustes de retail del otro dispositivo."],
 "Close":["닫기","閉じる","关闭","Cerrar"],
@@ -503,7 +583,7 @@ const tick=(attrs,on,label,meta)=>`<label><input type="checkbox" ${attrs}${on?" 
 const ticked=id=>[...$(id).querySelectorAll("input:checked")].map(e=>Number(e.value));
 function groupTicks(id,ids,changed){return`<div class="pick" id="${id}" onchange="${changed}">${view.server.groups.map(g=>tick(`value="${g.id}"`,ids.includes(g.id),groupName(g),`${t("Connects to")}: ${targets(g).join(", ")||t("None")}`)).join("")}</div>`}
 // The groups of a device or an invite, which open what changes them
-function groupChips(label,ids,open){return`<button class="chips" title="${esc(t("Change groups…"))}" onclick="${open}">${esc(t(label))} ${groupsIn(ids).map(g=>`<span class="chip">${esc(groupName(g))}</span>`).join("")||`<span class="chip none">${esc(t("No group"))}</span>`}</button>`}
+function groupChips(ids,open){return`<button class="chips" title="${esc(t("Change groups…"))}" onclick="${open}">${groupsIn(ids).map(g=>`<span class="chip">${esc(groupName(g))}</span>`).join("")||`<span class="chip none">${esc(t("No group"))}</span>`}</button>`}
 // The device with the server, if the groups of the device `id` keep it from
 // connecting there
 function keptFrom(id,{own,nodes,groups}=view.server){
@@ -516,14 +596,34 @@ function mayCut(change){const from=view.server.nodes.find(n=>n.ip===view.from_ip
 // A translated string with one bolded label in it
 const withButton=(en,label)=>esc(t(en,{button:"\u0000"})).replace("\u0000",`<b>${esc(t(label))}</b>`);
 
+// One part at a time, kept in the address so that a reload stays there
+const PARTS=["devices","groups","invites","security","connection","backup"];
+function showPart(){
+  const off=!view?.server.running,there=p=>off?p==="connection":p!=="backup"||view.local;
+  let part=location.hash.slice(1);
+  if(!PARTS.includes(part)||!there(part))part=PARTS.find(there);
+  document.querySelectorAll("#nav button").forEach(b=>{
+    b.hidden=!there(b.dataset.part);
+    b.dataset.part===part?b.setAttribute("aria-current","page"):b.removeAttribute("aria-current")});
+  document.querySelectorAll("section[data-of]").forEach(e=>e.hidden=!view||e.dataset.of!==part);
+}
+$("#nav").onclick=e=>{const b=e.target.closest("button");if(b){location.hash=b.dataset.part;scrollTo(0,0)}};
+addEventListener("hashchange",()=>{closeMenus();showPart()});
+
+const OS={macos:"macOS",windows:"Windows",linux:"Linux",android:"Android",wireguard:"WireGuard"};
+const line=(label,value)=>`<div class="item"><div class="label">${esc(label)}</div><div class="value">${esc(value)}</div></div>`;
+
 function render(){
   const s=view.server;
+  $("#error").hidden=true;
   $("#meshCidrCurrent").textContent=currentMeshCidr();
-  $("#meshCidrBox").hidden=false;
   $("#state").textContent=t(s.running?"Running":"Off");$("#state").className="pill"+(s.running?" on":"");
+  $("#meshNote").textContent=s.running&&view.mesh_url?t("Devices allowed to manage can open this page at {url} while connected to retail.",{url:view.mesh_url}):"";
+  showPart();
   if(!s.running){
+    $("#stopBox").innerHTML="";
     $("#server").innerHTML=`<div class="card pad"><p style="margin-top:0">${esc(t("The network server on this device is off. Turn it on to make this device the server and invite other devices."))}</p>${s.last_error?`<div class="notice">${esc(s.last_error)}</div>`:""}<button class="primary" onclick="act('/api/server/start',{},t('Server turned on'))">${esc(t("Turn on server"))}</button>${view.local?` <button onclick="openRestore()">${esc(t("Restore from a backup…"))}</button>`:""}</div>`;
-    $("#networked").hidden=true;return;
+    return;
   }
   const tun=s.tunnel,tunUrl=tun&&tun.url;
   const rows=[[t("Address from outside"),s.public||(tunUrl?t("Through the internet tunnel"):t("Not reachable from other networks"))],[t("This network"),(s.lan||[]).slice(0,3).join(", ")||"-"],[t("Router ports"),routerText(s.router)]];
@@ -531,35 +631,38 @@ function render(){
   if(s.helper)rows.push([t("Helper node"),`${s.helper} · ${t(s.helper_linked?"Connected":"Not connected")}`]);
   if(s.helper_device!=null){const h=(s.nodes||[]).find(n=>n.id===s.helper_device);rows.push([t("Helper node"),`${h?h.hostname:"#"+s.helper_device} · ${t(s.helper_device_linked?"Connected":"Linking…")}`])}
   if((s.fronts||[]).length)rows.push(["CDN",s.fronts.join(", ")]);
-  rows.push([t("Internet tunnel"),!tun?t("Off"):tunUrl?tunUrl.replace(/^https:\/\//,""):tun.error||t("Starting…")]);
   let notice=noticeText(s.notice);
   if(notice&&!tun)notice+=" "+t("Or turn on the internet tunnel: devices then reach this server through Cloudflare from any network.");
-  const tunBtn=`<button onclick="act('/api/tunnel',{on:${!tun}},t('${tun?"Internet tunnel turned off":"Internet tunnel turned on"}'))">${esc(t(tun?"Turn off internet tunnel":"Turn on internet tunnel"))}</button> `;
-  $("#server").innerHTML=`<div class="card pad"><dl class="rows">${rows.map(([k,v])=>`<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join("")}</dl>${notice?`<div class="notice">${esc(notice)}</div>`:""}${tunBtn}<button class="danger" onclick="stopServer()">${esc(t("Turn off server"))}</button></div>`;
-  $("#networked").hidden=false;
+  const about=!tun?t("Off"):tunUrl?tunUrl.replace(/^https:\/\//,""):tun.error||t("Starting…");
+  $("#server").innerHTML=`${notice?`<div class="notice">${esc(notice)}</div>`:""}<div class="card">${rows.map(([k,v])=>line(k,v)).join("")}</div>
+  <div class="card" style="margin-top:16px"><div class="item"><div class="main"><div>${esc(t("Internet tunnel"))}</div><div class="meta">${esc(about)}</div></div><button class="switch" role="switch" aria-checked="${!!tun}" aria-label="${esc(t("Internet tunnel"))}" onclick="act('/api/tunnel',{on:${!tun}},t('${tun?"Internet tunnel turned off":"Internet tunnel turned on"}'))"></button></div></div>`;
+  $("#stopBox").innerHTML=`<div class="card" style="margin-top:16px"><div class="item"><div class="main"><div>${esc(t("Turn off server"))}</div><div class="meta">${esc(t("Turning the server off disconnects every device. Their registrations stay, so they reconnect when it is back on."))}</div></div><button class="danger" onclick="stopServer()">${esc(t("Turn off server"))}</button></div></div>`;
+  $("#n-connection").className="n"+(s.notice?" alert":"");
 
   // Named invites first, then single-use ones still open, newest first
   const now=Date.now()/1000;
   invites=(s.invites||[]).filter(i=>i.name||(i.expires_at>now&&(!i.used||i.reusable))).sort((a,b)=>(!!b.name)-(!!a.name)||b.id-a.id);
   const clients=view.clients||[];
-  $("#invites").innerHTML=invites.length?invites.map((i,k)=>{
-    const open=`openGroupsOf('invites',${i.id})`,chips=groupChips("Devices that join go in",i.groups,open);
+  $("#n-invites").textContent=invites.length||"";
+  $("#invites").innerHTML=invites.length?`<div class="cols"><span>${esc(t("Name"))}</span><span>${esc(t("Groups"))}</span><span>${esc(t("Expires"))}</span><span></span></div>`+invites.map((i,k)=>{
+    const open=`openGroupsOf('invites',${i.id})`,chips=groupChips(i.groups,open);
     const change=`<button onclick="${open}">${esc(t("Change groups…"))}</button>`;
     if(!i.name){
       const kind=t(i.reusable?"Reusable invite":"One-time invite");
-      return`<div class="item"><div class="main"><div class="name">${esc(kind)} <span class="pill">#${i.id}</span></div><div class="meta">${esc(i.reusable?t("{n} joined",{n:i.uses}):t("Not used yet"))} · ${esc(expires(i.expires_at))} · ${esc(t("the code was shown only when created"))}</div>${chips}</div>
+      return`<div class="row"><div class="name-cell"><div class="name">${esc(kind)} <span class="pill">#${i.id}</span></div><div class="meta">${esc(i.reusable?t("{n} joined",{n:i.uses}):t("Not used yet"))} · ${esc(t("the code was shown only when created"))}</div></div><div>${chips}</div><div class="small muted">${esc(expires(i.expires_at))}</div>
       <div class="side">${menu("⋯",`${change}<button class="danger" onclick="revoke(${k})">${esc(t("Expire"))}</button>${joined(i).length?`<button class="danger" onclick="openRemoveInvited(${k})">${esc(t("Remove its devices…"))}</button>`:""}`,"icon")}</div></div>`;
     }
     const dl=clients.map(c=>!c.missing.length?`<button onclick="closeMenus();saveClient(${i.id},'${esc(c.id)}')">${esc(t("For {os}",{os:c.label}))}</button>`
       :c.fetchable?`<button onclick="getClient(${i.id},'${esc(c.id)}')">${esc(t("For {os}",{os:c.label}))}</button>`
       :`<button class="sub" onclick="openUpload('${esc(c.id)}')">${esc(t("{os}: upload files…",{os:c.label}))}</button>`).join("");
-    return`<div class="item"><div class="main"><div class="name">${esc(i.name)}</div><div class="meta">${esc(t("Multi-device"))} · ${esc(t("{n} joined",{n:i.uses}))} · ${esc(expires(i.expires_at))}</div>${chips}</div>
+    return`<div class="row"><div class="name-cell"><div class="name">${esc(i.name)}</div><div class="meta">${esc(t("Multi-device"))} · ${esc(t("{n} joined",{n:i.uses}))}</div></div><div>${chips}</div><div class="small muted">${esc(expires(i.expires_at))}</div>
     <div class="side">${menu(t("Download ▾"),dl)}${menu("⋯",`<button onclick="codeOf(${k},'qr')">${esc(t("Show code and QR"))}</button><button onclick="codeOf(${k},'copy')">${esc(t("Copy code"))}</button><button onclick="regen(${k})">${esc(t("New code"))}</button>${change}<button class="danger" onclick="revoke(${k})">${esc(t("Expire"))}</button>${joined(i).length?`<button class="danger" onclick="openRemoveInvited(${k})">${esc(t("Remove its devices…"))}</button>`:""}`,"icon")}</div></div>`}).join(""):`<div class="empty">${withButton("No invites yet. Start with {button}.","Create invite")}</div>`;
 
   nodes=(s.nodes||[]).slice().sort((a,b)=>(s.own===b.id)-(s.own===a.id)||b.online-a.online||a.hostname.localeCompare(b.hostname));
   const online=nodes.filter(n=>n.online).length;
   $("#count").textContent=nodes.length?t("{online} of {total} connected",{online,total:nodes.length}):"";
-  $("#nodes").innerHTML=nodes.length?nodes.map((n,k)=>{const self=s.own===n.id;const allowed=view.admins.includes(n.id);
+  $("#n-devices").textContent=nodes.length||"";$("#n-groups").textContent=s.groups.length||"";
+  $("#nodes").innerHTML=nodes.length?`<div class="cols"><span>${esc(t("Name"))}</span><span>${esc(t("Groups"))}</span><span>${esc(t("Address"))}</span><span>${esc(t("Status"))}</span><span></span></div>`+nodes.map((n,k)=>{const self=s.own===n.id;const allowed=view.admins.includes(n.id);
     const helper=s.helper_device===n.id;
     const kept=allowed&&keptFrom(n.id);
     const open=`openGroupsOf('nodes',${n.id})`;
@@ -568,10 +671,11 @@ function render(){
     const live=adv.filter(r=>ok.includes(r)),waiting=adv.filter(r=>!ok.includes(r));
     const keyMenu=self?"":n.expired||n.expires_at!=null?`<button onclick="renewKey(${k},false)">${esc(t("Renew key"))}</button><button onclick="renewKey(${k},true)">${esc(t("Key never expires"))}</button>`:s.key_expiry_days?`<button onclick="renewKey(${k},false)">${esc(t("Key expires as set for the network"))}</button>`:"";
     const routeMenu=(waiting.length?`<button onclick="approveRoutes(${k})">${esc(t("Approve routes"))}</button>`:"")+(ok.length?`<button onclick="stopRoutes(${k})">${esc(t("Stop routing its networks"))}</button>`:"");
-    return`<div class="item"><div class="main"><div class="name"><span class="dot${n.online?" on":""}"></span>${esc(n.hostname)}${self?`<span class="pill">${esc(t("This device"))}</span>`:""}${n.expired?`<span class="pill bad">${esc(t("Key expired"))}</span>`:""}${n.exit_node?'<span class="pill">Exit node</span>':""}${live.length?`<span class="pill on">${esc(t("Routes {nets}",{nets:live.join(", ")}))}</span>`:""}${helper?`<span class="pill on">${esc(t("Helper node"))}</span>`:""}${allowed&&!self?`<span class="pill on">${esc(t("Can manage"))}</span>`:""}${tags}</div>
-    <div class="meta">${esc(n.dns_name||n.ip)} · ${esc(n.ip)} · ${esc(n.os)} · ${esc(n.online?t("Connected"):ago(n.last_seen))}${n.expires_at!=null&&!n.expired?` · ${esc(keyExpires(n.expires_at))}`:""}</div>
+    return`<div class="row"><div class="name-cell"><div class="name"><span class="dot${n.online?" on":""}"></span>${esc(n.hostname)}${self?`<span class="pill">${esc(t("This device"))}</span>`:""}${n.expired?`<span class="pill bad">${esc(t("Key expired"))}</span>`:""}${n.exit_node?`<span class="pill">${esc(t("Exit node"))}</span>`:""}${live.length?`<span class="pill on">${esc(t("Routes {nets}",{nets:live.join(", ")}))}</span>`:""}${helper?`<span class="pill on">${esc(t("Helper node"))}</span>`:""}${allowed&&!self?`<span class="pill on">${esc(t("Can manage"))}</span>`:""}${tags}</div>
+    <div class="meta">${esc([OS[n.os]||n.os,n.dns_name].filter(Boolean).join(" · "))}</div>
     ${waiting.length?`<div class="meta warn">${esc(t("Offers to route {nets} · not approved yet",{nets:waiting.join(", ")}))}</div>`:""}${kept?`<div class="meta warn">${esc(t("Allowed to manage, but none of its groups lets it connect to {host}.",{host:kept}))}</div>`:""}
-    ${groupChips("Groups",n.groups,open)}</div>
+    </div><div>${groupChips(n.groups,open)}</div><div class="small">${esc(n.ip)}</div>
+    <div class="small${n.online?"":" muted"}">${esc(n.online?t("Connected"):ago(n.last_seen))}${n.expires_at!=null&&!n.expired?`<div class="meta">${esc(keyExpires(n.expires_at))}</div>`:""}</div>
     <div class="side">${menu("⋯",`<button onclick="${open}">${esc(t("Change groups…"))}</button><button onclick="editTags(${k})">${esc(t("Edit tags…"))}</button>${routeMenu}${keyMenu}${self?"":`<button onclick="setAdmin(${k},${!allowed})">${esc(t(allowed?"Stop allowing management":"Allow managing from this device"))}</button><button onclick="setHelper(${k},${!helper})">${esc(t(helper?"Stop using as helper node":"Use as helper node"))}</button><button class="danger" onclick="removeNode(${k})">${esc(t("Remove device"))}</button>`}`,"icon")}</div></div>`}).join(""):`<div class="empty">${esc(t("No devices have joined yet."))}</div>`;
   const late=nodes.filter(n=>n.removal_pending).map(device);
   $("#pendingNote").hidden=!late.length;
@@ -579,12 +683,10 @@ function render(){
   renderGroups(s);
   renderAccess(s);
   renderKeys(s);
-  $("#backupBox").hidden=!view.local;
-  $("#meshNote").textContent=view.mesh_url?t("Devices allowed to manage can open this page at {url} while connected to retail.",{url:view.mesh_url}):"";
 }
 async function refresh(){view=await api("/api/status");render()}
 async function load(force){if(!force&&(document.querySelector("details.menu[open]")||document.querySelector("dialog[open]")))return;
-  try{await refresh()}catch(e){$("#server").innerHTML=`<div class="card pad"><div class="notice">${esc(e.message)}</div></div>`}}
+  try{await refresh()}catch(e){$("#error").textContent=e.message;$("#error").hidden=false}}
 
 function stopServer(){if(confirm(t("Turning the server off disconnects every device. Their registrations stay, so they reconnect when it is back on.")))act("/api/server/stop",{},t("Server turned off"))}
 async function codeOf(k,how){closeMenus();const i=invites[k];try{const j=await api(`/api/invites/${i.id}/code`,{});how==="qr"?showShare(t("Invite '{name}'",{name:i.name}),j.code):copy(j.code)}catch(e){toast(e.message)}}
