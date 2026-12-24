@@ -77,6 +77,8 @@ const UPLOAD_STEPS: [u32; 9] = [0, 5, 10, 20, 50, 100, 200, 500, 1000];
 /// The About card: version, then the update row and the automatic-update toggle
 const ABOUT_H: f32 = 60.0 + 64.0 + 60.0;
 const ROW_H: f32 = 50.0;
+/// What a row with a switch has beside its text
+const SWITCH_W: f32 = 100.0;
 /// Saved servers shown at once; more scroll
 const MAX_ROWS: usize = 4;
 /// The usage card: totals, time connected, this connection, memory
@@ -1537,9 +1539,14 @@ impl Settings {
         let (x, w) = (PAD, WIDTH - 2.0 * PAD);
         let ix = x + 16.0;
         c.hline(ix, x + w - 16.0, y, t.border);
-        let width = Some(w - 100.0);
-        c.text(name, ix, y + 26.0, 13.5, Weight::Regular, t.text, width);
-        c.text(about, ix, y + 44.0, 11.5, Weight::Regular, t.dim, width);
+        let width = w - SWITCH_W;
+        for (text, y, px, color) in [
+            (name, y + 26.0, 13.5, t.text),
+            (about, y + 44.0, 11.5, t.dim),
+        ] {
+            let px = fit(px, width, |px| c.measure(text, px, Weight::Regular));
+            c.text(text, ix, y, px, Weight::Regular, color, Some(width));
+        }
         let (tw, th) = (42.0, 24.0);
         let (tx, ty) = (x + w - 16.0 - tw, y + 18.0);
         let r = Rect::from_xywh(tx - 6.0, ty - 6.0, tw + 12.0, th + 12.0).unwrap();
@@ -1902,6 +1909,18 @@ fn rtt_graph(c: &mut Canvas, t: &Theme, history: &[u16], x: f32, y: f32) {
     }
 }
 
+/// The size at which a line of `px` is as wide as `max`: some Linux fonts are
+/// a good deal wider than those of the other systems. No smaller than can
+/// still be read.
+fn fit(px: f32, max: f32, width: impl Fn(f32) -> f32) -> f32 {
+    let least = px * 0.8;
+    let mut px = px;
+    while px > least && width(px) > max {
+        px -= 0.25;
+    }
+    px
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1933,6 +1952,7 @@ mod tests {
     #[test]
     fn the_rows_about_terminals_fit() {
         let fonts = Fonts::load().unwrap();
+        let mut long = Vec::new();
         for (en, px) in [
             ("Receive terminals (SSH)", 13.5),
             ("Other devices can then ask for one here.", 11.5),
@@ -1949,9 +1969,14 @@ mod tests {
         ] {
             for text in crate::i18n::in_all(en) {
                 let text = text.replace("{account}", "server-c");
-                let w = fonts.measure(&text, px, Weight::Regular);
-                assert!(w <= WIDTH - 2.0 * PAD - 100.0, "{w}: {text}");
+                let (max, w) = (WIDTH - 2.0 * PAD - SWITCH_W, |px| {
+                    fonts.measure(&text, px, Weight::Regular)
+                });
+                if w(fit(px, max, w)) > max {
+                    long.push(format!("{}: {text}", w(px)));
+                }
             }
         }
+        assert!(long.is_empty(), "{long:#?}");
     }
 }

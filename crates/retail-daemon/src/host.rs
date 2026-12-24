@@ -638,6 +638,14 @@ impl Host {
         Ok(())
     }
 
+    /// The network's range, and each device's number and address. None while
+    /// the server is off.
+    pub async fn mesh_addresses(
+        &self,
+    ) -> Option<(retail_proto::route::Ipv4Net, Vec<(i64, std::net::Ipv4Addr)>)> {
+        self.with_server(|s| Ok(s.addresses())).await.ok()
+    }
+
     pub fn web_admins(&self) -> Vec<i64> {
         self.config().web_admins
     }

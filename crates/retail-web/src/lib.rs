@@ -34,6 +34,9 @@ pub use package::ClientSource;
 
 pub type BoxFut<'a, T> = Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
 
+/// A network's range, and each device's number and address
+pub type Addresses = (Ipv4Net, Vec<(i64, Ipv4Addr)>);
+
 /// What the page drives, implemented by the daemon
 pub trait Backend: Send + Sync + 'static {
     fn status(&self) -> BoxFut<'_, ServerStatus>;
@@ -64,6 +67,9 @@ pub trait Backend: Send + Sync + 'static {
     /// Node ids allowed to open this page over the network
     fn admins(&self) -> Vec<i64>;
     fn set_admin(&self, id: i64, allowed: bool) -> Result<(), String>;
+    /// While the server runs. Asked for every connection, so it is less than
+    /// `status`.
+    fn addresses(&self) -> BoxFut<'_, Option<Addresses>>;
     /// This device's address in the network it hosts, while it is a member
     fn own_ip(&self) -> BoxFut<'_, Option<Ipv4Addr>>;
     fn own_mesh_cidr(&self) -> BoxFut<'_, Option<Ipv4Net>>;
@@ -401,15 +407,15 @@ async fn mesh_allowed(ctx: &Ctx, peer: IpAddr, own: Ipv4Addr) -> bool {
     if admins.is_empty() {
         return false;
     }
-    let status = ctx.web.backend.status().await;
-    let cidr = status.mesh_cidr();
+    let Some((cidr, nodes)) = ctx.web.backend.addresses().await else {
+        return false;
+    };
     // After renumbering, wait for the host tunnel to authenticate the new addresses.
     cidr.contains(ip)
         && ctx.web.backend.own_mesh_cidr().await == Some(cidr)
-        && status
-            .nodes
+        && nodes
             .iter()
-            .any(|n| n.ip == ip && admins.contains(&n.id))
+            .any(|(id, at)| *at == ip && admins.contains(id))
 }
 
 /// The one-time sign-in, from a link (`?t=`) or, so the token stays off

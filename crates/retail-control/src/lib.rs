@@ -19,7 +19,7 @@ mod tunnel;
 pub use slots::open_files;
 pub use tls::{BoxIo, Injector, Prefixed};
 
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -436,6 +436,11 @@ impl Server {
 
     pub fn mesh_cidr(&self) -> retail_proto::route::Ipv4Net {
         self.state.db.mesh_cidr()
+    }
+
+    /// The network's range, and each device's number and address
+    pub fn addresses(&self) -> (retail_proto::route::Ipv4Net, Vec<(i64, Ipv4Addr)>) {
+        self.state.db.addresses()
     }
 
     pub fn set_mesh_cidr(&self, cidr: retail_proto::route::Ipv4Net) -> Result<()> {

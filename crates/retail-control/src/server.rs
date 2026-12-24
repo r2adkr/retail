@@ -795,7 +795,7 @@ async fn register(
         Err(RegisterError::InviteFull) => api_error(
             StatusCode::FORBIDDEN,
             format!(
-                "{} devices have joined with this invite, the most one is for; ask for another one",
+                "{} devices have joined with this invite, the most one is for; the administrator has to remove some of them or make an invite with another name",
                 crate::db::MAX_PER_INVITE
             ),
         ),
@@ -972,7 +972,7 @@ fn heard(
         Some(Ok(Message::Pong(p))) => {
             // Regular pings carry nothing
             if let Ok(r) = <[u8; 8]>::try_from(&p[..]) {
-                state.db.told(node_id, i64::from_be_bytes(r))?;
+                state.db.told(node_id, i64::from_be_bytes(r));
             }
         }
         Some(Ok(Message::Close(_))) | None => return Ok(true),
@@ -1081,7 +1081,9 @@ async fn serve_connection(
                     next_netmap = tokio::time::Instant::now() + netmap_gap(len);
                 }
                 // The answer to this ping says the device has read the netmap
-                if let Some(r) = removal {
+                if let Some(r) = removal
+                    && last_sent == Some(hash)
+                {
                     let ping = Message::Ping(r.to_be_bytes().to_vec().into());
                     limits.send(tx.send(ping)).await?;
                 }

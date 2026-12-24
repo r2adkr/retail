@@ -57,7 +57,8 @@ pub fn terminal_key(device: &Key) -> String {
 
 impl Watch {
     pub fn update(&mut self, s: Option<&SshStatus>) -> Vec<Event> {
-        let mine = s.filter(|s| s.account_id == user_id());
+        // Neither has one on Windows, where no terminals open
+        let mine = s.filter(|s| s.account_id.is_some() && s.account_id == user_id());
         self.look(mine, Instant::now())
     }
 

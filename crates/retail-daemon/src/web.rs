@@ -83,6 +83,9 @@ impl retail_web::Backend for Glue {
     fn set_admin(&self, id: i64, allowed: bool) -> Result<(), String> {
         self.backend.host.set_web_admin(id, allowed).map_err(text)
     }
+    fn addresses(&self) -> BoxFut<'_, Option<retail_web::Addresses>> {
+        Box::pin(self.backend.host.mesh_addresses())
+    }
     fn own_ip(&self) -> BoxFut<'_, Option<Ipv4Addr>> {
         Box::pin(self.backend.own_mesh_ip())
     }

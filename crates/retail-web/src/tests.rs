@@ -20,6 +20,13 @@ impl Fake {
 }
 
 impl Backend for Fake {
+    fn addresses(&self) -> BoxFut<'_, Option<Addresses>> {
+        Box::pin(async {
+            let s = self.status().await;
+            let of = s.nodes.iter().map(|n| (n.id, n.ip));
+            Some((s.mesh_cidr(), of.collect()))
+        })
+    }
     fn status(&self) -> BoxFut<'_, ServerStatus> {
         Box::pin(async {
             let mesh_cidr = *self.mesh_cidr.lock().unwrap();

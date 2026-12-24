@@ -150,9 +150,10 @@ pub struct Node {
     pub via: Option<Key>,
     /// To that device only: what the plain WireGuard device takes from each
     /// of the others. It has no access rules of its own, so the device
-    /// passing its traffic on applies them. That one runs the server too, so
-    /// both sides of this are always of one version.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    /// passing its traffic on applies them. Up to 1.3.2 this was another list,
+    /// called `takes`. After the server has moved to another device the two
+    /// can be of different versions; without this the phone takes nothing.
+    #[serde(rename = "takes_from", default, skip_serializing_if = "Vec::is_empty")]
     pub takes: Vec<Takes>,
 }
 
@@ -1303,6 +1304,27 @@ mod tests {
         let s = serde_json::to_string(&new).unwrap();
         assert!(s.contains(r#""stage":"downloading""#), "{s}");
         assert_eq!(serde_json::from_str::<UpdateStatus>(&s).unwrap(), new);
+    }
+
+    /// The device that hosted the network before may be one version behind,
+    /// or ahead: neither may turn the whole netmap down
+    #[test]
+    fn the_other_form_of_takes_is_no_error() {
+        let accept = r#"{"in":[]}"#;
+        let node = format!(
+            r#"{{"id":1,"hostname":"phone","os":"wireguard","node_key":"{}","ip":"100.64.0.9",
+                "endpoints":[],"online":true,"takes":[{{"ip":"100.64.0.2","accept":{accept}}}]}}"#,
+            Key([7; 32])
+        );
+        let mut node: Node = serde_json::from_str(&node).unwrap();
+        assert!(node.takes.is_empty());
+        node.takes.push(Takes {
+            ips: vec!["100.64.0.2".parse().unwrap()],
+            accept: Default::default(),
+        });
+        let said = serde_json::to_value(&node).unwrap();
+        assert!(said.get("takes").is_none() && said["takes_from"][0]["ips"].is_array());
+        assert_eq!(serde_json::from_value::<Node>(said).unwrap(), node);
     }
 
     #[test]

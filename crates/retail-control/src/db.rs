@@ -699,17 +699,18 @@ impl Db {
             return Err(RegisterError::KeyInUse);
         }
         let existing = s.data.nodes.iter().position(|n| n.node_key == req.node_key);
+        let joined = |n: &&NodeRec| n.invite_id == Some(invite);
+        let invite_full = s.data.nodes.iter().filter(joined).count() >= MAX_PER_INVITE;
         let ip = match existing {
             Some(i) => s.data.nodes[i].ip,
             None => {
-                let joined = |n: &&NodeRec| n.invite_id == Some(invite);
                 // The hosting device's own invite always works: it could not
                 // manage its network from outside it
                 let full = if by_host {
                     None
                 } else if s.data.nodes.len() >= MAX_NODES {
                     Some((RegisterError::NetworkFull, "the network is full"))
-                } else if s.data.nodes.iter().filter(joined).count() >= MAX_PER_INVITE {
+                } else if invite_full {
                     Some((
                         RegisterError::InviteFull,
                         "too many devices with this invite",
@@ -763,7 +764,11 @@ impl Db {
                 n.no_expiry |= host_key;
                 // Joining again with an invite renews the key
                 n.expires_at = expiry(policy, n.exempt(), now);
-                n.invite_id = Some(key_id);
+                // It may come back with any invite, but not make room in its
+                // own for one more device by that
+                if by_host || !invite_full {
+                    n.invite_id = Some(key_id);
+                }
                 // Its groups stay: the administrator decides about a device
                 // that is here already, not whichever invite it still has
                 n.id
@@ -962,6 +967,13 @@ impl Db {
 
     pub async fn all_nodes(&self) -> Result<Vec<NodeRow>> {
         Ok(self.all_nodes_with_mesh().1)
+    }
+
+    /// The network's range, and each device's number and address
+    pub fn addresses(&self) -> (Ipv4Net, Vec<(i64, Ipv4Addr)>) {
+        let data = &self.inner.lock().unwrap().data;
+        let of = data.nodes.iter().map(|n| (n.id, n.ip));
+        (data.mesh_cidr(), of.collect())
     }
 
     pub fn all_nodes_with_mesh(&self) -> (Ipv4Net, Vec<NodeRow>) {
@@ -1532,18 +1544,17 @@ impl Db {
         s.data.nodes.iter().find(|n| n.id == id)?.untold
     }
 
-    /// A device confirmed the netmap sent after `removal`
-    pub fn told(&self, id: i64, removal: i64) -> Result<()> {
+    /// A device confirmed the netmap sent after `removal`. Saved with the
+    /// next change: all devices answer at once, and one whose answer is lost
+    /// in a crash is asked again when it is back.
+    pub fn told(&self, id: i64, removal: i64) {
         let mut s = self.inner.lock().unwrap();
-        let Some(n) = s.data.nodes.iter_mut().find(|n| n.id == id) else {
-            return Ok(());
-        };
-        // A later removal needs its own answer
-        if n.untold.is_none_or(|r| r > removal) {
-            return Ok(());
+        if let Some(n) = s.data.nodes.iter_mut().find(|n| n.id == id)
+            // A later removal needs its own answer
+            && n.untold.is_some_and(|r| r <= removal)
+        {
+            n.untold = None;
         }
-        n.untold = None;
-        s.save()
     }
 }
 
@@ -1901,8 +1912,21 @@ mod tests {
         assert_eq!(db.register(&again).await.unwrap().ip, last.ip);
         let other = db.create_preauth(true, long, &[group::MINE]).await.unwrap();
         db.register(&req(&other, 200)).await.unwrap();
+        // One that comes back with an invite that is full can, but makes no
+        // room in its own by that
+        let token = db.register(&req(&other, 201)).await.unwrap().token;
+        let back = RegisterRequest {
+            token: Some(token),
+            ..req(&key, 201)
+        };
+        let back = db.register(&back).await.unwrap().node_id;
+        {
+            let s = db.inner.lock().unwrap();
+            let invite = |id| s.data.nodes.iter().find(|n| n.id == id).unwrap().invite_id;
+            assert_ne!(invite(back), invite(last.node_id));
+        }
         assert!(db.delete_node(last.node_id, false).await.unwrap());
-        db.register(&req(&key, 201)).await.unwrap();
+        db.register(&req(&key, 202)).await.unwrap();
         let _ = std::fs::remove_file(path);
     }
 
@@ -2124,14 +2148,14 @@ mod tests {
             [(kept, true), (other, true), (never, false)]
         );
         let first = db.untold(kept).unwrap();
-        db.told(other, first).unwrap();
+        db.told(other, first);
         assert_eq!(db.untold(other), None);
         // An answer to an earlier removal does not count for a later one
         assert!(db.delete_node(other, false).await.unwrap());
         let second = db.untold(kept).unwrap();
-        db.told(kept, first).unwrap();
+        db.told(kept, first);
         assert_eq!(db.untold(kept), Some(second));
-        db.told(kept, second).unwrap();
+        db.told(kept, second);
         assert_eq!(db.untold(kept), None);
         // Who joins later has nothing to hear of
         let late = db.register(&req(&work, 6)).await.unwrap().node_id;
