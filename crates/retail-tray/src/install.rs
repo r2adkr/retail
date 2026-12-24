@@ -742,7 +742,7 @@ fn privileged(source: &Path, m: &Manifest, o: &Opts) -> Result<(), String> {
         }
     } else {
         let state = o.prefix.as_ref().map(|p| p.join("state"));
-        let mut cmd = std::process::Command::new(&daemon);
+        let mut cmd = no_window(&daemon);
         if let Some(s) = state {
             cmd.arg("--state-dir").arg(s);
         }
@@ -975,12 +975,11 @@ fn remove_dir_later(dir: &Path, pings: u32) -> std::io::Result<std::process::Chi
     use std::os::windows::process::CommandExt;
     // cmd reads its command line as it is: Rust's quoting (\" for a quote)
     // would leave it a path it cannot find
-    std::process::Command::new(system_program("cmd"))
+    no_window(system_program("cmd"))
         .raw_arg(format!(
             "/C ping -n {pings} 127.0.0.1 >NUL & rmdir /S /Q \"{}\"",
             dir.display()
         ))
-        .creation_flags(0x0800_0000)
         .spawn()
 }
 
@@ -1010,9 +1009,24 @@ fn end_other_tray_apps() {
     }
 }
 
+/// A program without a window. This one has no console on Windows, which would
+/// open one there for each it starts that wants it; what those start themselves
+/// uses the same unseen one.
+fn no_window(program: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
+    #[allow(unused_mut)]
+    let mut cmd = std::process::Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    cmd
+}
+
 #[cfg(windows)]
 fn run_quiet(program: &str, args: &[&str]) -> Result<(), String> {
-    let out = std::process::Command::new(system_program(program))
+    let out = no_window(system_program(program))
         .args(args)
         .output()
         .map_err(|e| format!("{program}: {e}"))?;
@@ -1033,7 +1047,7 @@ fn daemon_service(daemon: &Path, action: &str) -> Result<(), String> {
     if !daemon.is_file() {
         return Err(format!("{} is missing", daemon.display()));
     }
-    let out = std::process::Command::new(daemon)
+    let out = no_window(daemon)
         .args(["service", action])
         .output()
         .map_err(|e| format!("{}: {e}", daemon.display()))?;
