@@ -30,18 +30,24 @@ jobs:
       # For the tests that open a terminal the way a user does
       - if: runner.os == 'macOS'
         run: cargo build --locked -p retail-cli -p retail-daemon
-      - run: cargo test --workspace --locked --no-fail-fast
+      - run: cargo test --workspace --locked --no-fail-fast 2>&1 | tee test.log
+        shell: bash
         env:
           RETAIL_CLI: ${{ github.workspace }}/target/debug/retail
       # Changes the system's routes and DNS policy, so only on a throwaway runner
       - if: runner.os == 'Windows'
-        run: cargo test --locked -p retail-daemon system_ -- --ignored
+        shell: bash
+        run: cargo test --locked -p retail-daemon system_ -- --ignored 2>&1 | tee test.log
       # A real utun device, which needs root
       - if: runner.os == 'macOS'
         env:
           CARGO_TARGET_X86_64_APPLE_DARWIN_RUNNER: sudo -E
           RETAILD: ${{ github.workspace }}/target/debug/retaild
-        run: cargo test --locked -p retail-daemon -- --ignored --nocapture --test-threads=1 system_exit_reaches system_ssh
+        shell: bash
+        run: cargo test --locked -p retail-daemon -- --ignored --nocapture --test-threads=1 system_exit_reaches system_ssh 2>&1 | tee test.log
+      - if: failure()
+        shell: bash
+        run: scripts/what-failed.sh test.log
 
   # The main app (gpui) is a workspace of its own with a newer compiler
   app:
@@ -102,8 +108,11 @@ jobs:
           if [ -n "${{ matrix.target }}" ]; then
             cargo build --locked -p retail-daemon -p retail-cli -p retail-tray --target ${{ matrix.target }}
           else
-            cargo test --workspace --locked --no-fail-fast
+            cargo test --workspace --locked --no-fail-fast 2>&1 | tee test.log
           fi
+      - if: failure()
+        shell: bash
+        run: scripts/what-failed.sh test.log
 
   # The Android app, run in an emulator against a network on the runner
   android:
