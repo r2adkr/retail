@@ -3550,7 +3550,7 @@ dependencies = [
 
 [[package]]
 name = "retail-android"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -3587,7 +3587,7 @@ dependencies = [
 
 [[package]]
 name = "retail-cli"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -3605,7 +3605,7 @@ dependencies = [
 
 [[package]]
 name = "retail-client"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "flate2",
  "libc",
@@ -3619,7 +3619,7 @@ dependencies = [
 
 [[package]]
 name = "retail-control"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -3643,7 +3643,7 @@ dependencies = [
 
 [[package]]
 name = "retail-daemon"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "anyhow",
  "axum",
@@ -3681,7 +3681,7 @@ dependencies = [
 
 [[package]]
 name = "retail-proto"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "base64 0.22.1",
  "flate2",
@@ -3694,7 +3694,7 @@ dependencies = [
 
 [[package]]
 name = "retail-tray"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "ab_glyph",
  "arboard",
@@ -3719,7 +3719,7 @@ dependencies = [
 
 [[package]]
 name = "retail-web"
-version = "1.4.0"
+version = "1.5.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
