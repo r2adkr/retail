@@ -93,7 +93,8 @@ jobs:
         run: |
           set -o pipefail
           chmod +x try/retail try/retaild
-          python3 -u crates/retail-android/test.py try/test.apk try screens 2>&1 | tee test.log
+          python3 -u crates/retail-android/test.py try/test.apk try screens 2>&1 | tee test.log ||
+            { scripts/what-failed.sh test.log; exit 1; }
       - if: always()
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:

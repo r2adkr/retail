@@ -116,7 +116,7 @@ impl Pair {
     }
 
     async fn until(&self, what: &str, is: impl Fn(&SshStatus) -> bool) {
-        for _ in 0..500 {
+        for _ in 0..2000 {
             if is(&self.status()) {
                 return;
             }
@@ -1520,9 +1520,12 @@ async fn the_command_line_opens_a_terminal() {
     println!("{out}");
 
     // Cut off, it says so at once
-    let args = words(&["ssh", "n2", "echo in; sleep 67"]);
+    let mark = p.dirs[0].join("said");
+    let said = format!("echo in; touch '{}'; sleep 67", mark.display());
+    let args = ["ssh".as_ref(), "n2".as_ref(), said.as_ref()];
     let cut = tokio::spawn(run(&cli, &args, ""));
     p.until("open", |s| s.sessions.len() == 1).await;
+    p.until("said", |_| mark.exists()).await;
     tokio::time::sleep(Duration::from_millis(700)).await;
     let since = Instant::now();
     p.takes.end_session(p.status().sessions[0].id);

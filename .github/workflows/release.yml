@@ -21,6 +21,11 @@ on:
   # builds the installers and the image and tries them, publishes nothing
   workflow_dispatch:
 
+# A newer rehearsal ends an older one, which would only hold up the runners
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/release-rehearsal' && 'rehearsal' || github.run_id }}
+  cancel-in-progress: true
+
 # Read-only by default; only the publishing job can write releases. Actions are
 # pinned by commit, since daemons install what the release contains.
 permissions:
@@ -185,7 +190,8 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq openssh-server iperf3 jq
           mkdir bin && cp dist/retaild-linux-x86_64 bin/retaild && cp dist/retail-linux-x86_64 bin/retail && chmod +x bin/*
-          sudo scripts/netns-test.sh bin ssh
+          set -o pipefail
+          sudo scripts/netns-test.sh bin ssh 2>&1 | tee test.log || { scripts/what-failed.sh test.log all; exit 1; }
       # As a user would: the package through apt (the daemon then runs from
       # systemd), and after removing it, the one-line script without apt
       - name: Try the Linux package and the install script

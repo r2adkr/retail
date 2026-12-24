@@ -7,6 +7,11 @@ on:
     branches: [main, release-rehearsal]
   pull_request:
 
+# A newer rehearsal ends an older one, which would only hold up the runners
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref == 'refs/heads/release-rehearsal' && 'rehearsal' || github.run_id }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
@@ -48,6 +53,22 @@ jobs:
       - if: failure()
         shell: bash
         run: scripts/what-failed.sh test.log
+
+  # Terminals on another device, with the daemon in its unit's sandbox
+  terminals:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - run: cargo build --release --locked -p retail-daemon -p retail-cli
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq openssh-server iperf3 jq
+      - run: sudo scripts/netns-test.sh target/release ssh 2>&1 | tee test.log
+        shell: bash
+      - if: failure()
+        run: scripts/what-failed.sh test.log all
 
   # The main app (gpui) is a workspace of its own with a newer compiler
   app:

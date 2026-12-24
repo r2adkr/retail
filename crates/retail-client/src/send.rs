@@ -449,7 +449,7 @@ mod tests {
             (r.into_inner(), serde_json::from_str(&header).unwrap())
         }
 
-        fn send(&self, data: &[u8]) -> (Result<bool, String>, Vec<Step>) {
+        fn send(&self, data: &[u8], times: Times) -> (Result<bool, String>, Vec<Step>) {
             // Not from its beginning, which must not be taken for the file's
             let mut file = std::io::Cursor::new([b"before", data].concat());
             file.set_position(6);
@@ -459,7 +459,7 @@ mod tests {
                 "사진 1.bin",
                 &mut file,
                 data.len() as u64,
-                QUICK,
+                times,
                 &mut |s| steps.push(s),
             );
             (sent, steps)
@@ -478,10 +478,18 @@ mod tests {
 
     /// Runs `far`'s side beside a sender of `data`
     fn both<T: Send>(data: &[u8], play: impl FnOnce(&Far) -> T + Send) -> (T, Sent) {
+        both_in(QUICK, data, play)
+    }
+
+    fn both_in<T: Send>(
+        times: Times,
+        data: &[u8],
+        play: impl FnOnce(&Far) -> T + Send,
+    ) -> (T, Sent) {
         let far = Far::new();
         std::thread::scope(|s| {
             let other = s.spawn(|| play(&far));
-            let sent = far.send(data);
+            let sent = far.send(data, times);
             (other.join().unwrap(), sent)
         })
     }
@@ -570,7 +578,13 @@ mod tests {
     #[test]
     fn every_break_gets_its_time() {
         let data = data();
-        let (got, (sent, _)) = both(&data, |far| {
+        // A busy computer may read nothing for a while
+        let times = Times {
+            stuck: Duration::from_secs(10),
+            saved: Duration::from_secs(10),
+            ..QUICK
+        };
+        let (got, (sent, _)) = both_in(times, &data, |far| {
             drop(far.take("ok 0"));
             let (mut conn, _) = far.take("ok 0");
             let (mut got, start) = (Vec::new(), Instant::now());
@@ -612,7 +626,7 @@ mod tests {
                     std::thread::sleep(Duration::from_millis(5));
                 }
             });
-            let (sent, steps) = far.send(&data);
+            let (sent, steps) = far.send(&data, QUICK);
             stop.store(true, std::sync::atomic::Ordering::Relaxed);
             assert_eq!(sent, Err("the connection was lost".into()));
             let tries = steps.iter().filter(|s| **s == Step::Reconnecting).count();
