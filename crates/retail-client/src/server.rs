@@ -13,7 +13,7 @@ use retail_proto::api::{
 
 use crate::i18n::{tr, trf};
 use crate::local::{Stream, api_error, call};
-use crate::words::Tone;
+use crate::words::{Tone, few};
 
 /// Systems an installer can be made for: (`<os>-<arch>`, label)
 pub const CLIENTS: [(&str, &str); 5] = [
@@ -272,9 +272,13 @@ pub fn about(s: &ServerStatus, n: &ServerNode) -> String {
         .map(ToString::to_string)
         .collect();
     if !live.is_empty() {
-        parts.push(trf("Routes {nets}", &[("nets", &live.join(", "))]));
+        parts.push(trf("Routes {nets}", &[("nets", &few(&live, 2))]));
     }
-    parts.extend(n.tags.iter().map(|t| format!("#{t}")));
+    // All of them are in the form for the tags
+    if !n.tags.is_empty() {
+        let tags: Vec<_> = n.tags.iter().map(|t| format!("#{t}")).collect();
+        parts.push(few(&tags, 3));
+    }
     parts.join(" · ")
 }
 
@@ -287,7 +291,7 @@ pub fn offers(n: &ServerNode) -> Option<String> {
     (!nets.is_empty()).then(|| {
         trf(
             "Offers to route {nets} · not approved yet",
-            &[("nets", &nets.join(", "))],
+            &[("nets", &few(&nets, 2))],
         )
     })
 }

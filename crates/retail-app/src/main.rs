@@ -75,7 +75,7 @@ fn show(cx: &mut App) {
             size(px(940.), px(620.)),
             cx,
         ))),
-        window_min_size: Some(size(px(740.), px(460.))),
+        window_min_size: Some(size(px(840.), px(460.))),
         titlebar: Some(TitlebarOptions {
             title: Some("retail".into()),
             ..Default::default()

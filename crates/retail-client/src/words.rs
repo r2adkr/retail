@@ -139,7 +139,27 @@ pub fn own_devices(s: &StatusResponse) -> String {
     if names.is_empty() {
         return tr("Saved in Downloads without asking.").into();
     }
-    names.join(", ")
+    few(&names, 4)
+}
+
+/// The first `n` of `names`, and how many more there are
+pub fn few<T: AsRef<str>>(names: &[T], n: usize) -> String {
+    // "+1" is hardly shorter than the last one
+    let n = if names.len() == n + 1 { n + 1 } else { n };
+    let shown: Vec<&str> = names.iter().take(n).map(AsRef::as_ref).collect();
+    match names.len().saturating_sub(n) {
+        0 => shown.join(", "),
+        more => format!("{} +{more}", shown.join(", ")),
+    }
+}
+
+/// At most `n` characters of `text`
+pub fn cut(text: &str, n: usize) -> String {
+    if text.chars().count() <= n {
+        return text.into();
+    }
+    let start: String = text.chars().take(n - 1).collect();
+    format!("{}…", start.trim_end())
 }
 
 /// Under the switch for terminals on this device
@@ -305,7 +325,7 @@ pub fn update(u: &UpdateStatus) -> (String, String, Tone) {
     } else {
         (
             tr("Updates").to_string(),
-            tr("Not checked yet. retail looks for new versions every few hours.").to_string(),
+            tr("Not checked yet.").to_string(),
             Tone::Good,
         )
     }

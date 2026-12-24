@@ -553,8 +553,9 @@ impl Main {
                                 .pl_4()
                                 .text_sm()
                                 .text_color(c.dim)
-                                .truncate()
-                                .child(format!("{} · {}", me.hostname, me.ip)),
+                                .flex()
+                                .child(div().min_w_0().truncate().child(me.hostname.clone()))
+                                .child(div().flex_none().child(format!(" · {}", me.ip))),
                         )
                     }),
             )
@@ -874,7 +875,7 @@ impl Main {
                                 .mt_2()
                                 .text_sm()
                                 .text_color(c.dim)
-                                .child(tr("Or drop files and folders anywhere here.")),
+                                .child(prose(tr("Or drop files and folders anywhere here."))),
                         )
                     }),
             )
@@ -948,7 +949,12 @@ impl Main {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(title),
             )
-            .child(div().text_color(c.dim).max_w(px(420.)).child(text))
+            .child(
+                div()
+                    .text_color(c.dim)
+                    .max_w(px(420.))
+                    .child(centered(text)),
+            )
             .when(!buttons.is_empty(), |d| {
                 d.child(
                     div()
@@ -983,8 +989,8 @@ impl Main {
                 .py_3()
                 .rounded(px(10.))
                 .bg(color.opacity(0.12))
-                .child(div().font_weight(FontWeight::MEDIUM).child(what))
-                .children(hint.map(|h| div().text_sm().text_color(c.dim).child(h)))
+                .child(div().font_weight(FontWeight::MEDIUM).child(prose(what)))
+                .children(hint.map(|h| div().text_sm().text_color(c.dim).child(prose(h))))
                 .into_any_element(),
         )
     }
@@ -1132,10 +1138,35 @@ impl Render for Main {
                             .shadow_lg()
                             .bg(if *failed { c.red } else { c.text })
                             .text_color(if *failed { rgb(0xffffff).into() } else { c.bg })
-                            .child(text.clone()),
+                            .child(prose(text.clone())),
                     )
             }))
     }
+}
+
+/// Text that may take several lines. gpui breaks Korean between any two
+/// syllables, so its words are laid out one by one instead.
+pub fn prose(text: impl Into<SharedString>) -> gpui::Div {
+    let text = text.into();
+    if !text.chars().any(|c| ('가'..='힣').contains(&c)) {
+        return div().child(text);
+    }
+    div().children(text.lines().map(|line| {
+        let words = line.split_inclusive(' ').map(|w| w.to_string());
+        div()
+            .flex()
+            .flex_wrap()
+            .children(words.map(|w| div().max_w_full().child(w)))
+    }))
+}
+
+/// The same, in the middle
+pub fn centered(text: impl Into<SharedString>) -> gpui::Div {
+    let text = text.into();
+    if !text.chars().any(|c| ('가'..='힣').contains(&c)) {
+        return div().text_center().child(text);
+    }
+    prose(text).flex().flex_col().items_center()
 }
 
 /// Covers the pane while files are held over it
@@ -1319,7 +1350,7 @@ fn transfer(s: &Send, c: Colors) -> impl IntoElement + use<> {
     };
     div()
         .py_2()
-        .child(div().text_color(color).child(text))
+        .child(div().text_color(color).child(prose(text)))
         .children(value.map(|v| {
             div()
                 .my_1()

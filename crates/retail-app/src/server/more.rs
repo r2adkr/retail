@@ -26,7 +26,7 @@ use retail_proto::api::{
 use retail_proto::route::Ipv4Net;
 
 use super::{Said, Server, WAIT, cell, notice, panel, row, table, title, two_lines};
-use crate::view::{Colors, api};
+use crate::view::{Colors, api, prose};
 
 /// Shorter passphrases are refused
 const PASSPHRASE: usize = 8;
@@ -75,7 +75,7 @@ fn field(label: &'static str, input: &Entity<InputState>, c: Colors) -> gpui::Di
 }
 
 fn small(text: impl Into<SharedString>, c: Colors) -> gpui::Div {
-    div().text_sm().text_color(c.dim).child(text.into())
+    prose(text).text_sm().text_color(c.dim)
 }
 
 fn split(text: &str) -> Vec<String> {
@@ -895,7 +895,7 @@ impl Server {
             div()
                 .text_lg()
                 .font_weight(FontWeight::SEMIBOLD)
-                .child(text)
+                .child(prose(text))
         };
         let card = |width: f32, text: String| {
             div()
@@ -988,7 +988,7 @@ impl Server {
                     .child(self.buttons(done(tr("Allow")), cx))
             }
             Form::Backup => card(440., tr("Make a backup").into())
-                .child(small(tr("Choose a passphrase. The backup is encrypted with it and restoring needs it. Keep both safe: together they let anyone pose as this server."), c))
+                .child(small(tr("Choose a passphrase. You need it to restore the backup. Keep the file and the passphrase to yourself."), c))
                 .child(field(tr("Passphrase"), &self.pass, c))
                 .child(field(tr("Repeat passphrase"), &self.again, c))
                 .children(wrong)
@@ -997,7 +997,7 @@ impl Server {
                 let name = file.as_ref().and_then(|f| f.file_name());
                 let name = name.map(|n| n.to_string_lossy().to_string());
                 card(460., tr("Restore from a backup").into())
-                    .child(small(tr("Replaces this device's server data with the backup's. The data it has now is kept in server.bak beside it. Stop the old server first: two servers with the same keys confuse the devices."), c))
+                    .child(small(tr("Replaces this device's server data with the backup's. The data it has now is kept aside. Turn the old server off first: devices can't connect properly while both are on."), c))
                     .child(
                         div()
                             .flex()
@@ -1023,7 +1023,7 @@ impl Server {
                     .child(self.buttons(done(tr("Restore")), cx))
             }
             Form::Sure(d) => card(440., d.title.into())
-                .child(div().text_sm().child(d.text.clone()))
+                .child(prose(d.text.clone()).text_sm())
                 .child(self.buttons(done(tr("Continue")), cx)),
             Form::Log(entries) => {
                 let rows: Vec<_> = (entries.iter().rev())
@@ -1174,10 +1174,10 @@ pub(super) fn who(s: &ServerStatus, n: &ServerNode, me: bool, c: Colors) -> impl
         .flex_1()
         .min_w_0()
         .child(div().truncate().child(device(s, n)))
-        .child(div().text_xs().text_color(c.dim).child(kind))
+        .child(prose(kind).text_xs().text_color(c.dim))
         .children(
             (server::offers(n).into_iter().chain(kept))
-                .map(|t| div().text_xs().text_color(c.amber).child(t)),
+                .map(|t| prose(t).text_xs().text_color(c.amber)),
         )
 }
 

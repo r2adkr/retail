@@ -14,17 +14,20 @@ use gpui_component::{Disableable, Icon, IconName, Sizable};
 use retail_client::groups::{self, Whose};
 use retail_client::i18n::{tr, trf};
 use retail_client::server::invite_title;
+use retail_client::words;
 use retail_proto::api::ServerStatus;
 use retail_proto::group::{self, Group, MINE, Reach};
 
-use super::{Editing, MENU, Said, Server, Step, cell, item, notice, row, table, title, two_lines};
-use crate::view::Colors;
+use super::{Editing, MENU, Said, Server, Step, cell, explained, item, notice, row, table, title};
+use crate::view::{Colors, prose};
 
 /// Widths of the columns beside the group's name and what it reaches
 const FILES: f32 = 52.;
 const SSH: f32 = 36.;
 const EXIT: f32 = 72.;
-const COUNT: f32 = 72.;
+const COUNT: f32 = 48.;
+/// Characters of a group to choose: that many of the widest fit in a form
+const NAME: usize = 28;
 /// For what a permission is called
 const PERMISSION: f32 = 176.;
 
@@ -51,24 +54,19 @@ pub fn fill_in(s: &mut ServerStatus) {
     }
 }
 
-/// A column that may list a lot
-fn few_lines() -> gpui::Div {
-    div()
-        .flex_1()
-        .min_w_0()
-        .text_sm()
-        .line_clamp(2)
-        .text_ellipsis()
+/// A column that may list a lot: the start of it. The form shows the rest.
+fn few_of(list: &str) -> gpui::Div {
+    let names: Vec<String> = list.split(", ").map(|n| words::cut(n, 20)).collect();
+    prose(words::few(&names, 3)).flex_1().min_w_0().text_sm()
 }
 
 /// The groups `ids` as a column of a table
 pub fn names_cell(s: &ServerStatus, ids: &[i64], c: Colors) -> impl IntoElement {
     let names = groups::names(&s.groups, ids);
-    let cell = few_lines();
     if names.is_empty() {
-        cell.text_color(c.dim).child(tr("No group"))
+        few_of(tr("No group")).text_color(c.dim)
     } else {
-        cell.child(names)
+        few_of(&names)
     }
 }
 
@@ -98,11 +96,11 @@ fn heading(text: String) -> gpui::Div {
     div()
         .text_lg()
         .font_weight(FontWeight::SEMIBOLD)
-        .child(text)
+        .child(prose(text))
 }
 
 fn small(text: &'static str, c: Colors) -> gpui::Div {
-    div().text_sm().text_color(c.dim).child(text)
+    prose(text).text_sm().text_color(c.dim)
 }
 
 impl Server {
@@ -271,7 +269,7 @@ impl Server {
         if self.is_armed(Step::DeleteGroup(id)) {
             let lost = tr("Devices in it lose what it allows.");
             return row(c)
-                .child(two_lines(name, lost.into(), c))
+                .child(explained(name, lost.into(), c))
                 .child(
                     self.danger("again", "", Step::DeleteGroup(id), cx)
                         .debug_selector(move || format!("again-{id}"))
@@ -314,15 +312,14 @@ impl Server {
                             .flex_1()
                             .min_w_0()
                             .child(name)
-                            .child(div().text_xs().text_color(c.dim).child(always)),
+                            .child(prose(always).text_xs().text_color(c.dim)),
                     );
                 }
                 let reach = groups::reach(s, g);
                 d.child(div().flex_1().min_w_0().truncate().child(name))
                     .child(
-                        few_lines()
-                            .when(reach.is_none(), |d| d.text_color(c.dim))
-                            .child(reach.unwrap_or_else(|| tr("None").into())),
+                        few_of(reach.as_deref().unwrap_or(tr("None")))
+                            .when(reach.is_none(), |d| d.text_color(c.dim)),
                     )
             })
             .child(mark(FILES, g.files))
@@ -349,9 +346,8 @@ impl Server {
                     .child(
                         Toggle::new(SharedString::from(format!("choose-{id}")))
                             .outline()
-                            .max_w_full()
-                            .truncate()
-                            .label(groups::name(g))
+                            // It would not get shorter by itself
+                            .label(words::cut(&groups::name(g), NAME))
                             .checked(on)
                             .when(on, |t| {
                                 t.bg(c.accent.opacity(0.18))
@@ -450,13 +446,13 @@ impl Server {
         let rows = permissions.into_iter().map(|p| {
             let value = div().flex_1().min_w_0();
             row(c)
-                .child(cell(PERMISSION).text_color(c.dim).child(p.label))
+                .child(cell(PERMISSION).text_color(c.dim).child(prose(p.label)))
                 .child(match p.what {
                     Some(what) => {
                         let from = trf("from {groups}", &[("groups", &p.from)]);
                         value
-                            .child(what)
-                            .child(div().text_xs().text_color(c.dim).child(from))
+                            .child(prose(what))
+                            .child(prose(from).text_xs().text_color(c.dim))
                     }
                     None => value.text_color(c.dim).child(tr("None")),
                 })
@@ -501,7 +497,7 @@ impl Server {
                         .gap_1()
                         .child(small(tr("Name"), c))
                         .child(Input::new(&self.group_name))
-                        .children(problem.map(|t| div().text_sm().text_color(c.amber).child(t))),
+                        .children(problem.map(|t| prose(t).text_sm().text_color(c.amber))),
                 )
             })
             .child(self.reach(s, &g.reach, c, cx))

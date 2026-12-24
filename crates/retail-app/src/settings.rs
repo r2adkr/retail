@@ -34,7 +34,7 @@ use retail_proto::api::{
 use crate::server::{
     ARMED, Back, LABEL, Said, cell, choices, notice, panel, row, table, title, two_lines,
 };
-use crate::view::{Colors, api, dot, side_button};
+use crate::view::{Colors, api, dot, prose, side_button};
 
 /// Joining asks the server, and looking for updates GitHub, which may be slow
 const WAIT: Duration = Duration::from_secs(70);
@@ -738,7 +738,7 @@ impl Settings {
                     },
                     Input::new(&self.invite).cleanable(true),
                 )
-                .child(div().text_xs().text_color(c.dim).child(hint)),
+                .child(prose(hint).text_xs().text_color(c.dim)),
             )
             .when(with_key, |d| {
                 d.child(field(tr("Auth key"), Input::new(&self.key)))
@@ -821,15 +821,16 @@ impl Settings {
     fn device(&self, s: &StatusResponse, c: Colors, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let p = &s.prefs;
         let port = match s.router_port.as_ref().filter(|_| p.open_router_port) {
-            Some(PortState::Opened { method, port }) => div().child(trf(
+            Some(PortState::Opened { method, port }) => prose(trf(
                 "Opened with {method} · UDP {port}",
                 &[("method", method), ("port", port)],
             )),
-            Some(PortState::Unavailable { port }) => div().text_color(c.amber).child(trf(
+            Some(PortState::Unavailable { port }) => prose(trf(
                 "Refused: turn on UPnP or forward UDP {port}",
                 &[("port", port)],
-            )),
-            None => div().child(tr("Devices elsewhere connect directly, not via the relay.")),
+            ))
+            .text_color(c.amber),
+            None => prose(tr("Devices elsewhere connect directly, not via the relay.")),
         };
         let now = p.upload_limit_mbit.unwrap_or(0);
         let this = cx.entity();
@@ -868,7 +869,8 @@ impl Settings {
             self.switch_panel(
                 "offer-exit",
                 tr("Offer as exit node"),
-                tr("Other devices can reach the internet through this one.").into_any_element(),
+                prose(tr("Other devices can reach the internet through this one."))
+                    .into_any_element(),
                 (p.advertise_exit_node, |on| PrefsRequest {
                     advertise_exit_node: Some(on),
                     ..Default::default()
@@ -890,7 +892,10 @@ impl Settings {
             self.switch_panel(
                 "relay",
                 tr("Relay for others"),
-                tr("Devices that cannot connect directly go through this one.").into_any_element(),
+                prose(tr(
+                    "Devices that cannot connect directly go through this one.",
+                ))
+                .into_any_element(),
                 (p.relay_for_others, |on| PrefsRequest {
                     relay_for_others: Some(on),
                     ..Default::default()
@@ -904,7 +909,7 @@ impl Settings {
                         div()
                             .text_sm()
                             .text_color(c.dim)
-                            .child(tr("Keeps games quick during downloads.")),
+                            .child(prose(tr("Keeps games quick during downloads."))),
                     ),
                 )
                 .child(limit)
@@ -916,7 +921,7 @@ impl Settings {
             rows.push(Self::switch_row(
                 "own-files",
                 tr("Always accept files from my devices"),
-                words::own_devices(s).into_any_element(),
+                prose(words::own_devices(s)).into_any_element(),
                 Switch::new("own-files")
                     .checked(self.takes_own_files())
                     .on_change(flip),
@@ -924,17 +929,22 @@ impl Settings {
             ));
         }
         if cfg!(target_os = "macos") {
-            rows.push(self.switch_panel(
-                "steady-wifi",
-                tr("Smoother streaming"),
-                tr("AirDrop and AirPlay pause during streams and downloads.").into_any_element(),
-                (p.steady_wifi, |on| PrefsRequest {
-                    steady_wifi: Some(on),
-                    ..Default::default()
-                }),
-                c,
-                cx,
-            ));
+            rows.push(
+                self.switch_panel(
+                    "steady-wifi",
+                    tr("Smoother streaming"),
+                    prose(tr(
+                        "AirDrop and AirPlay pause during streams and downloads.",
+                    ))
+                    .into_any_element(),
+                    (p.steady_wifi, |on| PrefsRequest {
+                        steady_wifi: Some(on),
+                        ..Default::default()
+                    }),
+                    c,
+                    cx,
+                ),
+            );
         }
         rows
     }
@@ -963,7 +973,7 @@ impl Settings {
             Self::switch_row(
                 "ssh-on",
                 tr("Receive terminals (SSH)"),
-                words::ssh(ssh).into_any_element(),
+                prose(words::ssh(ssh)).into_any_element(),
                 Switch::new("ssh-on")
                     .checked(ssh.on)
                     .disabled(!ssh.on && (wait || ssh.unavailable.is_some()))
@@ -987,9 +997,9 @@ impl Settings {
                 "ssh-own",
                 tr("Always allow SSH from my devices"),
                 div()
-                    .child(tr("They are not asked about, nor are devices you add later. The network's server says which ones are yours, so whoever controls it could get in too."))
+                    .child(prose(tr("Devices you add later are not asked about either. The network's server says which ones are yours, so turn this on only if you trust it.")))
                     .when(ssh.always_own && words::blocks(ssh), |d| {
-                        d.child(div().mt_1().child(tr("A device is blocked, so new ones are asked about all the same: it could join again as one of them.")))
+                        d.child(prose(tr("A device is blocked, so new ones are still asked about.")).mt_1())
                     })
                     .into_any_element(),
                 Switch::new("ssh-own")
@@ -1091,11 +1101,11 @@ impl Settings {
             .flex()
             .flex_col()
             .gap_3()
-            .child(div().text_sm().child(text))
+            .child(prose(text).text_sm())
             .when(!mine, |d| {
                 let text =
                     "Terminals open in another account, and only that account can allow this.";
-                d.child(div().text_sm().text_color(c.dim).child(tr(text)))
+                d.child(prose(tr(text)).text_sm().text_color(c.dim))
             })
             .child(
                 div()

@@ -160,6 +160,13 @@ pub fn permissions(s: &ServerStatus, of: Option<i64>, ids: &[i64]) -> Vec<Permis
         permission("Opens terminals on", |g| g.ssh),
         permission("Uses the internet through", |g| g.exit_node),
     ];
+    // Said once, unless it is as short as saying so
+    let all = out[0].what.clone();
+    for p in &mut out[1..] {
+        if p.what == all && all.as_ref().is_some_and(|w| w.contains(", ")) {
+            p.what = Some(tr("The same devices").into());
+        }
+    }
     let mut from: Vec<&Group> = (s.groups.iter())
         .filter(|g| ids.contains(&g.id) && !networks(s, &[&g.reach], of).is_empty())
         .collect();
@@ -329,7 +336,8 @@ mod tests {
         s.groups[2].ssh = true;
         let p = permissions(&s, None, &[GUESTS, 10]);
         assert_eq!(p[2].label, "Opens terminals on");
-        assert_eq!((&p[2].what, &p[2].from), (&p[0].what, &p[0].from));
+        assert_eq!(p[2].what.as_deref(), Some("The same devices"));
+        assert_eq!(p[2].from, p[0].from);
         let p = permissions(&s, None, &[MINE, 10]);
         assert!(p.iter().all(|p| p.what.as_deref() == Some("Every device")));
         assert!(p.iter().all(|p| p.from == "My devices"));

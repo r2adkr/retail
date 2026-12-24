@@ -35,7 +35,7 @@ use retail_proto::api::{
 use retail_proto::group::Group;
 
 use crate::sends::{Installer, Sends};
-use crate::view::{Colors, dot, side_button};
+use crate::view::{Colors, centered, dot, prose, side_button};
 
 /// How long a step that cannot be taken back waits for its second click
 pub const ARMED: Duration = Duration::from_secs(4);
@@ -869,11 +869,11 @@ impl Server {
                 div()
                     .text_lg()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(trf("Remove the devices of '{name}'", &[("name", &name)])),
+                    .child(prose(trf("Remove the devices of '{name}'", &[("name", &name)]))),
             )
-            .child(div().text_sm().text_color(c.dim).child(tr(
+            .child(div().text_sm().text_color(c.dim).child(prose(tr(
                 "The invite expires and the devices ticked here are disconnected. They need a new invite to come back.",
-            )))
+            ))))
             .child(
                 div()
                     .id("clear-list")
@@ -1249,7 +1249,7 @@ impl Server {
             } else {
                 let names = [
                     (tr("Name"), None),
-                    (tr("Groups"), None),
+                    (tr("Groups"), Some(GROUPS)),
                     (tr("Address"), Some(ADDRESS)),
                     (tr("Status"), Some(STATUS)),
                     ("", Some(MENU)),
@@ -1257,8 +1257,7 @@ impl Server {
                 table(names, rows, c)
             })
             .children(
-                server::removal_note(s)
-                    .map(|note| div().px_1().text_xs().text_color(c.dim).child(note)),
+                server::removal_note(s).map(|note| prose(note).px_1().text_xs().text_color(c.dim)),
             )
             .into_any_element()
     }
@@ -1350,7 +1349,7 @@ impl Server {
                         .small(),
                 ),
                 None => d
-                    .child(groups::names_cell(s, &n.groups, c))
+                    .child(cell(GROUPS).child(groups::names_cell(s, &n.groups, c)))
                     .child(cell(ADDRESS).child(n.ip.to_string()))
                     .child({
                         let on = if n.online { c.accent } else { c.gray };
@@ -1442,7 +1441,7 @@ impl Server {
             },
         );
         row(c)
-            .child(two_lines(
+            .child(explained(
                 server::invite_title(i),
                 server::invite_state(i),
                 c,
@@ -1486,7 +1485,7 @@ impl Server {
                         .flex_1()
                         .min_w_0()
                         .text_color(color(f.tone))
-                        .child(f.value),
+                        .child(prose(f.value)),
                 )
                 .into_any_element()
         });
@@ -1587,8 +1586,9 @@ impl Render for Server {
 }
 
 /// Widths of the columns beside the first, which takes the rest
-const ADDRESS: f32 = 112.;
-const STATUS: f32 = 124.;
+const GROUPS: f32 = 128.;
+const ADDRESS: f32 = 108.;
+const STATUS: f32 = 112.;
 /// For "Show code and QR"
 const CODE: f32 = 140.;
 const MENU: f32 = 24.;
@@ -1658,7 +1658,14 @@ pub fn title(text: &'static str, more: Option<String>, c: Colors) -> gpui::Div {
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(text),
         )
-        .child(div().flex_1().text_color(c.dim).children(more))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_color(c.dim)
+                .children(more),
+        )
 }
 
 fn empty(text: &'static str, c: Colors) -> AnyElement {
@@ -1668,9 +1675,8 @@ fn empty(text: &'static str, c: Colors) -> AnyElement {
         .border_1()
         .border_dashed()
         .border_color(c.border)
-        .text_center()
         .text_color(c.dim)
-        .child(text)
+        .child(centered(text))
         .into_any_element()
 }
 
@@ -1682,6 +1688,15 @@ pub fn two_lines(first: String, second: String, c: Colors) -> impl IntoElement {
         .child(div().truncate().text_xs().text_color(c.dim).child(second))
 }
 
+/// The same with a second line that is a sentence, and so not cut off
+pub fn explained(first: String, about: String, c: Colors) -> impl IntoElement {
+    div()
+        .flex_1()
+        .min_w_0()
+        .child(div().truncate().child(first))
+        .child(prose(about).text_xs().text_color(c.dim))
+}
+
 pub fn notice(text: String, color: gpui::Hsla) -> gpui::Div {
     div()
         .px_4()
@@ -1689,7 +1704,7 @@ pub fn notice(text: String, color: gpui::Hsla) -> gpui::Div {
         .rounded(px(10.))
         .bg(color.opacity(0.12))
         .text_sm()
-        .child(text)
+        .child(prose(text))
 }
 
 /// An entry of a row's menu

@@ -1503,7 +1503,7 @@ impl Settings {
             let on = self.ssh().is_some_and(|s| s.always_own);
             let own = (
                 tr("Always allow SSH from my devices"),
-                tr("Whoever controls the network's server could get in too."),
+                tr("Turn this on only if you trust the server."),
             );
             self.switch_row(c, t, y, own, on, SettingsAction::SshAlwaysOwn(!on));
             y += 64.0;
@@ -1962,10 +1962,7 @@ mod tests {
                 11.5,
             ),
             ("Always allow SSH from my devices", 13.5),
-            (
-                "Whoever controls the network's server could get in too.",
-                11.5,
-            ),
+            ("Turn this on only if you trust the server.", 11.5),
         ] {
             for text in crate::i18n::in_all(en) {
                 let text = text.replace("{account}", "server-c");
