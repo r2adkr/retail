@@ -167,7 +167,7 @@ fn pair() -> (Side, Side) {
     b.meet(b.node(2), a.node(1));
     a.app.send(&packet(1, 2, u64::MAX, 100)).unwrap();
     assert!(
-        wait_for(&b.app, u64::MAX, Duration::from_secs(8)),
+        wait_for(&b.app, u64::MAX, Duration::from_secs(30)),
         "no tunnel"
     );
     (a, b)

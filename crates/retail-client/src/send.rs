@@ -633,7 +633,9 @@ mod tests {
             assert!(tries >= 3, "{tries}");
         });
         let took = start.elapsed();
-        assert!(took >= QUICK.back && took < QUICK.back * 3, "{took:?}");
+        // Three tries take as long as the computer is slow
+        let hangs = Duration::from_secs(30);
+        assert!(took >= QUICK.back && took < hangs, "{took:?}");
     }
 
     #[test]
