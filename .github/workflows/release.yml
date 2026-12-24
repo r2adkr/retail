@@ -91,6 +91,7 @@ jobs:
             os: windows-latest
             ext: ".exe"
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
     steps: &build
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
@@ -170,6 +171,7 @@ jobs:
           - variant: macos-aarch64
             target: aarch64-apple-darwin
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
     steps: *build
 
   # Windows and Linux installers: the programs put together (scripts/bundle.py)
