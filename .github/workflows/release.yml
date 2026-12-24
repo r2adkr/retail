@@ -587,22 +587,28 @@ jobs:
           $server = & $retail server status | Out-String
           if ($server -match 'not running') { $server; throw "the server did not come back after the self-update" }
           if ((Get-Content -Raw C:\ProgramData\retail\retaild.log) -notmatch 'restarting through Task Scheduler') { throw "the log does not say how retaild restarted" }
-          # An installer older than the newest release has that one put in
-          # place, and ends once the daemon is back
-          $log = 'C:\ProgramData\retail\retaild.log'
-          $had = (Select-String -Path $log -Pattern 'updated to 9.9.9' -SimpleMatch).Count
+          # An installer older than the newest release fetches that one
+          # first and installs it. The mirror's programs say 1.4 themselves,
+          # so what is there does not count as newer.
+          $env:RETAIL_RELEASES = 'https://127.0.0.1:9443'; $env:RETAIL_CA_FILE = "$ca\ca.crt"
           $t = [Diagnostics.Stopwatch]::StartNew()
           $code = Run-Installer newest.txt @('--yes','--no-autostart')
-          "installing and then updating took $($t.Elapsed.TotalSeconds) s"
+          "getting and installing the newest took $($t.Elapsed.TotalSeconds) s"
           if ($code -ne 0) { Show-Why; throw "an older installer: exit $code" }
-          $has = (Select-String -Path $log -Pattern 'updated to 9.9.9' -SimpleMatch).Count
-          if ($has -ne $had + 1) { Show-Why; throw "an older installer did not get the newest version ($had, then $has)" }
+          if ((Get-Content -Raw newest.txt) -notmatch 'getting version 9\.9\.9') { Show-Why; throw "an older installer does not look for the newest version" }
+          if ((Get-ItemProperty $key).DisplayVersion -ne '9.9.9') { throw "an older installer did not install the newest version" }
+          if (Test-Path 'C:\Program Files\retail\retail-new') { throw "what was fetched stayed" }
           & $retail status
           if ($LASTEXITCODE -ne 0) { Show-Why; throw "retaild is not back when the installer ends" }
-          # Unless it is told not to
+          # Unless it is told not to, or nothing can be fetched
           $code = Run-Installer keep.txt @('--yes','--no-autostart','--no-update')
           if ($code -ne 0) { throw "--no-update: exit $code" }
-          if ((Select-String -Path $log -Pattern 'updated to 9.9.9' -SimpleMatch).Count -ne $has) { throw "--no-update updated all the same" }
+          if ((Get-ItemProperty $key).DisplayVersion -eq '9.9.9') { throw "--no-update installed the newest version" }
+          $env:RETAIL_RELEASES = 'https://127.0.0.1:9444'
+          $code = Run-Installer offline.txt @('--yes','--no-autostart')
+          if ($code -ne 0) { throw "without a connection: exit $code" }
+          if ((Get-ItemProperty $key).DisplayVersion -eq '9.9.9') { throw "it says 9.9.9 without having it" }
+          Remove-Item Env:RETAIL_RELEASES, Env:RETAIL_CA_FILE
           # Stopped, it stays stopped: the minute's trigger is off until
           # the next registration
           & "C:\Program Files\retail\retaild.exe" service stop

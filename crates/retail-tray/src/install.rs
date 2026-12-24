@@ -38,20 +38,20 @@ const API_WAIT: Duration = Duration::from_secs(30);
 pub enum Stage {
     /// Waiting for the system to grant administrator rights
     Permission = 0,
-    Copying = 1,
-    Service = 2,
-    Joining = 3,
-    /// A newer version is out than this installer has
-    Newest = 4,
+    /// Fetching a newer version than this installer has, if there is one
+    Newest = 1,
+    Copying = 2,
+    Service = 3,
+    Joining = 4,
 }
 
 impl Stage {
     fn from_u8(n: u8) -> Stage {
         match n {
-            1 => Stage::Copying,
-            2 => Stage::Service,
-            3 => Stage::Joining,
-            4 => Stage::Newest,
+            1 => Stage::Newest,
+            2 => Stage::Copying,
+            3 => Stage::Service,
+            4 => Stage::Joining,
             _ => Stage::Permission,
         }
     }
@@ -697,6 +697,18 @@ fn privileged(source: &Path, m: &Manifest, o: &Opts) -> Result<(), String> {
     set_stage(Stage::Copying, o);
     std::fs::create_dir_all(&dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
     let mut src = File::open(source).map_err(|e| format!("reading the installer: {e}"))?;
+    if let Some(f) = m.files.iter().find(|f| !safe_name(&f.name)) {
+        return Err(format!(
+            "the installer contains an unexpected file name: {}",
+            f.name
+        ));
+    }
+    let programs = if o.newest && o.service {
+        choose(&mut src, m, o, &dir)
+    } else {
+        Programs::Own
+    };
+    set_stage(Stage::Copying, o);
     #[cfg(target_os = "macos")]
     if o.service && o.prefix.is_none() && dir.join("retaild").is_file() {
         stop_installed_tray(&[
@@ -711,15 +723,24 @@ fn privileged(source: &Path, m: &Manifest, o: &Opts) -> Result<(), String> {
         // A daemon installed before is stopped by its own program
         let _ = daemon_service(&dir.join(exe("retaild")), "stop");
     }
-    copy_out(&mut src, &m.tray(), &dir.join(exe("retail-tray")))?;
-    for f in &m.files {
-        if !safe_name(&f.name) {
-            return Err(format!(
-                "the installer contains an unexpected file name: {}",
-                f.name
-            ));
+    let tray = PackedFile {
+        name: exe("retail-tray"),
+        ..m.tray()
+    };
+    for f in std::iter::once(&tray).chain(&m.files) {
+        let to = dir.join(&f.name);
+        match &programs {
+            Programs::Kept(_) => {}
+            Programs::Fetched(new, _) if new.join(&f.name).is_file() => {
+                put(&to, |out| {
+                    std::io::copy(&mut File::open(new.join(&f.name))?, out).map(drop)
+                })?;
+            }
+            _ => copy_out(&mut src, f, &to)?,
         }
-        copy_out(&mut src, f, &dir.join(&f.name))?;
+    }
+    if let Programs::Fetched(new, _) = &programs {
+        let _ = std::fs::remove_dir_all(new);
     }
     #[cfg(target_os = "macos")]
     if o.prefix.is_none() {
@@ -739,7 +760,7 @@ fn privileged(source: &Path, m: &Manifest, o: &Opts) -> Result<(), String> {
     // In the system's list of apps (not for a trial install under --prefix)
     if o.service
         && o.prefix.is_none()
-        && let Err(e) = crate::app_entry::add(&dir, env!("CARGO_PKG_VERSION"))
+        && let Err(e) = crate::app_entry::add(&dir, programs.version())
     {
         eprintln!("retail: could not add retail to the list of apps: {e}");
     }
@@ -768,55 +789,120 @@ fn privileged(source: &Path, m: &Manifest, o: &Opts) -> Result<(), String> {
         }
         None => wait_for_daemon().map(|_| ())?,
     }
-    if o.newest && o.service && !through {
-        newest(o);
-    }
     Ok(())
 }
 
-/// Without any news for this long, what is installed is left as it is
-const NEWS_WITHIN: Duration = Duration::from_secs(90);
+/// Which programs an installation puts in place
+enum Programs {
+    /// This installer's
+    Own,
+    /// Those of a newer version, fetched into this folder
+    Fetched(PathBuf, String),
+    /// Those there already, which are newer
+    Kept(String),
+}
+
+impl Programs {
+    fn version(&self) -> &str {
+        match self {
+            Programs::Own => env!("CARGO_PKG_VERSION"),
+            Programs::Fetched(_, v) | Programs::Kept(v) => v,
+        }
+    }
+}
+
+/// `1.2.3` as numbers, for comparing
+fn numbers(version: &str) -> Option<Vec<u64>> {
+    let n: Option<Vec<u64>> = version.split('.').map(|p| p.parse().ok()).collect();
+    n.filter(|n| n.len() == 3)
+}
+
+/// The version of the programs in `dir`, if all those of `m` are there
+fn version_in(dir: &Path, m: &Manifest) -> Option<String> {
+    let whole = dir.join(exe("retail-tray")).is_file()
+        && m.files.iter().all(|f| dir.join(&f.name).is_file());
+    let out = whole
+        .then(|| {
+            no_window(dir.join(exe("retaild")))
+                .arg("--version")
+                .output()
+        })?
+        .ok()?;
+    let said = String::from_utf8_lossy(&out.stdout).into_owned();
+    let version = said.trim().strip_prefix("retaild ")?;
+    numbers(version).map(|_| version.to_string())
+}
 
 /// An installer may be kept for months, and one from a server is as old as the
-/// server: has the daemon it just installed update itself, as the user could a
-/// minute later. That checks the release's signature. The computer has a
-/// working retail by now, so not getting there (it may be offline) is no error.
-fn newest(o: &Opts) {
-    let addr = api_addr();
-    let post = |path| {
-        let wait = Duration::from_secs(15);
-        let s = retail_client::local::call(addr, "POST", path, Some(""), wait);
-        s.map(|s: retail_proto::api::StatusResponse| s.update)
-    };
-    match post("/update/check") {
-        Ok(u) if u.available => {}
-        Ok(_) => return,
-        Err(e) => return eprintln!("retail: could not look for a newer version: {e}"),
+/// server. Before anything here changes, its own retaild looks for a newer
+/// version and fetches it, with the checks of any update. Without one (the
+/// computer may be offline) the newer of what is here and in the installer is it.
+fn choose(src: &mut File, m: &Manifest, o: &Opts, dir: &Path) -> Programs {
+    let own = env!("CARGO_PKG_VERSION");
+    let kept = version_in(dir, m).filter(|v| numbers(v) > numbers(own));
+    let than = kept.as_deref().unwrap_or(own);
+    // In the programs' folder, which only an administrator can change
+    let new = dir.join("retail-new");
+    let _ = std::fs::remove_dir_all(&new);
+    match fetch_newer(src, m, o, &new, than) {
+        Ok(Some(version)) => return Programs::Fetched(new, version),
+        Ok(None) => {}
+        Err(e) => eprintln!("retail: could not get a newer version: {e}"),
     }
-    set_stage(Stage::Newest, o);
-    let mut last = match post("/update/install") {
-        Ok(u) => u,
-        Err(e) => return eprintln!("retail: could not install the newer version: {e}"),
-    };
-    let mut news = Instant::now();
-    while news.elapsed() < NEWS_WITHIN {
-        std::thread::sleep(Duration::from_millis(500));
-        // Not there while it restarts
-        let Ok(s) = retail_client::local::trusted_status(addr) else {
-            continue;
-        };
-        // Over once it failed, or runs anew
-        if !s.update.installing {
-            if let Some(e) = s.update.error {
-                eprintln!("retail: could not install the newer version: {e}");
-            }
-            return;
-        }
-        if s.update != last {
-            (last, news) = (s.update, Instant::now());
+    let _ = std::fs::remove_dir_all(&new);
+    kept.map_or(Programs::Own, Programs::Kept)
+}
+
+/// Puts the programs of the newest release into `new` if it is newer than
+/// `than`, and returns its version
+fn fetch_newer(
+    src: &mut File,
+    m: &Manifest,
+    o: &Opts,
+    new: &Path,
+    than: &str,
+) -> Result<Option<String>, String> {
+    // On Windows a raised step has the environment of the user, whose other
+    // programs must not choose what an administrator installs
+    if o.result.is_some() && std::env::var_os("RETAIL_RELEASES").is_some() {
+        return Ok(None);
+    }
+    let daemon = exe("retaild");
+    let packed = m.files.iter().find(|f| f.name == daemon);
+    let packed = packed.ok_or("the installer has no retaild")?;
+    std::fs::create_dir(new).map_err(|e| format!("creating {}: {e}", new.display()))?;
+    // Under another name than the one fetched
+    let asks = new.join(exe("ask"));
+    copy_out(src, packed, &asks)?;
+    let files = m.files.iter().map(|f| f.name.as_str());
+    let mut child = no_window(&asks)
+        .args(["newest", than])
+        .arg(new)
+        .arg(exe("retail-tray"))
+        .args(files.filter(|f| !f.ends_with(".dll")))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    let (mut version, mut error) = (None, None);
+    let out = child.stdout.take().ok_or("no output")?;
+    for line in std::io::BufRead::lines(std::io::BufReader::new(out)).map_while(Result::ok) {
+        if let Some(v) = line.strip_prefix("newer ") {
+            println!("retail: getting version {v}, which is newer than this installer");
+            set_stage(Stage::Newest, o);
+            version = Some(v.to_string());
+        } else if let Some(e) = line.strip_prefix("error ") {
+            error = Some(e.to_string());
         }
     }
-    eprintln!("retail: the newer version is taking long; it goes on by itself");
+    let ended = child.wait().map_err(|e| e.to_string())?;
+    let _ = std::fs::remove_file(&asks);
+    match error {
+        Some(e) => Err(e),
+        None if !ended.success() => Err(format!("it stopped ({ended})")),
+        None => Ok(version),
+    }
 }
 
 /// The version now on this computer, which can be newer than this installer
@@ -915,10 +1001,15 @@ fn let_user_control() {
 
 /// Writes `len` bytes from `offset` to `dest`, replacing it atomically
 fn copy_out(src: &mut File, file: &PackedFile, dest: &Path) -> Result<(), String> {
+    put(dest, |out| file.copy_out(src, out))
+}
+
+/// Replaces the program `dest` with what `write` writes, atomically
+fn put(dest: &Path, write: impl FnOnce(&mut File) -> std::io::Result<()>) -> Result<(), String> {
     let err = |e: std::io::Error| format!("writing {}: {e}", dest.display());
     let tmp = dest.with_extension("new");
     let mut out = File::create(&tmp).map_err(err)?;
-    file.copy_out(src, &mut out).map_err(err)?;
+    write(&mut out).map_err(err)?;
     out.flush().map_err(err)?;
     drop(out);
     #[cfg(unix)]
@@ -1695,5 +1786,85 @@ mod tests {
         assert_eq!(std::fs::read(dir.join("retaild")).unwrap(), b"daemon");
         assert_eq!(std::fs::read(dir.join("retail-tray")).unwrap(), b"TRAY");
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    /// Fetched when newer than both, else the newer of the two
+    #[cfg(unix)]
+    #[test]
+    fn the_newest_programs_are_put_in_place() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("retail-choose-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let o = Opts::parse(&[]);
+        let choose = |out: &str, there: Option<&str>| {
+            // The installer's retaild: `newest THAN DIR FILES...`
+            let script = format!(
+                "#!/bin/sh\necho \"$2\" > \"{}/than\"\n{out}\n",
+                dir.display()
+            );
+            std::fs::write(dir.join("package"), &script).unwrap();
+            for f in ["retaild", "retail-tray"] {
+                let to = dir.join(f);
+                let _ = std::fs::remove_file(&to);
+                if let Some(v) = there {
+                    std::fs::write(&to, format!("#!/bin/sh\necho retaild {v}\n")).unwrap();
+                    std::fs::set_permissions(&to, std::fs::Permissions::from_mode(0o755)).unwrap();
+                }
+            }
+            let file = PackedFile {
+                name: "retaild".into(),
+                offset: 0,
+                len: script.len() as u64,
+                size: None,
+            };
+            let m = Manifest {
+                invite: String::new(),
+                network: String::new(),
+                files: vec![file],
+                base_len: 0,
+            };
+            let mut src = File::open(dir.join("package")).unwrap();
+            let got = super::choose(&mut src, &m, &o, &dir);
+            let than = std::fs::read_to_string(dir.join("than")).unwrap();
+            let kind = match &got {
+                Programs::Own => "own",
+                Programs::Kept(_) => "kept",
+                Programs::Fetched(new, _) => {
+                    assert!(new.join("retaild").is_file());
+                    "fetched"
+                }
+            };
+            assert_eq!(dir.join("retail-new").exists(), kind == "fetched");
+            (kind, got.version().to_string(), than.trim().to_string())
+        };
+        let own = env!("CARGO_PKG_VERSION");
+        let is = |a: &str, b: &str, c: &str| (a.to_string(), b.to_string(), c.to_string());
+        let choose = |out: &str, there| {
+            let (a, b, c) = choose(out, there);
+            is(a, &b, &c)
+        };
+        let fetch = "echo newer 999.1.0; echo x > \"$3/retaild\"";
+        assert_eq!(choose(fetch, None), is("fetched", "999.1.0", own));
+        assert_eq!(
+            choose(fetch, Some("998.0.0")),
+            is("fetched", "999.1.0", "998.0.0")
+        );
+        // There is none, or it cannot be had
+        for out in [
+            "",
+            "echo error offline",
+            "echo newer 999.1.0; echo error cut",
+            "exit 1",
+        ] {
+            assert_eq!(choose(out, None), is("own", own, own), "{out}");
+            assert_eq!(choose(out, Some("0.9.0")), is("own", own, own), "{out}");
+            assert_eq!(
+                choose(out, Some("998.0.0")),
+                is("kept", "998.0.0", "998.0.0"),
+                "{out}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

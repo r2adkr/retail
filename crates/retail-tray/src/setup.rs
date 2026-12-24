@@ -100,6 +100,8 @@ pub struct Setup {
     pub elevated: bool,
     /// How far installing has come (install.rs), for the checklist
     pub stage: crate::install::Stage,
+    /// A newer version than the installer's was fetched
+    newer: bool,
     pub cursor: Option<(f32, f32)>,
     started: Instant,
     regions: Vec<(Rect, SetupAction)>,
@@ -121,6 +123,7 @@ impl Setup {
             network: None,
             elevated: false,
             stage: crate::install::Stage::Permission,
+            newer: false,
             cursor: None,
             started: Instant::now(),
             regions: Vec::new(),
@@ -506,6 +509,7 @@ impl Setup {
             || matches!(self.kind, Kind::Join { .. } | Kind::Switch { .. });
         let mut rows = vec![
             (Stage::Permission, tr("Administrator permission")),
+            (Stage::Newest, tr("Getting the newest version")),
             (Stage::Copying, tr("Copying the programs")),
             (Stage::Service, tr("Starting the background service")),
         ];
@@ -513,12 +517,11 @@ impl Setup {
             rows.push((Stage::Joining, tr("Joining the network")));
         }
         // Only where there is one
-        if self.stage == Stage::Newest {
-            rows.push((Stage::Newest, tr("Getting the newest version")));
-        }
+        self.newer |= self.stage == Stage::Newest;
+        rows.retain(|(s, _)| self.newer || *s != Stage::Newest);
         // Granted before this window opened: nothing to wait for
-        let stage = if self.elevated {
-            self.stage.max(Stage::Copying)
+        let stage = if self.elevated && self.stage == Stage::Permission {
+            Stage::Copying
         } else {
             self.stage
         };

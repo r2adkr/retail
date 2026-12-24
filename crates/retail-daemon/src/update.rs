@@ -283,6 +283,28 @@ impl Updater {
     }
 }
 
+/// `retaild newest`, for an installer. Tells it `newer VERSION` before the
+/// download and `error WHY` if that fails; nothing when there is none.
+pub async fn newest(than: &str, dir: &Path, files: &[String]) {
+    if !OFFICIAL.contains(&variant().as_str()) || releases::base().is_none() {
+        return;
+    }
+    let got = async {
+        // Someone is waiting in front of it, maybe offline
+        let latest = tokio::time::timeout(Duration::from_secs(15), releases::latest_version())
+            .await
+            .context("checking took too long")??;
+        if !releases::newer(&latest, than) {
+            return Ok(());
+        }
+        println!("newer {latest}");
+        releases::fetch_version(&latest, &variant(), files, dir).await
+    };
+    if let Err(e) = got.await {
+        println!("error {}", format!("{e:#}").replace('\n', " "));
+    }
+}
+
 /// Puts `new` in place of `target`, which may be running. Unix: a rename over
 /// it (the running program keeps its old file). Windows refuses to overwrite a
 /// running program but lets it be renamed, so the old one moves aside to

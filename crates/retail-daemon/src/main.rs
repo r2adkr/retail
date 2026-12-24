@@ -183,6 +183,10 @@ async fn run() -> Result<()> {
     // rustls refuses to guess a provider when more than one is available
     let _ = rustls::crypto::ring::default_provider().install_default();
 
+    if let Some(service::Cmd::Newest { than, dir, files }) = &args.cmd {
+        update::newest(than, dir, files).await;
+        return Ok(());
+    }
     if let Some(cmd) = args.cmd {
         return service::run(cmd, args.state_dir.as_deref(), args.api);
     }

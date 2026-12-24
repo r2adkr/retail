@@ -40,6 +40,14 @@ pub enum Cmd {
         #[arg(long)]
         dir: Option<PathBuf>,
     },
+    /// For the tray app's installer: fetches `files` of the newest release
+    /// into `dir` if it is newer than `than`
+    #[command(hide = true)]
+    Newest {
+        than: String,
+        dir: PathBuf,
+        files: Vec<String>,
+    },
     /// Boot registration only, for the tray app's installer
     #[command(hide = true)]
     Service {
@@ -88,6 +96,7 @@ fn remove_system_changes(state_dir: Option<&Path>) {
 
 pub fn run(cmd: Cmd, state_dir: Option<&Path>, api: SocketAddr) -> Result<()> {
     match cmd {
+        Cmd::Newest { .. } => Ok(()), // done by `run` in main.rs
         Cmd::Service { action, secs } => {
             let me = std::env::current_exe()?;
             match action.as_str() {

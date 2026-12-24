@@ -55,7 +55,7 @@ curl -fsSL https://raw.githubusercontent.com/r2adkr/retail/main/scripts/install.
 curl -fsSL https://raw.githubusercontent.com/r2adkr/retail/main/scripts/install.sh | sh -s -- --invite <code>  # and join a network
 ```
 
-Running a newer installer over an installed retail updates it, though installed devices also update themselves. An older installer (since 1.4) gets the newest version by itself where the computer is online; `--no-update` keeps it from that.
+Running a newer installer over an installed retail updates it, though installed devices also update themselves. An older installer (since 1.4) installs the newest version where the computer is online, and never puts an older one over a newer one; `--no-update` has it install its own version.
 
 **Joining later**: paste an invite code in the tray app (or `retail up --invite <code>`). Or use an installer from your network's server, which also joins: on the server, create an invite and save the installer for the other person's system from its ⋯ menu (in the server window or the web admin page).
 
