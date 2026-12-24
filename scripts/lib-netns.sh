@@ -12,7 +12,14 @@
 # off so the tests never talk to the real network.
 
 nsx() { local ns=$1; shift; ip netns exec "$ns" "$@"; }
-cli() { local s=$1; shift; ip netns exec "h$s" env RETAIL_API_TOKEN_FILE="$WORK/$s.token" "$BIN/retail" "$@"; }
+# Where B's daemon has its token when it runs as its unit (netns-test.sh, ssh)
+UNIT_TOKEN=/var/lib/retail-netns/token
+
+cli() {
+    local s=$1 token="$WORK/$1.token"; shift
+    [ "$s" = B ] && [ -e "$UNIT_TOKEN" ] && token=$UNIT_TOKEN
+    ip netns exec "h$s" env RETAIL_API_TOKEN_FILE="$token" "$BIN/retail" "$@"
+}
 
 # Daemons, iperf3 and the topology; scripts that start more add their own
 # cleanup on top

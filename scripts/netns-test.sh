@@ -170,7 +170,7 @@ start_unit() {
     install -D "$BIN/retaild" "$dir/retaild"
     sed -E "s#^ExecStart=.*#ExecStart=$dir/retaild --state-dir $dir/state#; s#^StateDirectory=.*#StateDirectory=retail-netns#" \
         "$SCRIPTS/../packaging/systemd/retaild.service" >"$SSH_UNIT"
-    sed -i "/^\\[Service\\]/a NetworkNamespacePath=/run/netns/hB\\nEnvironment=RETAIL_API_TOKEN_FILE=$dir/token RUST_LOG=retaild=debug" "$SSH_UNIT"
+    sed -i "/^\\[Service\\]/a NetworkNamespacePath=/run/netns/hB\\nEnvironment=RETAIL_API_TOKEN_FILE=$UNIT_TOKEN RUST_LOG=retaild=debug" "$SSH_UNIT"
     systemctl daemon-reload
     systemctl start retaild-netns
     for _ in $(seq 50); do cli B status >/dev/null 2>&1 && break; sleep 0.1; done
