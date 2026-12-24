@@ -1555,6 +1555,7 @@ impl Backend {
                     .offers(e.self_own() == Some(true), |ip| e.is_own(ip))
             }),
             ssh: (p.token.as_ref().and_then(|_| p.public_key())).map(|me| self.ssh.status(&me)),
+            manage: engine.and_then(|e| e.manage()),
         }
     }
 }

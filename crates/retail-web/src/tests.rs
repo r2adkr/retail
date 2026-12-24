@@ -175,6 +175,13 @@ impl Backend for Fake {
     fn set_tunnel(&self, _: bool) -> BoxFut<'_, Result<(), String>> {
         Box::pin(async { Ok(()) })
     }
+    fn wireguard(
+        &self,
+        req: retail_proto::api::WireguardRequest,
+    ) -> BoxFut<'_, Result<retail_proto::api::WireguardResponse, String>> {
+        self.grouped(format!("phone {} {:?}", req.name, req.groups));
+        Box::pin(async { Err("no phones here".into()) })
+    }
     fn set_helper_device(&self, _: Option<i64>) -> BoxFut<'_, Result<(), String>> {
         Box::pin(async { Ok(()) })
     }

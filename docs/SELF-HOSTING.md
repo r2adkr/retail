@@ -20,6 +20,10 @@ retail server groups           # groups, who is in them and what they allow
 retail server web              # open the web admin page
 retail server status           # addresses, router state, devices, invites
 retail server remove <device>  # remove a device (--revoke-invite: and the invite it joined with)
+retail server admin <device>   # let that device manage this server (--off: no longer)
+retail server range <CIDR>     # change the addresses devices get
+retail server installer <invite> windows   # save an installer with a named invite inside
+retail server programs         # the programs installers are made of (fetch, add)
 retail server backup <file>    # save the server's data, encrypted with a passphrase
 retail server stop             # stop (registrations stay and resume on the next start)
 ```

@@ -16,6 +16,7 @@ mod stun;
 mod tls;
 mod tunnel;
 
+pub use server::Managers;
 pub use slots::open_files;
 pub use tls::{BoxIo, Injector, Prefixed};
 
@@ -460,6 +461,11 @@ impl Server {
     /// sent to every device: the tunnel's address changes when it restarts
     pub fn set_fronts(&self, fronts: Vec<String>) {
         self.state.set_server_fronts(fronts);
+    }
+
+    /// Tells the nodes that may manage the network where they can
+    pub fn set_managers(&self, managers: Option<server::Managers>) {
+        self.state.set_managers(managers);
     }
 
     pub fn front_setter(&self) -> FrontSetter {

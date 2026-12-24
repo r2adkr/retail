@@ -92,6 +92,10 @@ pub struct NetMap {
     /// 1.0.1, which keeps the ones the invite gave.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub server_fronts: Option<Vec<String>>,
+    /// Where this node may manage the network: the web admin page at the
+    /// hosting device's mesh address, which checks again who asks
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manage: Option<std::net::SocketAddrV4>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -326,6 +330,9 @@ pub struct ServerStatus {
     #[serde(default)]
     pub tunnel: Option<TunnelStatus>,
     pub nodes: Vec<ServerNode>,
+    /// Those that may manage the network from where they are, by id
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub admins: Vec<i64>,
     /// Which of them this device is
     #[serde(default)]
     pub own: Option<i64>,
@@ -625,6 +632,9 @@ pub struct StatusResponse {
     /// Terminals other devices open on this one. `None` while in no network.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh: Option<SshStatus>,
+    /// Another device hosts the network and lets this one manage it, there
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub manage: Option<std::net::SocketAddrV4>,
 }
 
 /// Receiving terminals (SSH) in the current network. All of it is this
@@ -961,6 +971,25 @@ pub struct TagsRequest {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GroupsRequest {
     pub groups: Vec<i64>,
+}
+
+/// `POST /server/nodes/{id}/admin`: whether the device may manage the network
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct AdminRequest {
+    pub allowed: bool,
+}
+
+/// The programs for one kind of system, which installers are made of
+/// (`GET /server/clients`)
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ClientFiles {
+    /// `<os>-<arch>`
+    pub id: String,
+    pub label: String,
+    /// Files this server lacks
+    pub missing: Vec<String>,
+    /// The official release has them
+    pub fetchable: bool,
 }
 
 /// `POST /server/nodes/{id}/routes`: the networks it may route
@@ -1394,6 +1423,7 @@ mod tests {
             expired: false,
             server_addrs: vec!["203.0.113.1:443".into()],
             server_fronts: Some(vec!["https://a.trycloudflare.com".into()]),
+            manage: Some("100.64.0.1:41180".parse().unwrap()),
         });
         let s = serde_json::to_string(&nm).unwrap();
         assert!(s.starts_with(r#"{"type":"net_map""#));
@@ -1412,7 +1442,7 @@ mod tests {
                 && nm.self_node.routes.is_empty()
         );
         // None: keep the invite's fronts
-        assert!(nm.server_fronts.is_none());
+        assert!(nm.server_fronts.is_none() && nm.manage.is_none());
         // And an older client's hostinfo
         let ClientMessage::Hostinfo { routes, .. } =
             serde_json::from_str(r#"{"type":"hostinfo","exit_node":true}"#).unwrap()

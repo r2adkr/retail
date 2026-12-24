@@ -26,7 +26,9 @@ use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::serve::ListenerExt;
 use axum::{Json, Router};
-use retail_proto::api::{ApiError, InviteRequest, InviteResponse, MeshCidrRequest, ServerStatus};
+use retail_proto::api::{
+    ApiError, ClientFiles, InviteRequest, InviteResponse, MeshCidrRequest, ServerStatus,
+};
 use retail_proto::route::Ipv4Net;
 use serde::{Deserialize, Serialize};
 
@@ -89,6 +91,11 @@ pub trait Backend: Send + Sync + 'static {
     /// Rules that narrow what groups allow; `None`: groups alone decide
     fn set_acl(&self, acl: Option<retail_proto::acl::AclPolicy>) -> BoxFut<'_, Result<(), String>>;
     fn set_tags(&self, id: i64, tags: Vec<String>) -> BoxFut<'_, Result<(), String>>;
+    /// Adds a phone with a plain WireGuard app, or gives it new settings
+    fn wireguard(
+        &self,
+        req: retail_proto::api::WireguardRequest,
+    ) -> BoxFut<'_, Result<retail_proto::api::WireguardResponse, String>>;
     /// A member device as the helper node (`None`: none)
     fn set_helper_device(&self, id: Option<i64>) -> BoxFut<'_, Result<(), String>>;
     /// The internet tunnel on or off
@@ -96,7 +103,7 @@ pub trait Backend: Send + Sync + 'static {
 }
 
 /// Uploaded program files may be this large
-const MAX_UPLOAD: usize = 200 << 20;
+pub const MAX_UPLOAD: usize = 200 << 20;
 
 const SESSION_COOKIE: &str = "retail_web";
 const SESSION_TTL: Duration = Duration::from_secs(12 * 3600);
@@ -182,6 +189,7 @@ impl WebAdmin {
             .route("/api/server/stop", post(stop))
             .route("/api/mesh-cidr", post(set_mesh_cidr))
             .route("/api/invites", post(create_invite))
+            .route("/api/wireguard", post(wireguard))
             .route("/api/invites/{id}/code", post(named_code))
             .route("/api/invites/{id}/revoke", post(revoke))
             .route("/api/invites/{id}/groups", post(set_invite_groups))
@@ -483,7 +491,7 @@ async fn page() -> Response {
 struct StatusView {
     server: ServerStatus,
     admins: Vec<i64>,
-    clients: Vec<ClientView>,
+    clients: Vec<ClientFiles>,
     /// Where allowed devices open this page
     mesh_url: Option<String>,
     /// Opened on the server's own device, where backups are made
@@ -492,29 +500,12 @@ struct StatusView {
     from_ip: Option<IpAddr>,
 }
 
-#[derive(Serialize)]
-struct ClientView {
-    id: String,
-    label: String,
-    missing: Vec<String>,
-    fetchable: bool,
-}
-
 async fn status(State(ctx): State<Ctx>, ConnectInfo(peer): ConnectInfo<SocketAddr>) -> Response {
     let b = &ctx.web.backend;
     let view = StatusView {
         server: b.status().await,
         admins: b.admins(),
-        clients: b
-            .clients()
-            .into_iter()
-            .map(|c| ClientView {
-                id: c.id,
-                label: c.label,
-                missing: c.missing,
-                fetchable: c.fetchable,
-            })
-            .collect(),
+        clients: ctx.web.clients(),
         mesh_url: (b.own_ip().await).map(|ip| format!("http://{ip}:{}", ctx.web.port)),
         local: ctx.listener == Listener::Local,
         from_ip: (ctx.listener != Listener::Local).then(|| peer.ip()),
@@ -544,6 +535,16 @@ async fn set_mesh_cidr(State(ctx): State<Ctx>, Json(req): Json<MeshCidrRequest>)
 async fn create_invite(State(ctx): State<Ctx>, Json(req): Json<InviteRequest>) -> Response {
     match ctx.web.backend.invite(req).await {
         Ok(inv) => Json(inv).into_response(),
+        Err(e) => deny(StatusCode::BAD_REQUEST, &e),
+    }
+}
+
+async fn wireguard(
+    State(ctx): State<Ctx>,
+    Json(req): Json<retail_proto::api::WireguardRequest>,
+) -> Response {
+    match ctx.web.backend.wireguard(req).await {
+        Ok(r) => Json(r).into_response(),
         Err(e) => deny(StatusCode::BAD_REQUEST, &e),
     }
 }
@@ -648,15 +649,10 @@ async fn restore(
     done(ctx.web.backend.restore(req.backup, req.passphrase).await)
 }
 
-#[derive(Deserialize)]
-struct AdminReq {
-    allowed: bool,
-}
-
 async fn set_admin(
     State(ctx): State<Ctx>,
     Path(id): Path<i64>,
-    Json(req): Json<AdminReq>,
+    Json(req): Json<retail_proto::api::AdminRequest>,
 ) -> Response {
     done(ctx.web.backend.set_admin(id, req.allowed))
 }
@@ -724,17 +720,29 @@ async fn set_tunnel(
     done(ctx.web.backend.set_tunnel(req.on).await)
 }
 
-/// Stores one program file for a client variant (a macOS build, say), so
-/// the page can hand that client out. Only the files a client needs are
-/// accepted, and only if they are executables for that system.
 async fn upload(
     State(ctx): State<Ctx>,
     Path((variant, name)): Path<(String, String)>,
     body: axum::body::Body,
 ) -> Response {
+    let here = ctx.listener == Listener::Local;
+    store(ctx.web.backend.as_ref(), &variant, &name, body, here).await
+}
+
+/// Stores one program file for a client variant (a macOS build, say), so
+/// the page can hand that client out. Only the files a client needs are
+/// accepted, and only if they are executables for that system. `here`: from
+/// this device, not another one.
+async fn store(
+    b: &dyn Backend,
+    variant: &str,
+    name: &str,
+    body: axum::body::Body,
+    here: bool,
+) -> Response {
     use futures_util::StreamExt;
     use tokio::io::AsyncWriteExt;
-    let Some(dir) = ctx.web.backend.upload_dir(&variant) else {
+    let Some(dir) = b.upload_dir(variant) else {
         return deny(StatusCode::NOT_FOUND, "no such client");
     };
     let os = variant.split('-').next().unwrap_or("");
@@ -754,7 +762,7 @@ async fn upload(
     if os == "windows" {
         wanted.push("wintun.dll".into());
     }
-    if !wanted.contains(&name) {
+    if !wanted.iter().any(|w| w == name) {
         return deny(
             StatusCode::BAD_REQUEST,
             &format!("expected one of: {}", wanted.join(", ")),
@@ -763,9 +771,7 @@ async fn upload(
     // From another device, only missing files may be supplied: the files
     // present (an official set checked against its checksums, or ones the
     // owner put there) go into every installer and are replaced only here
-    if ctx.listener != Listener::Local
-        && tokio::fs::try_exists(dir.join(&name)).await.unwrap_or(true)
-    {
+    if !here && tokio::fs::try_exists(dir.join(name)).await.unwrap_or(true) {
         return deny(
             StatusCode::CONFLICT,
             "this file is already there; it can only be replaced on the server's own device",
@@ -804,7 +810,7 @@ async fn upload(
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755));
     }
-    match tokio::fs::rename(&tmp, dir.join(&name)).await {
+    match tokio::fs::rename(&tmp, dir.join(name)).await {
         Ok(()) => Json(serde_json::json!({"ok": true})).into_response(),
         Err(e) => deny(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
@@ -877,6 +883,27 @@ impl WebAdmin {
     /// tray app through the daemon's local API.
     pub async fn package(&self, invite: i64, variant: &str) -> Response {
         package_response(self.backend.as_ref(), invite, variant).await
+    }
+
+    /// The programs installers are made of, one entry per kind of system
+    pub fn clients(&self) -> Vec<ClientFiles> {
+        (self.backend.clients().into_iter())
+            .map(|c| ClientFiles {
+                id: c.id,
+                label: c.label,
+                missing: c.missing,
+                fetchable: c.fetchable,
+            })
+            .collect()
+    }
+
+    pub async fn fetch(&self, variant: &str) -> Result<(), String> {
+        self.backend.fetch_client(variant).await
+    }
+
+    /// Takes a program file from this device's user
+    pub async fn supply(&self, variant: &str, name: &str, body: axum::body::Body) -> Response {
+        store(self.backend.as_ref(), variant, name, body, true).await
     }
 }
 

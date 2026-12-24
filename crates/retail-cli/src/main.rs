@@ -1,5 +1,7 @@
 mod doctor;
+mod files;
 mod groups;
+mod programs;
 mod ssh;
 mod tui;
 
@@ -120,6 +122,21 @@ enum Cmd {
     Wake {
         /// Hostname or mesh IP
         device: String,
+    },
+    /// Send files or folders to another device, whose user is asked first
+    ///
+    /// A folder goes as a zip.
+    Send {
+        /// Its name, mesh IP or key
+        device: String,
+        #[arg(required = true, value_name = "FILE")]
+        files: Vec<std::path::PathBuf>,
+    },
+    /// Files other devices want to send this one: list them, or take or
+    /// refuse them
+    Files {
+        #[command(subcommand)]
+        cmd: Option<files::FilesCmd>,
     },
     /// Open a terminal on another device, or run a command there
     ///
@@ -375,6 +392,38 @@ enum ServerCmd {
     HelperDevice {
         /// Device: name, mesh IP or id, or `off`
         device: String,
+    },
+    /// The addresses devices get (default 100.64.0.0/10): show the range, or
+    /// change it, which gives every device a new address
+    Range {
+        /// A private range such as 10.87.0.0/24
+        range: Option<String>,
+    },
+    /// Let a device manage this server from where it is, in its retail app or
+    /// at the web admin page: show which may, or change it
+    Admin {
+        /// Device: name, mesh IP or id
+        device: Option<String>,
+        /// It may no longer
+        #[arg(long, requires = "device")]
+        off: bool,
+    },
+    /// Save an installer with a named invite inside: running it is all the
+    /// person joining does
+    Installer {
+        /// The invite's name or id
+        invite: String,
+        /// windows, mac, mac-intel, linux or linux-arm64
+        system: String,
+        /// Save it in this folder instead of the current one
+        #[arg(long, value_name = "FOLDER")]
+        to: Option<std::path::PathBuf>,
+    },
+    /// The programs installers are made of, one set per system: list them,
+    /// fetch them now, or add ones built elsewhere
+    Programs {
+        #[command(subcommand)]
+        cmd: Option<programs::ProgramsCmd>,
     },
     /// Reach the server through a free Cloudflare tunnel (a
     /// https://….trycloudflare.com address), for a server other networks
@@ -633,6 +682,8 @@ async fn main() -> Result<()> {
                 })
             });
         }
+        Cmd::Send { device, files } => files::send(&client, device, files).await?,
+        Cmd::Files { cmd } => files::run(&client, &cli.api, cmd).await?,
         Cmd::SshAccess { cmd } => ssh::access(&client, cmd).await?,
         Cmd::SshProxy => ssh::proxy(&client).await?,
         Cmd::Update { check } => {
@@ -729,7 +780,7 @@ async fn main() -> Result<()> {
                 );
             }
         }
-        Cmd::Server { cmd } => server(&client, cmd).await?,
+        Cmd::Server { cmd } => server(&client, &cli.api, cmd).await?,
         Cmd::Helper { cmd } => {
             let st: HelperStatus = match cmd {
                 HelperCmd::Start { port, public } => {
@@ -765,7 +816,7 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-async fn server(client: &Client, cmd: ServerCmd) -> Result<()> {
+async fn server(client: &Client, api: &str, cmd: ServerCmd) -> Result<()> {
     let st: ServerStatus = match cmd {
         ServerCmd::Start {
             port,
@@ -1123,6 +1174,36 @@ async fn server(client: &Client, cmd: ServerCmd) -> Result<()> {
                 .post("/server/helper-device", Some(&HelperDeviceRequest { id }))
                 .await?
         }
+        ServerCmd::Range { range } => {
+            let st: ServerStatus = match range {
+                Some(mesh_cidr) => {
+                    let req = retail_proto::api::MeshCidrRequest { mesh_cidr };
+                    client.post("/server/mesh-cidr", Some(&req)).await?
+                }
+                None => client.get("/server").await?,
+            };
+            match st.mesh_cidr {
+                Some(cidr) => println!("{cidr}"),
+                None => println!("this device has no server"),
+            }
+            return Ok(());
+        }
+        ServerCmd::Admin { device, off } => {
+            let mut st: ServerStatus = client.get("/server").await?;
+            if let Some(device) = device {
+                let id = find_device(&st, &device)?;
+                let req = retail_proto::api::AdminRequest { allowed: !off };
+                st = client
+                    .post(&format!("/server/nodes/{id}/admin"), Some(&req))
+                    .await?;
+            }
+            println!("may manage this server: {}", admins(&st));
+            return Ok(());
+        }
+        ServerCmd::Installer { invite, system, to } => {
+            return programs::installer(client, api, &invite, &system, to).await;
+        }
+        ServerCmd::Programs { cmd } => return programs::run(client, cmd).await,
         ServerCmd::Groups { cmd } => return groups::run(client, cmd).await,
         ServerCmd::Acl { cmd } => {
             let current: ServerStatus = client.get("/server").await?;
@@ -1355,6 +1436,19 @@ fn print_acl(st: &ServerStatus) {
     }
 }
 
+/// Who manages the server besides this device
+fn admins(st: &ServerStatus) -> String {
+    let names: Vec<_> = (st.nodes.iter())
+        .filter(|n| st.admins.contains(&n.id))
+        .map(|n| groups::device(n).to_string())
+        .collect();
+    if names.is_empty() {
+        "only this device".into()
+    } else {
+        format!("this device, {}", names.join(", "))
+    }
+}
+
 fn print_server(st: &ServerStatus) {
     if let Some(cidr) = st.mesh_cidr {
         println!("VPN range: {cidr}");
@@ -1407,6 +1501,9 @@ fn print_server(st: &ServerStatus) {
     }
     if st.acl.is_some() {
         println!("access:  what groups allow, narrowed by rules (`retail server acl`)");
+    }
+    if !st.admins.is_empty() {
+        println!("admins:  {} (`retail server admin`)", admins(st));
     }
     if let Some(d) = st.key_expiry_days {
         println!("keys:    expire after {d} days (`retail server expiry`)");

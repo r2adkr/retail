@@ -2473,6 +2473,7 @@ mod preview {
             return View::Offline;
         }
         View::Status(Box::new(StatusResponse {
+            manage: None,
             ssh: (backend != BackendState::NeedsLogin).then(|| retail_proto::api::SshStatus {
                 on: state == "port",
                 always_own: state == "port",

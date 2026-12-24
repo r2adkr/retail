@@ -646,6 +646,15 @@ impl Host {
         self.with_server(|s| Ok(s.addresses())).await.ok()
     }
 
+    /// Whom the server tells that they may manage it, and where
+    pub async fn set_managers(&self, managers: Option<retail_control::Managers>) {
+        let set = |s: &retail_control::Server| {
+            s.set_managers(managers);
+            Ok(())
+        };
+        let _ = self.with_server(set).await;
+    }
+
     pub fn web_admins(&self) -> Vec<i64> {
         self.config().web_admins
     }
@@ -905,6 +914,7 @@ impl Host {
                     groups: n.groups,
                 })
                 .collect(),
+            admins: self.web_admins(),
             // The backend knows (`Backend::server_status`)
             own: None,
             own_in_use: false,
@@ -1066,13 +1076,19 @@ impl Host {
     }
 
     pub async fn delete_node(&self, id: i64, revoke_invite: bool) -> Result<bool> {
-        let running = self.running.lock().await;
-        running
-            .as_ref()
-            .context("the server is not running")?
-            .server
-            .delete_node(id, revoke_invite)
-            .await
+        let deleted = {
+            let running = self.running.lock().await;
+            running
+                .as_ref()
+                .context("the server is not running")?
+                .server
+                .delete_node(id, revoke_invite)
+                .await?
+        };
+        if deleted {
+            let _ = self.set_web_admin(id, false);
+        }
+        Ok(deleted)
     }
 
     /// Whether there is such an invite

@@ -1070,6 +1070,8 @@ pub struct Engine {
     route_state: watch::Sender<RouteState>,
     /// This device's key: when it expires, and whether it has
     key_state: Mutex<(Option<i64>, bool)>,
+    /// Where this device may manage the network
+    manage: Mutex<Option<std::net::SocketAddrV4>>,
     /// Where the server says it is reachable now
     server_addrs: watch::Sender<Vec<String>>,
     /// The HTTPS URLs that forward to it, once a server (1.0.1 on) says
@@ -1272,6 +1274,7 @@ impl Engine {
             granted_routes: RwLock::new(Vec::new()),
             route_state: watch::channel(RouteState::default()).0,
             key_state: Mutex::default(),
+            manage: Mutex::default(),
             server_addrs: watch::channel(Vec::new()).0,
             server_fronts: watch::channel(None).0,
             control_reset: tokio::sync::Notify::new(),
@@ -1651,6 +1654,11 @@ impl Engine {
         *self.key_state.lock().unwrap()
     }
 
+    /// Where this device may manage the network, while it may
+    pub fn manage(&self) -> Option<std::net::SocketAddrV4> {
+        *self.manage.lock().unwrap()
+    }
+
     /// What this device takes from the mesh
     fn here<'a>(&self, routes: &'a [Ipv4Net]) -> crate::filter::Here<'a> {
         crate::filter::Here {
@@ -1719,6 +1727,10 @@ impl Engine {
             }
             *k = (nm.expires_at, nm.expired);
         }
+        // Only another device of the mesh: anything else is not reached
+        // through the tunnel
+        *self.manage.lock().unwrap() =
+            (nm.manage).filter(|at| valid_peers().any(|n| n.ip == *at.ip()));
         let addrs: Vec<String> = nm
             .server_addrs
             .iter()

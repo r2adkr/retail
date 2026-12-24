@@ -244,6 +244,9 @@ impl Outbox {
     }
 }
 
+/// Where the network is managed over itself, and the nodes that may
+pub type Managers = (std::net::SocketAddrV4, Vec<i64>);
+
 #[derive(Clone)]
 pub struct AppState {
     pub(crate) db: Db,
@@ -268,6 +271,8 @@ pub struct AppState {
     server_addrs: Arc<Mutex<Vec<String>>>,
     /// HTTPS URLs forwarding to the server, sent to nodes once set
     server_fronts: Arc<Mutex<Option<Vec<String>>>>,
+    /// Where the network is managed over itself, and the nodes that may
+    managers: Arc<Mutex<Option<Managers>>>,
     /// Helper codes of member devices acting as helper nodes, while connected
     helper_codes: Arc<Mutex<HashMap<i64, String>>>,
     /// The chosen helper device's code, for the hosting daemon to link to
@@ -301,6 +306,7 @@ impl AppState {
             offered_routes: Arc::default(),
             server_addrs: Arc::default(),
             server_fronts: Arc::default(),
+            managers: Arc::default(),
             helper_codes: Arc::default(),
             helper_code: Arc::new(watch::channel(None).0),
             shutdown: Arc::new(watch::channel(false).0),
@@ -371,6 +377,18 @@ impl AppState {
             let mut cur = self.server_fronts.lock().unwrap();
             let changed = cur.as_ref() != Some(&fronts);
             *cur = Some(fronts);
+            changed
+        };
+        if changed {
+            self.notify();
+        }
+    }
+
+    pub(crate) fn set_managers(&self, managers: Option<Managers>) {
+        let changed = {
+            let mut cur = self.managers.lock().unwrap();
+            let changed = *cur != managers;
+            *cur = managers;
             changed
         };
         if changed {
@@ -699,6 +717,9 @@ impl AppState {
             expired,
             server_addrs: self.server_addrs.lock().unwrap().clone(),
             server_fronts: self.server_fronts.lock().unwrap().clone(),
+            manage: (self.managers.lock().unwrap().as_ref())
+                .filter(|(at, ids)| !expired && *at.ip() != me.ip && ids.contains(&node_id))
+                .map(|(at, _)| *at),
         }))
     }
 }
@@ -1221,6 +1242,24 @@ mod tests {
         inbox.push(frame(1));
         assert!(outbox.try_recv().is_some());
         assert!(outbox.held.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn only_devices_that_may_manage_hear_where() {
+        let s = Served::new(Limits::default()).await;
+        let id = s.node.node_id;
+        let told = async || s.state.netmap_for(id).await.unwrap().unwrap().manage;
+        let at = |ip: std::net::Ipv4Addr| std::net::SocketAddrV4::new(ip, 41180);
+        let host = "100.64.0.9".parse().unwrap();
+        assert_eq!(told().await, None);
+        s.state.set_managers(Some((at(host), vec![id + 1])));
+        assert_eq!(told().await, None, "another device may");
+        s.state.set_managers(Some((at(host), vec![id])));
+        assert_eq!(told().await, Some(at(host)));
+        s.state.set_managers(Some((at(s.node.ip), vec![id])));
+        assert_eq!(told().await, None, "it hosts the network itself");
+        s.state.set_managers(None);
+        assert_eq!(told().await, None);
     }
 
     /// A server with one device

@@ -95,6 +95,8 @@ Then, for example:
 ```sh
 retail set --advertise-exit-node                                      # offer this device as the way to the internet
 retail set --exit-node <device>                                       # send internet traffic through another device
+retail send <device> photo.jpg                                        # send files or folders; its user is asked first
+retail files accept                                                   # take what others want to send this device
 retail ssh <device>                                                   # a terminal there, once it has `retail ssh-access on`
 retail server groups set guests --reach nas --files on                # what guests may do
 retail server acl allow --from '*' --to tag:server --ports tcp:443    # access rules, which narrow what groups allow
@@ -102,6 +104,7 @@ retail server helper-device <device>                                  # helper n
 retail server tunnel on                                               # or a Cloudflare tunnel, no other machine
 retail set --advertise-routes 192.168.1.0/24                          # route this LAN (then: retail server routes <device>)
 retail server backup retail-server.retail-backup                      # encrypted backup of the server
+retail server installer Family windows                                # an installer with that invite inside
 retail server web                                                     # open the web admin page
 ```
 

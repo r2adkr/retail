@@ -134,6 +134,7 @@ pub fn router(
         .route("/server/nodes/{id}/groups", post(server_node_groups))
         .route("/server/groups", post(server_group))
         .route("/server/groups/{id}/delete", post(server_delete_group))
+        .route("/server/nodes/{id}/admin", post(server_admin))
         .route("/server/nodes/{id}/routes", post(server_routes))
         .route("/server/nodes/{id}/renew", post(server_renew))
         .route("/server/expiry", post(server_expiry))
@@ -152,6 +153,13 @@ pub fn router(
         .route(
             "/server/invites/{id}/package/{variant}",
             post(server_package),
+        )
+        .route("/server/clients", get(server_clients))
+        .route("/server/clients/{variant}/fetch", post(server_fetch_client))
+        .route(
+            "/server/clients/{variant}/{name}",
+            post(server_supply_client)
+                .layer(axum::extract::DefaultBodyLimit::max(retail_web::MAX_UPLOAD)),
         )
         .route("/helper", get(helper_status))
         // POST so the guard asks for the token: the code carries the helper's secret
@@ -588,15 +596,68 @@ async fn server_named_code(State(b): State<Arc<Backend>>, Path(id): Path<i64>) -
     }
 }
 
+const NO_WEB: &str = "the web admin page is off, which also makes installers";
+
+async fn server_clients(State(b): State<Arc<Backend>>) -> Response {
+    match b.web.get() {
+        Some(web) => Json(web.clients()).into_response(),
+        None => failed(anyhow::anyhow!(NO_WEB)),
+    }
+}
+
+async fn server_fetch_client(
+    State(b): State<Arc<Backend>>,
+    Path(variant): Path<String>,
+) -> Response {
+    let Some(web) = b.web.get() else {
+        return failed(anyhow::anyhow!(NO_WEB));
+    };
+    match web.fetch(&variant).await {
+        Ok(()) => Json(web.clients()).into_response(),
+        Err(e) => failed(anyhow::anyhow!(e)),
+    }
+}
+
+async fn server_supply_client(
+    State(b): State<Arc<Backend>>,
+    Path((variant, name)): Path<(String, String)>,
+    body: axum::body::Body,
+) -> Response {
+    match b.web.get() {
+        Some(web) => web.supply(&variant, &name, body).await,
+        None => failed(anyhow::anyhow!(NO_WEB)),
+    }
+}
+
+/// Whether a device may manage the network from where it is
+async fn server_admin(
+    State(b): State<Arc<Backend>>,
+    Path(id): Path<i64>,
+    Json(req): Json<retail_proto::api::AdminRequest>,
+) -> Response {
+    let s = b.server_status().await;
+    let refused = match s.nodes.iter().find(|n| n.id == id) {
+        _ if !req.allowed => None,
+        None => Some("no such device"),
+        Some(_) if s.own == Some(id) => Some("this device hosts the network and manages it anyway"),
+        Some(_) => None,
+    };
+    if let Some(why) = refused {
+        return failed(anyhow::anyhow!(why));
+    }
+    match b.host.set_web_admin(id, req.allowed) {
+        Ok(()) => Json(b.server_status().await).into_response(),
+        Err(e) => failed(e),
+    }
+}
+
 async fn server_package(
     State(b): State<Arc<Backend>>,
     Path((id, variant)): Path<(i64, String)>,
 ) -> Response {
     match b.web.get() {
         Some(web) => web.package(id, &variant).await,
-        None => failed(anyhow::anyhow!(
-            "the web admin page is off, which also makes installers"
-        )),
+        None => failed(anyhow::anyhow!(NO_WEB)),
     }
 }
 
@@ -822,6 +883,11 @@ async fn server_helper_device(
     State(b): State<Arc<Backend>>,
     Json(req): Json<retail_proto::api::HelperDeviceRequest>,
 ) -> Response {
+    if req.id.is_some() && req.id == b.server_status().await.own {
+        return failed(anyhow::anyhow!(
+            "the device hosting the server cannot be its helper node"
+        ));
+    }
     match b.host.set_helper_device(req.id).await {
         Ok(()) => Json(b.server_status().await).into_response(),
         Err(e) => failed(e),

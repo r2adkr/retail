@@ -10,6 +10,7 @@ pub mod local;
 mod pack;
 #[cfg(not(target_os = "macos"))]
 pub mod pick;
+pub mod receive;
 pub mod send;
 pub mod server;
 pub mod single;

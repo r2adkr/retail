@@ -38,6 +38,12 @@ impl retail_web::Backend for Glue {
     fn stop(&self) -> BoxFut<'_, Result<(), String>> {
         Box::pin(async { self.backend.server_stop().await.map_err(text) })
     }
+    fn wireguard(
+        &self,
+        req: retail_proto::api::WireguardRequest,
+    ) -> BoxFut<'_, Result<retail_proto::api::WireguardResponse, String>> {
+        Box::pin(async move { self.backend.server_wireguard(req).await.map_err(text) })
+    }
     fn set_mesh_cidr(&self, cidr: String) -> BoxFut<'_, Result<(), String>> {
         Box::pin(async move { self.backend.set_mesh_cidr(&cidr).await.map_err(text) })
     }
@@ -72,9 +78,8 @@ impl retail_web::Backend for Glue {
                 .host
                 .delete_node(id, revoke_invite)
                 .await
-                .map_err(text)?;
-            let _ = self.backend.host.set_web_admin(id, false);
-            Ok(())
+                .map(|_| ())
+                .map_err(text)
         })
     }
     fn admins(&self) -> Vec<i64> {
@@ -357,7 +362,8 @@ pub async fn start(backend: Arc<Backend>, state_dir: PathBuf, port: u16) -> Opti
         let mut serving: Option<(Ipv4Addr, tokio::task::JoinHandle<()>)> = None;
         loop {
             let ip = backend.own_mesh_ip().await;
-            let wanted = ip.filter(|_| !backend.host.web_admins().is_empty());
+            let admins = backend.host.web_admins();
+            let wanted = ip.filter(|_| !admins.is_empty());
             if serving.as_ref().map(|(ip, _)| *ip) != wanted {
                 if let Some((_, task)) = serving.take() {
                     task.abort();
@@ -384,6 +390,8 @@ pub async fn start(backend: Arc<Backend>, state_dir: PathBuf, port: u16) -> Opti
                     }
                 }
             }
+            let at = (serving.as_ref()).map(|(ip, _)| std::net::SocketAddrV4::new(*ip, port));
+            backend.host.set_managers(at.map(|at| (at, admins))).await;
             tokio::time::sleep(Duration::from_secs(3)).await;
         }
     });
