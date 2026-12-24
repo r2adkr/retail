@@ -1,6 +1,9 @@
 //! The network hosted on this device: opening it, its invites and devices.
 //! What the tray app's server window does, laid out for a wide window: parts
-//! in a sidebar, lists as tables, forms and codes over the window.
+//! in a sidebar, lists as tables, forms and codes over the window. The groups
+//! of its devices are in server/groups.rs.
+
+mod groups;
 
 use std::time::{Duration, Instant};
 
@@ -11,20 +14,24 @@ use gpui::{
     prelude::FluentBuilder, px, rgb, size,
 };
 use gpui_component::button::{Button, ButtonVariants, Toggle, ToggleGroup, ToggleVariants};
+use gpui_component::checkbox::Checkbox;
 use gpui_component::input::{Input, InputEvent, InputState};
-use gpui_component::menu::{DropdownMenu, PopupMenuItem};
+use gpui_component::menu::{DropdownMenu, PopupMenu, PopupMenuItem};
 use gpui_component::scroll::ScrollableElement;
 use gpui_component::switch::Switch;
 use gpui_component::theme::ActiveTheme;
 use gpui_component::{Disableable, Icon, IconName, Sizable};
+use retail_client::groups::{Whose, device};
 use retail_client::i18n::{tr, trf};
 use retail_client::local;
 use retail_client::server;
 use retail_client::words::Tone;
 use retail_proto::api::{
-    InviteRequest, InviteResponse, ServerInvite, ServerNode, ServerStartRequest, ServerStatus,
-    TunnelRequest, WireguardReach, WireguardRequest, WireguardResponse,
+    InviteRequest, InviteResponse, RemoveInvitedRequest, ServerInvite, ServerNode,
+    ServerStartRequest, ServerStatus, StatusResponse, TunnelRequest, WireguardReach,
+    WireguardRequest, WireguardResponse,
 };
+use retail_proto::group::Group;
 
 use crate::sends::{Installer, Sends};
 use crate::view::{Colors, api, dot, side_button};
@@ -43,6 +50,7 @@ pub struct Back;
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Part {
     Devices,
+    Groups,
     Invites,
     Connection,
 }
@@ -56,6 +64,7 @@ enum Step {
     NewCode(i64),
     /// New settings for a phone, which void its old ones
     NewPhone(i64),
+    DeleteGroup(i64),
 }
 
 /// A code on screen
@@ -66,6 +75,8 @@ struct Shown {
     expires_at: Option<i64>,
     /// Settings for a phone's WireGuard app instead of an invite
     phone: Option<WireguardReach>,
+    /// Groups of whoever joins with it
+    groups: Vec<i64>,
 }
 
 /// The form for a new invite
@@ -76,11 +87,26 @@ struct Draft {
     ttl: Option<u64>,
 }
 
+/// The devices of an invite, to be removed together with it
+struct Clearing {
+    invite: ServerInvite,
+    /// Devices that stay
+    keep: Vec<i64>,
+}
+
+/// The group in the editor, a new one with id 0
+struct Editing {
+    /// As it was when the editor was opened
+    opened: Group,
+    group: Group,
+}
+
 pub struct Server {
     /// `None` until retaild has answered once
     status: Option<Result<ServerStatus, String>>,
-    /// The network this device is in, if it is not the one hosted here
-    pub other: Option<String>,
+    /// What this device is connected to, which may be another network than the
+    /// one hosted here
+    pub used: Option<StatusResponse>,
     /// A change was sent and has not been answered
     busy: bool,
     armed: Option<(Step, Instant)>,
@@ -91,6 +117,15 @@ pub struct Server {
     adding_phone: bool,
     phone: Entity<InputState>,
     shown: Option<Shown>,
+    clearing: Option<Clearing>,
+    /// Groups ticked in the form that is open. None are at first: whom a code
+    /// lets in is always the user's choice.
+    chosen: Vec<i64>,
+    /// The form for the groups of a device or an invite, and those it had when
+    /// the form was opened
+    regrouping: Option<(Whose, Vec<i64>)>,
+    editing: Option<Editing>,
+    group_name: Entity<InputState>,
     /// Goes up when the page is left: a code that arrives later is not shown
     visit: usize,
     _subscriptions: Vec<Subscription>,
@@ -103,7 +138,14 @@ impl Server {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let name = cx.new(|cx| InputState::new(window, cx).placeholder(tr("e.g. Family")));
         let phone = cx.new(|cx| InputState::new(window, cx).placeholder(tr("e.g. my-iphone")));
+        let group_name =
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr("e.g. Game friends")));
         let subscriptions = vec![
+            cx.subscribe(&group_name, |this, _, e: &InputEvent, cx| match e {
+                InputEvent::Change => cx.notify(),
+                InputEvent::PressEnter { .. } => this.save_group(cx),
+                _ => {}
+            }),
             cx.subscribe(&phone, |this, _, e: &InputEvent, cx| match e {
                 InputEvent::Change => cx.notify(),
                 InputEvent::PressEnter { .. } => this.add_phone(cx),
@@ -123,7 +165,7 @@ impl Server {
         ];
         Server {
             status: None,
-            other: None,
+            used: None,
             busy: false,
             armed: None,
             part: Part::Devices,
@@ -132,6 +174,11 @@ impl Server {
             adding_phone: false,
             phone,
             shown: None,
+            clearing: None,
+            chosen: Vec::new(),
+            regrouping: None,
+            editing: None,
+            group_name,
             visit: 0,
             _subscriptions: subscriptions,
         }
@@ -145,15 +192,16 @@ impl Server {
         self.phone.update(cx, |i, cx| {
             i.set_placeholder(tr("e.g. my-iphone"), window, cx);
         });
+        self.group_name.update(cx, |i, cx| {
+            i.set_placeholder(tr("e.g. Game friends"), window, cx);
+        });
         cx.notify();
     }
 
     /// Codes do not stay behind when the page is left
     pub fn leave(&mut self) {
         self.part = Part::Devices;
-        self.shown = None;
-        self.draft = None;
-        self.adding_phone = false;
+        self.clear_over();
         self.armed = None;
         self.visit += 1;
     }
@@ -178,10 +226,12 @@ impl Server {
 
     /// After a new status
     fn settle(&mut self, cx: &mut Context<Self>) {
-        if !matches!(&self.status, Some(Ok(s)) if s.running) {
-            self.shown = None;
-            self.draft = None;
-            self.adding_phone = false;
+        match &mut self.status {
+            Some(Ok(s)) if s.running => {
+                groups::fill_in(s);
+                self.forget_gone(cx);
+            }
+            _ => self.clear_over(),
         }
         cx.notify();
     }
@@ -195,16 +245,26 @@ impl Server {
         cx: &mut Context<Self>,
         then: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
     ) {
+        let body = serde_json::to_string(&body).unwrap_or_default();
+        let request = move || local::call::<T>(api(), "POST", &path, Some(&body), WAIT);
+        self.ask_with(request, cx, then);
+    }
+
+    /// The same for what may take several requests, which `work` waits for
+    fn ask_with<T: Send + 'static>(
+        &mut self,
+        work: impl FnOnce() -> Result<T, String> + Send + 'static,
+        cx: &mut Context<Self>,
+        then: impl FnOnce(&mut Self, T, &mut Context<Self>) + 'static,
+    ) {
         if self.busy {
             return;
         }
         self.busy = true;
         cx.notify();
-        let body = serde_json::to_string(&body).unwrap_or_default();
         cx.spawn(async move |this, cx| {
-            let answer = cx
-                .background_executor()
-                .spawn(async move { local::call::<T>(api(), "POST", &path, Some(&body), WAIT) })
+            let answer = (cx.background_executor())
+                .spawn(async move { work() })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.busy = false;
@@ -258,9 +318,15 @@ impl Server {
                 self.ask(path, empty, cx, |_, _: serde_json::Value, _| {});
             }
             Step::NewCode(id) => {
-                let Some(name) = self.invite_name(id) else {
+                let Some(i) = self.find_invite(id).cloned() else {
                     return;
                 };
+                // Its only group was deleted once it had expired: a new code
+                // needs one again
+                if i.groups.is_empty() {
+                    return self.open_regroup(Whose::Invite(id), cx);
+                }
+                let Some(name) = i.name else { return };
                 let title = trf("Invite '{name}'", &[("name", &name)]);
                 let req = InviteRequest {
                     name: Some(name),
@@ -269,7 +335,7 @@ impl Server {
                 let said = tr(
                     "New code made. The old code and the installers that contain it no longer work.",
                 );
-                self.invite(req, title, Some(said), cx);
+                self.invite(req, i.groups, title, Some(said), cx);
             }
             Step::NewPhone(id) => {
                 let req = WireguardRequest {
@@ -277,7 +343,15 @@ impl Server {
                     ..Default::default()
                 };
                 let said = tr("New QR made. The phone's old settings no longer work.");
-                self.phone_settings(req, Some(said), cx);
+                let phone = match &self.status {
+                    Some(Ok(s)) => s.nodes.iter().find(|n| n.id == id),
+                    _ => None,
+                };
+                let groups = phone.map(|n| n.groups.clone()).unwrap_or_default();
+                self.phone_settings(req, groups, Some(said), cx);
+            }
+            Step::DeleteGroup(id) => {
+                self.change(format!("/server/groups/{id}/delete"), empty, cx);
             }
         }
     }
@@ -298,12 +372,19 @@ impl Server {
             .then_some(name)
     }
 
-    /// Adds the phone in the form
+    /// Adds the phone in the form, once its groups are chosen
     fn add_phone(&mut self, cx: &mut Context<Self>) {
         if self.adding_phone
+            && !self.chosen.is_empty()
             && let Some(name) = self.phone_name(cx)
         {
-            self.phone_settings(WireguardRequest { name, id: None }, None, cx);
+            let groups = self.chosen.clone();
+            let req = WireguardRequest {
+                name,
+                groups: groups.clone(),
+                ..Default::default()
+            };
+            self.phone_settings(req, groups, None, cx);
         }
     }
 
@@ -312,6 +393,7 @@ impl Server {
     fn phone_settings(
         &mut self,
         req: WireguardRequest,
+        groups: Vec<i64>,
         said: Option<&'static str>,
         cx: &mut Context<Self>,
     ) {
@@ -322,13 +404,12 @@ impl Server {
             cx,
             move |this, r: WireguardResponse, cx| {
                 if this.visit == visit {
-                    this.adding_phone = false;
-                    this.draft = None;
-                    this.shown = Some(Shown {
+                    this.show(Shown {
                         title: r.name,
                         code: r.config,
                         expires_at: None,
                         phone: Some(r.reach),
+                        groups,
                     });
                 }
                 if let Some(text) = said {
@@ -338,17 +419,18 @@ impl Server {
         );
     }
 
-    fn invite_name(&self, id: i64) -> Option<String> {
+    fn find_invite(&self, id: i64) -> Option<&ServerInvite> {
         let Some(Ok(s)) = &self.status else {
             return None;
         };
-        s.invites.iter().find(|i| i.id == id)?.name.clone()
+        s.invites.iter().find(|i| i.id == id)
     }
 
-    /// Makes a code and shows it
+    /// Makes a code for devices that go in `groups` and shows it
     fn invite(
         &mut self,
         req: InviteRequest,
+        groups: Vec<i64>,
         title: String,
         said: Option<&'static str>,
         cx: &mut Context<Self>,
@@ -360,12 +442,12 @@ impl Server {
             cx,
             move |this, r: InviteResponse, cx| {
                 if this.visit == visit {
-                    this.draft = None;
-                    this.shown = Some(Shown {
+                    this.show(Shown {
                         title,
                         code: r.code,
                         expires_at: one_time.then_some(r.expires_at),
                         phone: None,
+                        groups,
                     });
                 }
                 if let Some(text) = said {
@@ -392,17 +474,28 @@ impl Server {
         self.name.read(cx).value().trim().to_string()
     }
 
+    /// The form says all an invite needs: groups always, and a name if it is
+    /// for several devices
+    fn draft_ready(&self, d: &Draft, cx: &Context<Self>) -> bool {
+        !self.chosen.is_empty() && (!d.multi || !self.draft_name(cx).is_empty())
+    }
+
     /// Makes the invite in the form
     fn create(&mut self, cx: &mut Context<Self>) {
         let Some(d) = &self.draft else { return };
-        if !d.multi {
-            let title = tr("One-time invite").into();
-            return self.invite(InviteRequest::default(), title, None, cx);
-        }
-        let name = self.draft_name(cx);
-        if name.is_empty() {
+        if !self.draft_ready(d, cx) {
             return;
         }
+        let groups = self.chosen.clone();
+        if !d.multi {
+            let title = tr("One-time invite").into();
+            let req = InviteRequest {
+                groups: groups.clone(),
+                ..Default::default()
+            };
+            return self.invite(req, groups, title, None, cx);
+        }
+        let name = self.draft_name(cx);
         let exists = matches!(&self.status, Some(Ok(s))
             if s.invites.iter().any(|i| i.name.as_deref() == Some(name.as_str())));
         let said = exists.then(|| {
@@ -414,9 +507,10 @@ impl Server {
         let req = InviteRequest {
             name: Some(name),
             ttl_hours: d.ttl,
+            groups: groups.clone(),
             ..Default::default()
         };
-        self.invite(req, title, said, cx);
+        self.invite(req, groups, title, said, cx);
     }
 
     /// The code of a named invite, on screen or to the clipboard
@@ -431,14 +525,46 @@ impl Server {
             if copy {
                 return this.copy_code(r.code, cx);
             }
-            let name = this.invite_name(id).unwrap_or_default();
-            this.draft = None;
-            this.shown = Some(Shown {
+            let (name, groups) = (this.find_invite(id))
+                .map(|i| (i.name.clone().unwrap_or_default(), i.groups.clone()))
+                .unwrap_or_default();
+            this.show(Shown {
                 title: trf("Invite '{name}'", &[("name", &name)]),
                 code: r.code,
                 expires_at: None,
                 phone: None,
+                groups,
             });
+        });
+    }
+
+    /// Lists the devices that joined with an invite, all to be removed
+    fn open_clearing(&mut self, id: i64, cx: &mut Context<Self>) {
+        self.close_over(cx);
+        if let Some(Ok(s)) = &self.status {
+            let invite = s.invites.iter().find(|i| i.id == id).cloned();
+            self.clearing = invite.map(|invite| Clearing {
+                invite,
+                keep: Vec::new(),
+            });
+        }
+    }
+
+    /// Expires the invite and removes the devices still ticked
+    fn clear(&mut self, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let Some(d) = self.clearing.take() else {
+            return;
+        };
+        let path = format!("/server/invites/{}/remove", d.invite.id);
+        let req = RemoveInvitedRequest { keep: d.keep };
+        self.ask(path, req, cx, |this, s: ServerStatus, cx| {
+            this.status = Some(Ok(s));
+            this.settle(cx);
+            let said = tr("Invite expired and its devices removed");
+            cx.emit(Said(said.into(), false));
         });
     }
 
@@ -460,22 +586,43 @@ impl Server {
         .detach();
     }
 
+    /// Puts a code on screen in place of whatever is open: a phone's settings
+    /// cannot be shown again
+    fn show(&mut self, code: Shown) {
+        self.clear_over();
+        self.shown = Some(code);
+    }
+
     /// Closes the form or the code over the window
     fn close_over(&mut self, cx: &mut Context<Self>) {
+        self.clear_over();
+        cx.notify();
+    }
+
+    fn clear_over(&mut self) {
         self.draft = None;
         self.adding_phone = false;
         self.shown = None;
-        cx.notify();
+        self.clearing = None;
+        self.chosen.clear();
+        self.regrouping = None;
+        self.editing = None;
     }
 
     // --- Drawing ---
 
-    /// The form for a new invite or a code, over the whole window
+    /// The form that is open or a code, over the whole window
     pub fn over(&self, c: Colors, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let Some(Ok(s)) = &self.status else {
+            return None;
+        };
         let content = match (&self.draft, &self.shown) {
-            (Some(d), _) => self.form(d, c, cx),
-            (None, _) if self.adding_phone => self.phone_form(c, cx),
-            (None, Some(s)) => self.on_screen(s, c, cx),
+            _ if self.clearing.is_some() => self.clearing_form(c, cx)?,
+            _ if self.regrouping.is_some() => self.regroup_form(s, c, cx)?,
+            _ if self.editing.is_some() => self.group_form(s, c, cx)?,
+            (Some(d), _) => self.form(s, d, c, cx),
+            (None, _) if self.adding_phone => self.phone_form(s, c, cx),
+            (None, Some(code)) => self.on_screen(s, code, c, cx),
             (None, None) => return None,
         };
         let veil = gpui::Hsla::from(rgb(0x000000)).opacity(0.45);
@@ -484,6 +631,7 @@ impl Server {
                 .id("over")
                 .absolute()
                 .inset_0()
+                .p_3()
                 .occlude()
                 .bg(veil)
                 .flex()
@@ -495,23 +643,41 @@ impl Server {
                         .id("over-card")
                         // A click beside it closes, one in it does not
                         .on_click(|_, _, cx| cx.stop_propagation())
-                        .p_6()
+                        .max_h_full()
+                        .flex()
+                        .flex_col()
                         .rounded(px(14.))
                         .shadow_lg()
                         .bg(c.bg)
                         .border_1()
                         .border_color(c.border)
-                        .child(content),
+                        // More than a low window has room for
+                        .child(div().p_6().child(content).overflow_y_scrollbar()),
                 )
                 .into_any_element(),
         )
     }
 
-    fn form(&self, d: &Draft, c: Colors, cx: &mut Context<Self>) -> AnyElement {
-        let ready = !self.busy && (!d.multi || !self.draft_name(cx).is_empty());
+    /// The buttons at the end of a form: one that closes it, and `done`
+    fn buttons(&self, done: Button, cx: &mut Context<Self>) -> gpui::Div {
+        div()
+            .flex()
+            .justify_end()
+            .gap_2()
+            .child(
+                Button::new("cancel")
+                    .outline()
+                    .label(tr("Cancel"))
+                    .on_click(cx.listener(|this, _, _, cx| this.close_over(cx))),
+            )
+            .child(done)
+    }
+
+    fn form(&self, s: &ServerStatus, d: &Draft, c: Colors, cx: &mut Context<Self>) -> AnyElement {
+        let ready = !self.busy && self.draft_ready(d, cx);
         let label = |text| div().text_sm().text_color(c.dim).child(text);
         div()
-            .w(px(400.))
+            .w(px(440.))
             .flex()
             .flex_col()
             .gap_4()
@@ -521,6 +687,7 @@ impl Server {
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(tr("New invite")),
             )
+            .child(self.choice(s, tr("Devices that join go in"), c, cx))
             .child(choices(
                 "kind",
                 &[
@@ -571,35 +738,104 @@ impl Server {
                 card.child(label(tr("One device can join once within 24 hours.")))
             })
             .child(
-                div()
-                    .flex()
-                    .justify_end()
-                    .gap_2()
-                    .child(
-                        Button::new("cancel")
-                            .outline()
-                            .label(tr("Cancel"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.draft = None;
-                                cx.notify();
-                            })),
-                    )
-                    .child(
-                        Button::new("create")
-                            .primary()
-                            .label(tr("Create"))
-                            .disabled(!ready)
-                            .on_click(cx.listener(|this, _, _, cx| this.create(cx))),
-                    ),
+                self.buttons(
+                    Button::new("create")
+                        .debug_selector(|| "create".into())
+                        .primary()
+                        .label(tr("Create"))
+                        .disabled(!ready)
+                        .on_click(cx.listener(|this, _, _, cx| this.create(cx))),
+                    cx,
+                ),
             )
             .into_any_element()
     }
 
-    fn phone_form(&self, c: Colors, cx: &mut Context<Self>) -> AnyElement {
-        let ready = !self.busy && self.phone_name(cx).is_some();
+    fn clearing_form(&self, c: Colors, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let d = self.clearing.as_ref()?;
+        let Some(Ok(s)) = &self.status else {
+            return None;
+        };
+        let mut count = 0;
+        let rows: Vec<_> = server::joined(s, d.invite.id)
+            .map(|n| {
+                // retaild keeps the hosting device in any case
+                let (id, own, name) = (n.id, s.own == Some(n.id), device(s, n));
+                let goes = !own && !d.keep.contains(&id);
+                count += usize::from(goes);
+                let state = if own {
+                    tr("This device").to_string()
+                } else if n.online {
+                    tr("Connected").to_string()
+                } else {
+                    server::last_seen(n.last_seen)
+                };
+                row(c)
+                    .child(
+                        div().debug_selector(move || format!("clear-{id}")).child(
+                            Checkbox::new(SharedString::from(format!("clear-{id}")))
+                                .checked(goes)
+                                .disabled(own)
+                                .accessibility_label(name.clone())
+                                .on_change(cx.listener(move |this, goes: &bool, _, cx| {
+                                    if let Some(d) = &mut this.clearing {
+                                        d.keep.retain(|k| *k != id);
+                                        if !*goes {
+                                            d.keep.push(id);
+                                        }
+                                    }
+                                    cx.notify();
+                                })),
+                        ),
+                    )
+                    .child(two_lines(name, format!("{} · {state}", n.ip), c))
+                    .into_any_element()
+            })
+            .collect();
+        let name = match &d.invite.name {
+            Some(n) => n.clone(),
+            None => format!("#{}", d.invite.id),
+        };
+        let form = div()
+            .w(px(440.))
+            .flex()
+            .flex_col()
+            .gap_4()
+            .child(
+                div()
+                    .text_lg()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(trf("Remove the devices of '{name}'", &[("name", &name)])),
+            )
+            .child(div().text_sm().text_color(c.dim).child(tr(
+                "The invite expires and the devices ticked here are disconnected. They need a new invite to come back.",
+            )))
+            .child(
+                div()
+                    .id("clear-list")
+                    .max_h(px(260.))
+                    .overflow_y_scroll()
+                    .child(table([], rows, c)),
+            )
+            .child(
+                self.buttons(
+                    Button::new("clear")
+                        .debug_selector(|| "clear".into())
+                        .danger()
+                        .label(trf("Expire and remove {n}", &[("n", &count)]))
+                        .disabled(self.busy || count == 0)
+                        .on_click(cx.listener(|this, _, _, cx| this.clear(cx))),
+                    cx,
+                ),
+            );
+        Some(form.into_any_element())
+    }
+
+    fn phone_form(&self, s: &ServerStatus, c: Colors, cx: &mut Context<Self>) -> AnyElement {
+        let ready = !self.busy && !self.chosen.is_empty() && self.phone_name(cx).is_some();
         let label = |text| div().text_sm().text_color(c.dim).child(text);
         div()
-            .w(px(400.))
+            .w(px(440.))
             .flex()
             .flex_col()
             .gap_4()
@@ -612,6 +848,7 @@ impl Server {
             .child(label(tr(
                 "iPhone and Android phones join with the free WireGuard app, through this device. They connect while it is on.",
             )))
+            .child(self.choice(s, tr("Groups"), c, cx))
             .child(
                 div()
                     .flex()
@@ -621,29 +858,27 @@ impl Server {
                     .child(Input::new(&self.phone)),
             )
             .child(
-                div()
-                    .flex()
-                    .justify_end()
-                    .gap_2()
-                    .child(
-                        Button::new("cancel")
-                            .outline()
-                            .label(tr("Cancel"))
-                            .on_click(cx.listener(|this, _, _, cx| this.close_over(cx))),
-                    )
-                    .child(
-                        Button::new("add-phone")
-                            .primary()
-                            .label(tr("Create"))
-                            .disabled(!ready)
-                            .on_click(cx.listener(|this, _, _, cx| this.add_phone(cx))),
-                    ),
+                self.buttons(
+                    Button::new("add-phone")
+                        .debug_selector(|| "add-phone".into())
+                        .primary()
+                        .label(tr("Create"))
+                        .disabled(!ready)
+                        .on_click(cx.listener(|this, _, _, cx| this.add_phone(cx))),
+                    cx,
+                ),
             )
             .into_any_element()
     }
 
     /// A code with its QR code
-    fn on_screen(&self, s: &Shown, c: Colors, cx: &mut Context<Self>) -> AnyElement {
+    fn on_screen(
+        &self,
+        status: &ServerStatus,
+        s: &Shown,
+        c: Colors,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let code = s.code.clone();
         let phone = s.phone.is_some();
         let hint = if phone {
@@ -679,6 +914,7 @@ impl Server {
                     .flex_col()
                     .gap_2()
                     .child(hint)
+                    .children(groups::joined_as(status, &s.groups, phone))
                     .children(s.expires_at.map(server::one_time_left))
                     .when(phone, |d| d.child(once)),
             )
@@ -735,10 +971,11 @@ impl Server {
 
     /// No server runs here: what one is for, and the button to open it
     fn idle(&self, s: &ServerStatus, c: Colors, cx: &mut Context<Self>) -> AnyElement {
-        let moves = self.other.as_ref().map(|other| {
+        let other = (self.used.as_ref()).and_then(|used| server::other_network(used, s));
+        let moves = other.map(|other| {
             trf(
                 "This device is connected to {other}. Opening a server moves it to the new network; {other} stays in the server list in Settings.",
-                &[("other", other)],
+                &[("other", &other)],
             )
         });
         self.alone(c, cx)
@@ -809,6 +1046,7 @@ impl Server {
     fn running(&self, s: &ServerStatus, c: Colors, cx: &mut Context<Self>) -> AnyElement {
         let content = match self.part {
             Part::Devices => self.devices(s, c, cx),
+            Part::Groups => self.groups(s, c, cx),
             Part::Invites => self.invites(s, c, cx),
             Part::Connection => self.connection(s, c, cx),
         };
@@ -831,6 +1069,7 @@ impl Server {
     fn sidebar(&self, s: &ServerStatus, c: Colors, cx: &mut Context<Self>) -> impl IntoElement {
         let parts = [
             (Part::Devices, IconName::HardDrive, s.nodes.len()),
+            (Part::Groups, IconName::LayoutDashboard, s.groups.len()),
             (
                 Part::Invites,
                 IconName::CircleUser,
@@ -841,6 +1080,7 @@ impl Server {
         let rows = parts.map(|(part, icon, count)| {
             let label = match part {
                 Part::Devices => tr("Devices"),
+                Part::Groups => tr("Groups"),
                 Part::Invites => tr("Invites"),
                 Part::Connection => tr("Connection"),
             };
@@ -903,7 +1143,9 @@ impl Server {
             "{online} of {total} connected",
             &[("online", &online), ("total", &s.nodes.len())],
         );
-        let rows: Vec<_> = s.nodes.iter().map(|n| self.node_row(n, c, cx)).collect();
+        let rows: Vec<_> = (s.nodes.iter())
+            .map(|n| self.node_row(s, n, c, cx))
+            .collect();
         div()
             .flex()
             .flex_col()
@@ -927,16 +1169,45 @@ impl Server {
             } else {
                 let names = [
                     (tr("Name"), None),
+                    (tr("Groups"), None),
                     (tr("Address"), Some(ADDRESS)),
                     (tr("Status"), Some(STATUS)),
-                    ("", Some(ACTION)),
+                    ("", Some(MENU)),
                 ];
                 table(names, rows, c)
             })
+            .children(
+                server::removal_note(s)
+                    .map(|note| div().px_1().text_xs().text_color(c.dim).child(note)),
+            )
             .into_any_element()
     }
 
-    fn node_row(&self, n: &ServerNode, c: Colors, cx: &mut Context<Self>) -> AnyElement {
+    /// What can be done with a row, as the last thing in it
+    fn more(
+        &self,
+        id: String,
+        name: String,
+        items: impl Fn(PopupMenu) -> PopupMenu + 'static,
+    ) -> impl IntoElement {
+        let selector = id.clone();
+        Button::new(SharedString::from(id))
+            .debug_selector(move || selector.clone())
+            .ghost()
+            .small()
+            .icon(IconName::Ellipsis)
+            .accessibility_label(name)
+            .disabled(self.busy)
+            .dropdown_menu_with_anchor(gpui::Anchor::TopRight, move |menu, _, _| items(menu))
+    }
+
+    fn node_row(
+        &self,
+        s: &ServerStatus,
+        n: &ServerNode,
+        c: Colors,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let os = match n.os.as_str() {
             "macos" => "macOS",
             "windows" => "Windows",
@@ -949,66 +1220,73 @@ impl Server {
         } else {
             os.to_string()
         };
-        let seen = if n.online {
+        let own = s.own == Some(n.id);
+        let seen = if own {
+            tr("This device").to_string()
+        } else if n.online {
             tr("Connected").to_string()
         } else {
             server::last_seen(n.last_seen)
         };
-        let id = n.id;
+        let (id, phone, name) = (n.id, n.wireguard, device(s, n));
         let armed = [Step::Remove(id), Step::NewPhone(id)]
             .into_iter()
             .find(|s| self.is_armed(*s));
-        let remove = self
-            .danger(format!("remove-{id}"), tr("Remove"), Step::Remove(id), cx)
-            .debug_selector(move || format!("remove-{id}"))
-            .small();
+        let this = cx.entity();
+        let menu = self.more(format!("node-{id}"), name.clone(), move |menu| {
+            let menu = menu.item(item(&this, tr("Change groups…"), move |s, _, cx| {
+                s.open_regroup(Whose::Node(id), cx)
+            }));
+            let menu = if phone {
+                menu.item(item(&this, tr("New QR"), move |s, _, cx| {
+                    s.step(Step::NewPhone(id), cx)
+                }))
+            } else {
+                menu
+            };
+            // Without this device there is no network
+            if own {
+                return menu;
+            }
+            menu.separator()
+                .item(item(&this, tr("Remove"), move |s, _, cx| {
+                    s.step(Step::Remove(id), cx)
+                }))
+        });
         row(c)
-            .child(two_lines(n.hostname.clone(), kind, c))
-            .when(n.wireguard && armed.is_none(), |d| {
-                d.child(
-                    self.danger(format!("phone-{id}"), tr("New QR"), Step::NewPhone(id), cx)
-                        .debug_selector(move || format!("phone-{id}"))
+            .child(two_lines(name, kind, c))
+            // The words of the second click take the place of the rest
+            .map(|d| match armed {
+                Some(step) => d.child(
+                    self.danger("again", "", step, cx)
+                        .debug_selector(move || format!("again-{id}"))
                         .small(),
-                )
-            })
-            .child(cell(ADDRESS).child(n.ip.to_string()))
-            // The longer words of the second click take the state's place
-            .when(armed.is_none(), |d| {
-                d.child(
-                    cell(STATUS)
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(dot(if n.online { c.accent } else { c.gray }))
-                        .child(div().min_w_0().truncate().text_color(c.dim).child(seen)),
-                )
-                .child(
-                    cell(ACTION)
-                        .flex()
-                        .justify_end()
-                        .child(remove.ghost().text_color(c.red)),
-                )
-            })
-            .when_some(armed, |d, step| {
-                let name = match step {
-                    Step::NewPhone(_) => format!("phone-{id}"),
-                    _ => format!("remove-{id}"),
-                };
-                let selector = name.clone();
-                d.child(
-                    cell(STATUS + ACTION + GAP).flex().justify_end().child(
-                        self.danger(name, "", step, cx)
-                            .debug_selector(move || selector.clone())
-                            .small(),
+                ),
+                None => d
+                    .child(groups::names_cell(s, &n.groups, c))
+                    .child(cell(ADDRESS).child(n.ip.to_string()))
+                    .child(
+                        cell(STATUS)
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(dot(if n.online { c.accent } else { c.gray }))
+                            .child(div().min_w_0().truncate().text_color(c.dim).child(seen)),
                     ),
-                )
             })
+            .child(menu)
             .into_any_element()
     }
 
     fn invites(&self, s: &ServerStatus, c: Colors, cx: &mut Context<Self>) -> AnyElement {
         let list = server::invites(s);
-        let rows: Vec<_> = list.iter().map(|i| self.invite_row(i, c, cx)).collect();
+        let rows: Vec<_> = list
+            .iter()
+            .map(|i| {
+                let joined = server::joined(s, i.id).next().is_some();
+                self.invite_row(s, i, joined, c, cx)
+            })
+            .collect();
         div()
             .flex()
             .flex_col()
@@ -1018,37 +1296,44 @@ impl Server {
             .child(if rows.is_empty() {
                 empty(tr("No invites yet. Create one to add devices."), c)
             } else {
-                table([], rows, c)
+                let names = [
+                    (tr("Name"), None),
+                    (tr("Devices that join go in"), None),
+                    ("", Some(CODE)),
+                    ("", Some(MENU)),
+                ];
+                table(names, rows, c)
             })
             .into_any_element()
     }
 
-    fn invite_row(&self, i: &ServerInvite, c: Colors, cx: &mut Context<Self>) -> AnyElement {
+    fn invite_row(
+        &self,
+        s: &ServerStatus,
+        i: &ServerInvite,
+        joined: bool,
+        c: Colors,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let (id, named) = (i.id, i.name.is_some());
         let armed = [Step::Revoke(id), Step::NewCode(id)]
             .into_iter()
             .find(|s| self.is_armed(*s));
         let this = cx.entity();
-        let menu = Button::new(SharedString::from(format!("invite-{id}")))
-            .debug_selector(|| format!("invite-{id}"))
-            .ghost()
-            .small()
-            .icon(IconName::Ellipsis)
-            .accessibility_label(server::invite_title(i))
-            .disabled(self.busy)
-            .dropdown_menu_with_anchor(gpui::Anchor::TopRight, move |menu, _, _| {
-                let item = |label: String, run: fn(&mut Server, i64, &mut Context<Server>)| {
-                    let this = this.clone();
-                    PopupMenuItem::new(label)
-                        .on_click(move |_, _, cx| this.update(cx, |this, cx| run(this, id, cx)))
-                };
-                let mut menu = menu;
+        let menu = self.more(
+            format!("invite-{id}"),
+            server::invite_title(i),
+            move |menu| {
+                let mut menu = menu.item(item(&this, tr("Change groups…"), move |s, _, cx| {
+                    s.open_regroup(Whose::Invite(id), cx)
+                }));
                 if named {
                     menu = menu
-                        .item(item(tr("Copy code").into(), |s, id, cx| {
+                        .separator()
+                        .item(item(&this, tr("Copy code"), move |s, _, cx| {
                             s.code(id, true, cx)
                         }))
-                        .item(item(tr("New code").into(), |s, id, cx| {
+                        .item(item(&this, tr("New code"), move |s, _, cx| {
                             s.step(Step::NewCode(id), cx)
                         }))
                         .separator();
@@ -1058,12 +1343,20 @@ impl Server {
                             Sends::global(cx).update(cx, |s, cx| s.save(id, variant, cx));
                         }));
                     }
-                    menu = menu.separator();
                 }
-                menu.item(item(tr("Expire").into(), |s, id, cx| {
-                    s.step(Step::Revoke(id), cx)
-                }))
-            });
+                menu = menu
+                    .separator()
+                    .item(item(&this, tr("Expire"), move |s, _, cx| {
+                        s.step(Step::Revoke(id), cx)
+                    }));
+                if joined {
+                    menu = menu.item(item(&this, tr("Remove its devices…"), move |s, _, cx| {
+                        s.open_clearing(id, cx)
+                    }));
+                }
+                menu
+            },
+        );
         row(c)
             .child(two_lines(
                 server::invite_title(i),
@@ -1072,19 +1365,21 @@ impl Server {
             ))
             .map(|d| match armed {
                 Some(step) => d.child(self.danger("again", "", step, cx).small()),
-                None => d.when(named, |d| {
-                    d.child(
-                        Button::new(SharedString::from(format!("show-{id}")))
-                            .debug_selector(move || format!("show-{id}"))
-                            .outline()
-                            .small()
-                            .label(tr("Show code and QR"))
-                            .disabled(self.busy)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.code(id, false, cx);
-                            })),
-                    )
-                }),
+                None => d.child(groups::names_cell(s, &i.groups, c)).child(
+                    cell(CODE).flex().justify_end().when(named, |d| {
+                        d.child(
+                            Button::new(SharedString::from(format!("show-{id}")))
+                                .debug_selector(move || format!("show-{id}"))
+                                .outline()
+                                .small()
+                                .label(tr("Show code and QR"))
+                                .disabled(self.busy)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.code(id, false, cx);
+                                })),
+                        )
+                    }),
+                ),
             })
             .child(menu)
             .into_any_element()
@@ -1176,6 +1471,7 @@ impl Server {
                 Step::Revoke(_) => tr("Click again to expire"),
                 Step::NewCode(_) => tr("Click again to replace the code"),
                 Step::NewPhone(_) => tr("Click again to replace the QR"),
+                Step::DeleteGroup(_) => tr("Click again to delete"),
             })
         } else {
             button.outline().label(label)
@@ -1204,7 +1500,9 @@ impl Render for Server {
 /// Widths of the columns beside the first, which takes the rest
 const ADDRESS: f32 = 112.;
 const STATUS: f32 = 124.;
-const ACTION: f32 = 64.;
+/// For "Show code and QR"
+const CODE: f32 = 140.;
+const MENU: f32 = 24.;
 pub const LABEL: f32 = 120.;
 const GAP: f32 = 12.;
 
@@ -1237,7 +1535,7 @@ pub fn table<const N: usize>(
             .text_color(c.dim)
             .children(names.map(|(name, width)| match width {
                 Some(w) => cell(w).child(name),
-                None => div().flex_1().child(name),
+                None => div().flex_1().min_w_0().child(name),
             }))
             .into_any_element()
     });
@@ -1303,6 +1601,17 @@ pub fn notice(text: String, color: gpui::Hsla) -> gpui::Div {
         .bg(color.opacity(0.12))
         .text_sm()
         .child(text)
+}
+
+/// An entry of a row's menu
+fn item(
+    page: &Entity<Server>,
+    label: &'static str,
+    run: impl Fn(&mut Server, &mut Window, &mut Context<Server>) + 'static,
+) -> PopupMenuItem {
+    let page = page.clone();
+    PopupMenuItem::new(label)
+        .on_click(move |_, window, cx| page.update(cx, |page, cx| run(page, window, cx)))
 }
 
 /// One of a few; a click on the chosen one keeps it
@@ -1405,13 +1714,32 @@ impl Server {
         self.settle(cx);
     }
 
+    pub fn show_clearing(&mut self, id: i64, cx: &mut Context<Self>) {
+        self.open_clearing(id, cx);
+    }
+
+    /// The devices that would stay
+    pub fn kept(&self) -> Option<Vec<i64>> {
+        self.clearing.as_ref().map(|d| d.keep.clone())
+    }
+
+    /// The groups ticked in the open form
+    pub fn ticked(&self) -> Vec<i64> {
+        self.chosen.clone()
+    }
+
+    /// The group in the editor
+    pub fn edited_group(&self) -> Option<Group> {
+        self.editing.as_ref().map(|e| e.group.clone())
+    }
+
     pub fn show_code(&mut self, code: &str, cx: &mut Context<Self>) {
-        self.close_over(cx);
-        self.shown = Some(Shown {
+        self.show(Shown {
             title: "a".into(),
             code: code.into(),
             expires_at: None,
             phone: None,
+            groups: Vec::new(),
         });
         cx.notify();
     }
@@ -1420,7 +1748,11 @@ impl Server {
     pub fn open_parts(&self) -> (bool, bool, bool) {
         (
             self.shown.is_some(),
-            self.draft.is_some() || self.adding_phone,
+            self.draft.is_some()
+                || self.adding_phone
+                || self.clearing.is_some()
+                || self.regrouping.is_some()
+                || self.editing.is_some(),
             self.armed.is_some(),
         )
     }

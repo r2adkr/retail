@@ -50,6 +50,7 @@ import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.List;
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -193,27 +194,40 @@ public final class MainActivity extends Activity {
     private void take(Intent intent) {
         String action = intent.getAction();
         if (Intent.ACTION_SEND.equals(action) || Intent.ACTION_SEND_MULTIPLE.equals(action)) {
-            String text = intent.getStringExtra(Intent.EXTRA_TEXT);
-            String invite = inviteIn(text);
+            String invite = null;
+            List<Uri> files = new ArrayList<>();
+            try {
+                invite = inviteIn(intent.getStringExtra(Intent.EXTRA_TEXT));
+                files = shared(intent);
+            } catch (RuntimeException e) {
+                // Any app can start this one, with anything inside
+                android.util.Log.w("retail", "reading what was shared", e);
+            }
             if (invite != null) {
                 joining = true;
                 code.setText(invite);
                 return;
             }
-            outgoing = new ArrayList<>();
+            outgoing = files;
             settings = false;
-            if (Intent.ACTION_SEND.equals(action)) {
-                Uri one = intent.getParcelableExtra(Intent.EXTRA_STREAM);
-                if (one != null) {
-                    outgoing.add(one);
-                }
-            } else {
-                List<Uri> many = intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM);
-                if (many != null) {
-                    outgoing.addAll(many);
-                }
+        }
+    }
+
+    /**
+     * Only what another app hands out itself ("content:"). A "file:" address could name a file of
+     * this app, such as its keys, which the app that made it could not open.
+     */
+    private static List<Uri> shared(Intent intent) {
+        List<Uri> files = new ArrayList<>();
+        Bundle extras = intent.getExtras();
+        Object what = extras == null ? null : extras.get(Intent.EXTRA_STREAM);
+        List<?> all = what instanceof List ? (List<?>) what : Collections.singletonList(what);
+        for (Object o : all) {
+            if (o instanceof Uri && "content".equals(((Uri) o).getScheme())) {
+                files.add((Uri) o);
             }
         }
+        return files;
     }
 
     /** The code alone, from a message that may say more */
@@ -433,7 +447,10 @@ public final class MainActivity extends Activity {
         boolean busy = working > 0 || RetailService.busy;
         String wrong = error != null ? error : RetailService.error;
         boolean joined = state.optBoolean("joined");
-        String now = state + "|" + busy + "|" + wrong + "|" + joining + "|" + settings + "|" + outgoing;
+        boolean own = RetailService.takesOwnFiles(this, state.optString("server"));
+        String now =
+                state + "|" + busy + "|" + wrong + "|" + joining + "|" + settings + "|" + outgoing + "|"
+                        + own + "|" + RetailService.TAKEN;
         if (now.equals(drawn)) {
             return;
         }
@@ -618,23 +635,13 @@ public final class MainActivity extends Activity {
         if (!since.isEmpty()) {
             words.addView(text(since, 13, R.color.dim));
         }
-        Switch on = new Switch(this);
-        on.setChecked(true);
+        Switch on = toggle(true, tone(tone));
         on.setEnabled(!busy);
         on.setContentDescription(t("Disconnect"));
-        on.setMinHeight(dp(48));
-        // The system's own track is see-through
-        GradientDrawable track = shape(tone(tone), 14);
-        track.setSize(dp(50), dp(28));
-        GradientDrawable thumb = shape(android.R.color.white, 14);
-        thumb.setSize(dp(28), dp(28));
-        thumb.setStroke(dp(4), getColor(tone(tone)));
-        on.setTrackDrawable(track);
-        on.setThumbDrawable(thumb);
-        on.setSwitchMinWidth(dp(50));
-        on.setShowText(false);
-        on.setBackground(null);
-        on.setOnClickListener(v -> request(Native.op("disconnect")));
+        // A slide is no click. Posted: a slide ends inside the touch, and the redraw removes the
+        // switch.
+        on.setOnCheckedChangeListener(
+                (v, checked) -> main.post(() -> request(Native.op("disconnect"))));
         LinearLayout top = beside(words, on);
         View badge = badge(tone.equals("bad") ? R.drawable.warning : R.drawable.check, tone, 48);
         LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(dp(48), dp(48));
@@ -760,18 +767,22 @@ public final class MainActivity extends Activity {
         JSONArray a = state.optJSONArray("offers");
         for (int i = 0; a != null && i < a.length(); i++) {
             JSONObject o = a.optJSONObject(i);
+            long id = o.optLong("id");
+            if (RetailService.TAKEN.contains(id)) {
+                continue;
+            }
             LinearLayout card = card();
             add(card, text(o.optString("text"), 15, R.color.text), 0);
             LinearLayout row = new LinearLayout(this);
             TextView yes = button(t("Accept"), true);
             TextView no = button(t("Decline"), false);
-            long id = o.optLong("id");
             yes.setOnClickListener(
                     v -> {
                         RetailService s = RetailService.current();
                         if (s != null) {
-                            yes.setEnabled(false);
                             s.accept(id, o.optString("name"));
+                            // The card goes now, or Decline could still be pressed
+                            draw();
                         }
                     });
             no.setOnClickListener(
@@ -1026,17 +1037,59 @@ public final class MainActivity extends Activity {
         JSONObject me = state.optJSONObject("me");
         if (me != null) {
             section(t("This device"), null);
+            LinearLayout card = list(0);
             row(
-                    list(0),
+                    card,
                     null,
                     text(me.optString("name"), 16, R.color.text),
                     address(me.optString("ip")),
                     v -> copy(me.optString("ip")));
+            if (me.optBoolean("own")) {
+                ownFiles(card, me.optString("ownDevices"));
+            }
         }
         network(busy);
         TextView version = text("retail " + state.optString("version"), 13, R.color.dim);
         version.setGravity(Gravity.CENTER);
         add(column, version, 24);
+    }
+
+    private void ownFiles(LinearLayout card, String devices) {
+        String server = state.optString("server");
+        boolean on = RetailService.takesOwnFiles(this, server);
+        LinearLayout words = words();
+        words.addView(text(t("Always accept files from my devices"), 16, R.color.text));
+        TextView whose = text(devices, 13, R.color.dim);
+        whose.setMaxLines(2);
+        whose.setEllipsize(TextUtils.TruncateAt.END);
+        words.addView(whose);
+        // Only shows the state: presses, slides and the screen reader go to the row
+        Switch toggle = toggle(on, on ? R.color.accent : R.color.off);
+        toggle.setClickable(false);
+        toggle.setFocusable(false);
+        toggle.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        View row =
+                row(
+                        card,
+                        null,
+                        words,
+                        toggle,
+                        v -> {
+                            RetailService.takeOwnFiles(this, server, !on);
+                            draw();
+                        });
+        // Read out as a switch
+        row.setAccessibilityDelegate(
+                new View.AccessibilityDelegate() {
+                    @Override
+                    public void onInitializeAccessibilityNodeInfo(
+                            View host, android.view.accessibility.AccessibilityNodeInfo info) {
+                        super.onInitializeAccessibilityNodeInfo(host, info);
+                        info.setClassName("android.widget.Switch");
+                        info.setCheckable(true);
+                        info.setChecked(on);
+                    }
+                });
     }
 
     private void network(boolean busy) {
@@ -1072,13 +1125,20 @@ public final class MainActivity extends Activity {
         String url = s.optString("server");
         AlertDialog.Builder b = new AlertDialog.Builder(this).setTitle(s.optString("name"));
         if (current) {
-            b.setPositiveButton(t("Log out"), (d, i) -> request(Native.op("logout")));
+            b.setPositiveButton(t("Log out"), (d, i) -> leave(url, Native.op("logout")));
         } else {
             b.setPositiveButton(t("Switch"), (d, i) -> connect(Native.op("switch", "server", url)));
             b.setNeutralButton(
-                    t("Remove from list"), (d, i) -> request(Native.op("forget", "server", url)));
+                    t("Remove from list"),
+                    (d, i) -> leave(url, Native.op("forget", "server", url)));
         }
         b.setNegativeButton(t("Cancel"), null).show();
+    }
+
+    private void leave(String server, JSONObject request) {
+        // Another network may be at this address later
+        RetailService.takeOwnFiles(this, server, false);
+        request(request);
     }
 
     private void copy(String text) {
@@ -1154,6 +1214,24 @@ public final class MainActivity extends Activity {
         card.setBackground(shape(R.color.card, 16));
         add(column, card, above);
         return card;
+    }
+
+    private Switch toggle(boolean on, int color) {
+        Switch s = new Switch(this);
+        s.setChecked(on);
+        s.setMinHeight(dp(48));
+        // The system's own track is see-through
+        GradientDrawable track = shape(color, 14);
+        track.setSize(dp(50), dp(28));
+        GradientDrawable thumb = shape(android.R.color.white, 14);
+        thumb.setSize(dp(28), dp(28));
+        thumb.setStroke(dp(4), getColor(color));
+        s.setTrackDrawable(track);
+        s.setThumbDrawable(thumb);
+        s.setSwitchMinWidth(dp(50));
+        s.setShowText(false);
+        s.setBackground(null);
+        return s;
     }
 
     /** A card of rows, which reach its edges */

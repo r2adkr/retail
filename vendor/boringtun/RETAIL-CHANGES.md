@@ -17,4 +17,10 @@ Everything else is unchanged upstream code.
 - `RateLimiter::verify_mac1`: checks only mac1, so retaild can reject forged
   handshake initiations before `parse_handshake_anon` spends a Diffie-Hellman
   on them (upstream runs that lookup only inside `decapsulate`, after mac1).
+- `Session::receive_packet_data`: a packet longer than the buffer is an error,
+  not a panic. Its length is the sender's choice, whoever that is, and upstream
+  looked at it before anything else.
+- `Tunn::send_queued_packet`: a packet that waited for the handshake and is
+  longer than the buffer is dropped. Upstream panics here as well; the packet
+  may come from another device that this one passes packets on for.
 - `src/lib.rs`: `#![allow(...)]` for upstream warnings (no code change).

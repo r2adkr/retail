@@ -32,7 +32,9 @@ final class Native {
 
     private static native byte[] send(byte[] request, int fd, long size);
 
-    private static native byte[] receive(long id, int fd);
+    private static native byte[] receive(long id, int fd, boolean unasked);
+
+    private static native byte[] notSaved(long id, long transfer, byte[] name, byte[] error);
 
     static native void waitForFile();
 
@@ -90,8 +92,13 @@ final class Native {
         return json(send(bytes(op("send", "ip", ip, "device", device, "name", name).toString()), fd, size));
     }
 
-    static JSONObject receiveFile(long id, int fd) {
-        return json(receive(id, fd));
+    static JSONObject receiveFile(long id, int fd, boolean unasked) {
+        return json(receive(id, fd, unasked));
+    }
+
+    /** For a file Android did not store: declines it if it is still offered */
+    static JSONObject fileNotSaved(long id, long transfer, String name, String error) {
+        return json(notSaved(id, transfer, bytes(name), bytes(error)));
     }
 
     // Called by the engine

@@ -26,6 +26,8 @@ boringtun = { version = "0.7.1", default-features = false }
 clap.workspace = true
 futures-util.workspace = true
 gethostname = "1"
+hyper = { version = "1", default-features = false }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
 if-addrs = "0.13"
 quinn-udp = "0.6.3"
 rand.workspace = true

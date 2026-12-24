@@ -50,6 +50,12 @@ const ACCEPT_TIMEOUT: Duration = Duration::from_secs(30);
 /// A port stays taken this long after its connection ends: the system's
 /// TIME_WAIT (up to 4 minutes on Windows)
 const LINGER: Duration = Duration::from_secs(240);
+/// With no room left, closed ones go after this: the system may still have
+/// been delivering the last data
+const SETTLED: Duration = Duration::from_secs(60);
+/// A SYN this long after the end begins a new connection from the same port;
+/// before that it may be a late copy of the first one
+const REOPENED: Duration = Duration::from_secs(2);
 const UDP_IDLE: Duration = Duration::from_secs(120);
 const PING_TIMEOUT: Duration = Duration::from_secs(2);
 /// Per direction and connection; the system's socket buffers do the rest
@@ -96,6 +102,8 @@ struct Table {
     ports: HashMap<(Ipv4Addr, u16), Conn>,
     per_peer: HashMap<Ipv4Addr, usize>,
     next: u16,
+    /// When room was last looked for
+    looked: Option<Instant>,
 }
 
 impl Table {
@@ -106,15 +114,41 @@ impl Table {
             ports: HashMap::new(),
             per_peer: HashMap::new(),
             next: 0,
+            looked: None,
+        }
+    }
+
+    fn full(&self, who: Ipv4Addr) -> bool {
+        self.conns.len() >= MAX_TCP
+            || self.per_peer.get(&who).copied().unwrap_or(0) >= MAX_TCP_PER_PEER
+    }
+
+    /// Forgets those closed for longer than `linger`, and those the system
+    /// never took
+    fn expire(&mut self, linger: Duration) {
+        let gone: Vec<Conn> = (self.conns.iter())
+            .filter(|(_, e)| match e.stage {
+                Stage::Dialled(_, at) => at.elapsed() > ACCEPT_TIMEOUT,
+                Stage::Closed(at) => at.elapsed() > linger,
+                _ => false,
+            })
+            .map(|(c, _)| *c)
+            .collect();
+        for c in gone {
+            self.remove(&c);
         }
     }
 
     fn add(&mut self, conn: Conn, syn: Vec<u8>) -> Option<u16> {
         let ip = *conn.peer.ip();
         let who = owner(ip, self.mesh);
-        if self.conns.len() >= MAX_TCP
-            || self.per_peer.get(&who).copied().unwrap_or(0) >= MAX_TCP_PER_PEER
-        {
+        // Not for each SYN of a flood: this holds up the tunnel
+        let look = |t: Instant| t.elapsed() >= Duration::from_secs(1);
+        if self.full(who) && self.looked.is_none_or(look) {
+            self.looked = Some(Instant::now());
+            self.expire(SETTLED);
+        }
+        if self.full(who) {
             return None;
         }
         let mut port = None;
@@ -140,6 +174,11 @@ impl Table {
         self.ports.insert((ip, port), conn);
         *self.per_peer.entry(who).or_default() += 1;
         Some(port)
+    }
+
+    fn over(&self, conn: &Conn) -> bool {
+        (self.conns.get(conn))
+            .is_some_and(|e| matches!(e.stage, Stage::Closed(at) if at.elapsed() > REOPENED))
     }
 
     fn remove(&mut self, conn: &Conn) -> Option<Entry> {
@@ -329,7 +368,13 @@ impl Drop for Forward {
 
 impl Shared {
     fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) -> AbortHandle {
-        self.tasks.lock().unwrap().spawn_on(task, &self.rt)
+        let mut tasks = self.tasks.lock().unwrap();
+        // One that has ended stays in the set until it is taken out, and
+        // `sweep` is too rare for that: a peer can begin thousands a second
+        for _ in 0..2 {
+            tasks.try_join_next();
+        }
+        tasks.spawn_on(task, &self.rt)
     }
 
     fn now(&self) -> u64 {
@@ -342,6 +387,10 @@ impl Shared {
             dst: SocketAddrV4::new(h.dst, h.dport),
         };
         let mut t = self.table.lock().unwrap();
+        let syn = h.flags & (SYN | ACK) == SYN;
+        if syn && t.over(&conn) {
+            t.remove(&conn);
+        }
         if let Some(e) = t.conns.get(&conn) {
             // Repeated SYNs wait with the first
             if matches!(e.stage, Stage::Dialing(_)) {
@@ -350,7 +399,7 @@ impl Shared {
             readdress(p, SocketAddrV4::new(h.src, e.port), self.me);
             return true;
         }
-        if h.flags & (SYN | ACK) != SYN {
+        if !syn {
             drop(t);
             // Not one of ours (from before a restart, say): the peer learns at once
             if h.flags & RST == 0 {
@@ -611,22 +660,7 @@ async fn sweep(s: Arc<Shared>) {
     let mut tick = tokio::time::interval(Duration::from_secs(10));
     loop {
         tick.tick().await;
-        {
-            let mut t = s.table.lock().unwrap();
-            let gone: Vec<Conn> = t
-                .conns
-                .iter()
-                .filter(|(_, e)| match e.stage {
-                    Stage::Dialled(_, at) => at.elapsed() > ACCEPT_TIMEOUT,
-                    Stage::Closed(at) => at.elapsed() > LINGER,
-                    _ => false,
-                })
-                .map(|(c, _)| *c)
-                .collect();
-            for c in gone {
-                t.remove(&c);
-            }
-        }
+        s.table.lock().unwrap().expire(LINGER);
         let now = s.now();
         {
             let mut flows = s.udp.lock().unwrap();
@@ -1018,6 +1052,34 @@ mod tests {
         assert_eq!(l4_checksum(*from.ip(), *to.ip(), UDP, &whole), 0);
     }
 
+    /// However many short tasks a peer sets off, few are kept
+    #[tokio::test]
+    async fn ended_tasks_do_not_pile_up() {
+        let mesh = retail_proto::mesh::DEFAULT_CIDR;
+        let shared = Shared {
+            me: "127.0.0.1:1".parse().unwrap(),
+            mesh,
+            engine: Weak::new(),
+            rt: tokio::runtime::Handle::current(),
+            table: Mutex::new(Table::new(mesh)),
+            udp: Mutex::new(Flows::new(mesh)),
+            tasks: Mutex::new(JoinSet::new()),
+            pings: AtomicUsize::new(0),
+            pings_per_peer: Mutex::default(),
+            ip_id: AtomicU16::new(0),
+            epoch: Instant::now(),
+        };
+        // One that goes on is not taken for one that ended
+        let lasting = shared.spawn(std::future::pending());
+        for _ in 0..1000 {
+            shared.spawn(async {});
+            tokio::task::yield_now().await;
+        }
+        let kept = shared.tasks.lock().unwrap().len();
+        assert!(kept < 10, "{kept}");
+        assert!(!lasting.is_finished());
+    }
+
     #[test]
     fn ports_are_not_reused_while_taken() {
         let mut t = Table::new(retail_proto::mesh::DEFAULT_CIDR);
@@ -1058,6 +1120,42 @@ mod tests {
             .is_none(),
             "per-peer cap"
         );
+    }
+
+    /// Connections that ended make room for new ones, but not at once
+    #[test]
+    fn ended_connections_make_room() {
+        let mut t = Table::new(retail_proto::mesh::DEFAULT_CIDR);
+        let conn = |port| Conn {
+            peer: SocketAddrV4::new(Ipv4Addr::new(100, 64, 0, 2), port),
+            dst: "203.0.113.80:80".parse().unwrap(),
+        };
+        for i in 0..MAX_TCP_PER_PEER as u16 {
+            t.add(conn(i), vec![]).unwrap();
+        }
+        let ago = |s| Instant::now() - Duration::from_secs(s);
+        let closed = |t: &mut Table, at| {
+            t.conns.get_mut(&conn(7)).unwrap().stage = Stage::Closed(at);
+        };
+        assert!(t.add(conn(5000), vec![]).is_none(), "all open");
+        closed(&mut t, ago(30));
+        t.looked = None;
+        assert!(t.add(conn(5000), vec![]).is_none(), "closed just now");
+        closed(&mut t, ago(61));
+        assert!(t.add(conn(5000), vec![]).is_none(), "looked just now");
+        t.looked = Some(ago(1));
+        let port = t.conns[&conn(7)].port;
+        assert_ne!(t.add(conn(5000), vec![]).unwrap(), port);
+        assert!(!t.conns.contains_key(&conn(7)));
+        assert!(t.add(conn(5001), vec![]).is_none(), "room for one");
+
+        // The same port again, to the same place
+        let c = conn(8);
+        assert!(!t.over(&c));
+        for (at, over) in [(ago(1), false), (ago(3), true)] {
+            t.conns.get_mut(&c).unwrap().stage = Stage::Closed(at);
+            assert_eq!(t.over(&c), over);
+        }
     }
 
     /// Sources outside the mesh (an exit's, a router's) share one peer's share

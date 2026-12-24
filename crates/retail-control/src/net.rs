@@ -72,6 +72,17 @@ pub(crate) fn same_network(ip: std::net::IpAddr) -> std::net::IpAddr {
     }
 }
 
+/// An address, or for IPv6 its /48: as much as one customer of a hosting
+/// company or an office usually has, so 65536 of the above
+pub(crate) fn same_site(ip: std::net::IpAddr) -> std::net::IpAddr {
+    match ip.to_canonical() {
+        std::net::IpAddr::V6(v6) => std::net::IpAddr::V6(std::net::Ipv6Addr::from(
+            u128::from(v6) & !((1u128 << 80) - 1),
+        )),
+        v4 => v4,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

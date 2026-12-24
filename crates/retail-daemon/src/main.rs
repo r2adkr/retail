@@ -2,6 +2,8 @@
 mod android;
 #[cfg(target_os = "macos")]
 mod apple_udp;
+#[cfg(target_os = "macos")]
+mod awdl;
 mod backend;
 mod backup;
 mod cloudflared;
@@ -38,6 +40,8 @@ mod roam;
 mod route_watch;
 mod service;
 mod shaper;
+#[cfg_attr(not(unix), allow(dead_code))] // Windows only asks
+mod ssh;
 mod sspi;
 mod state;
 mod transport;
@@ -52,6 +56,16 @@ use std::sync::Arc;
 use anyhow::{Context, Result};
 use clap::Parser;
 use retail_proto::{DEFAULT_WG_PORT, LOCAL_API_ADDR};
+
+/// Runs `work`, which may wait for the disk or another program, without
+/// holding up what else runs on this thread: the tunnel, say
+pub(crate) fn waiting<T>(work: impl FnOnce() -> T) -> T {
+    use tokio::runtime::{Handle, RuntimeFlavor};
+    match Handle::try_current().map(|h| h.runtime_flavor()) {
+        Ok(RuntimeFlavor::MultiThread) => tokio::task::block_in_place(work),
+        _ => work(),
+    }
+}
 
 #[derive(Parser)]
 #[command(
@@ -126,6 +140,10 @@ fn default_tun_name() -> Option<String> {
 }
 
 fn main() -> Result<()> {
+    #[cfg(unix)]
+    if let Some(e) = ssh::login::become_account() {
+        return Err(e);
+    }
     // Before any thread starts
     #[cfg(target_os = "macos")]
     // SAFETY: geteuid has no preconditions, and nothing else reads or changes
@@ -180,6 +198,8 @@ async fn run() -> Result<()> {
     if state_dir.is_dir() {
         state::secure_dir(&state_dir);
     }
+    #[cfg(windows)]
+    service::normal_priority();
     #[cfg(target_os = "macos")]
     {
         service::leave_shared_folder();
@@ -199,7 +219,10 @@ async fn run() -> Result<()> {
         }),
     })?);
     backend.spawn_supervisor();
+    backend.spawn_exit_retry();
     backend.spawn_usage();
+    #[cfg(target_os = "macos")]
+    backend.spawn_steady_wifi();
     // The local API answers first, while what was running before comes back:
     // an installer or the tray app waits for it, and a hosted server, the
     // tunnel and the router's ports can take long to come up
@@ -255,8 +278,17 @@ async fn run() -> Result<()> {
                 Err(e) => tracing::error!("could not start the helper node: {e:#}"),
             }
         }
-        if let Err(e) = b.start_if_wanted().await {
-            tracing::error!("could not resume session: {e:#}");
+        // What stands in the way may pass (another VPN's network, a TUN driver
+        // that is still loading), and nothing else starts it again
+        let (mut delay, mut said) = (std::time::Duration::from_secs(5), String::new());
+        while let Err(e) = b.start_if_wanted().await {
+            let e = format!("{e:#}");
+            if e != said {
+                tracing::error!("could not resume session: {e}");
+                said = e;
+            }
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(std::time::Duration::from_secs(60));
         }
         b.exempt_own_node().await;
     });
@@ -296,6 +328,7 @@ async fn run() -> Result<()> {
             let app = app.clone();
             let task = tokio::spawn(async move {
                 let _path = path;
+                let app = app.into_make_service_with_connect_info::<local_api::UnixCaller>();
                 axum::serve(listener, app)
                     .with_graceful_shutdown(async {
                         let _ = unix_stopped.await;

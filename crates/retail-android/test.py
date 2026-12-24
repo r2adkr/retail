@@ -206,7 +206,8 @@ def main():
     said = run("sudo", retail, "server", "start", "--port", "18443", timeout=300)
     print(re.sub(r"retail1\S+", "(code)", said))
     me = until("this computer joined", lambda: api("GET", "/status")["self_node"])["ip"]
-    invite = re.search(r"retail1\S+", run("sudo", retail, "server", "invite")).group(0)
+    made = run("sudo", retail, "server", "invite", "--group", "mine", "--yes")
+    invite = re.search(r"retail1\S+", made).group(0)
 
     step("install")
     adb("install", "-r", "-g", apk, timeout=300)

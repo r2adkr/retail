@@ -8,6 +8,7 @@ pub mod audit;
 mod db;
 pub mod helper;
 mod net;
+pub mod passed_on;
 pub mod reality;
 mod server;
 mod slots;
@@ -36,6 +37,11 @@ pub fn check_data(bytes: &[u8]) -> Result<()> {
 
 /// The database file in a server's data directory
 pub const DATA_FILE: &str = "retail.json";
+
+/// What clients pin (`Server::pin`), also while the server is stopped
+pub fn saved_pin(data_dir: &std::path::Path) -> Option<[u8; 32]> {
+    tls::pin(&data_dir.join("tls")).ok()
+}
 
 /// Read or change the saved address range while the server is stopped.
 pub async fn saved_mesh_cidr(
@@ -90,6 +96,9 @@ pub struct NodeInfo {
     pub approved_routes: Vec<retail_proto::route::Ipv4Net>,
     /// A plain WireGuard app
     pub wireguard: bool,
+    /// Has not confirmed hearing of the last removal of a device
+    pub removal_pending: bool,
+    pub groups: Vec<i64>,
 }
 
 pub use db::PreauthRow as KeyInfo;
@@ -251,13 +260,24 @@ impl Server {
     }
 
     /// The key is returned once and stored only as a hash
-    pub async fn create_key(&self, reusable: bool, ttl: Duration) -> Result<String> {
-        self.state.db.create_preauth(reusable, ttl).await
+    pub async fn create_key(
+        &self,
+        reusable: bool,
+        ttl: Duration,
+        groups: &[i64],
+    ) -> Result<String> {
+        self.state.db.create_preauth(reusable, ttl, groups).await
     }
 
     /// Creates the named invite or gives it a new code, voiding the old one
-    pub async fn set_named_key(&self, name: &str, ttl: Option<Duration>) -> Result<(i64, String)> {
-        self.state.db.set_named(name, ttl).await
+    /// (it keeps its groups when none are given)
+    pub async fn set_named_key(
+        &self,
+        name: &str,
+        ttl: Option<Duration>,
+        groups: &[i64],
+    ) -> Result<(i64, String)> {
+        self.state.db.set_named(name, ttl, groups).await
     }
 
     /// The live code of a named invite
@@ -299,21 +319,24 @@ impl Server {
                 last_seen: n.last_seen,
                 tags: n.tags,
                 wireguard: n.via.is_some(),
+                removal_pending: n.untold,
+                groups: n.groups,
             })
             .collect())
     }
 
     /// Adds a device running a plain WireGuard app, or with `id` gives that
-    /// one a new key. `via` is the hosting device's key. Returns its id, name
-    /// and address.
+    /// one a new key. `via` is the hosting device's key, `groups` what a new
+    /// one goes in. Returns its id, name and address.
     pub fn set_wireguard(
         &self,
         id: Option<i64>,
         name: &str,
         key: retail_proto::Key,
         via: retail_proto::Key,
+        groups: &[i64],
     ) -> Result<(i64, String, std::net::Ipv4Addr)> {
-        let n = self.state.db.set_wireguard(id, name, key, via)?;
+        let n = self.state.db.set_wireguard(id, name, key, via, groups)?;
         self.state.notify();
         Ok((n.id, n.hostname, n.ip))
     }
@@ -327,7 +350,37 @@ impl Server {
         self.state.db.acl()
     }
 
-    /// `None` lets every device reach every other
+    pub fn groups(&self) -> Vec<retail_proto::group::Group> {
+        self.state.db.access().0
+    }
+
+    /// Changes a group, or makes one when its id is 0. Returns its id.
+    pub fn set_group(&self, group: retail_proto::group::Group) -> Result<i64> {
+        let id = self.state.db.set_group(group)?;
+        self.state.notify();
+        Ok(id)
+    }
+
+    /// `false` if there is no such group
+    pub fn delete_group(&self, id: i64) -> Result<bool> {
+        let found = self.state.db.delete_group(id)?;
+        self.state.notify();
+        Ok(found)
+    }
+
+    /// The groups a device is in; `false` if there is no such device
+    pub fn set_node_groups(&self, id: i64, groups: &[i64]) -> Result<bool> {
+        let found = self.state.db.set_node_groups(id, groups)?;
+        self.state.notify();
+        Ok(found)
+    }
+
+    /// The groups an invite adds devices to; `false` if there is no such invite
+    pub fn set_invite_groups(&self, id: i64, groups: &[i64]) -> Result<bool> {
+        self.state.db.set_invite_groups(id, groups)
+    }
+
+    /// `None`: groups alone decide
     pub fn set_acl(&self, acl: Option<retail_proto::acl::AclPolicy>) -> Result<()> {
         self.state.db.set_acl(acl)?;
         self.state.notify();
@@ -367,6 +420,11 @@ impl Server {
         self.state.db.keep_forever(id, key)?;
         self.state.notify();
         Ok(())
+    }
+
+    /// Whether the device `id` is the one with this key
+    pub fn is_node(&self, id: i64, key: &retail_proto::Key) -> bool {
+        self.state.db.is_node(id, key)
     }
 
     /// The networks a device may route. `false` if there is no such device.
@@ -431,8 +489,37 @@ impl Server {
         let deleted = self.state.db.delete_node(id, revoke_invite).await?;
         if deleted {
             self.state.notify();
+            self.removal_heard().await;
         }
         Ok(deleted)
+    }
+
+    /// Revokes an invite and removes the devices that joined with it, but for
+    /// those in `keep`. Returns the ids removed, `None` if there is no such
+    /// invite.
+    pub async fn remove_invited(&self, invite: i64, keep: &[i64]) -> Result<Option<Vec<i64>>> {
+        let gone = self.state.db.remove_invited(invite, keep)?;
+        if gone.as_ref().is_some_and(|g| !g.is_empty()) {
+            self.state.refresh_helper_code();
+            self.state.notify();
+            self.removal_heard().await;
+        }
+        Ok(gone)
+    }
+
+    /// Gives connected devices a moment to confirm a removal, so that the
+    /// state shown next names only those that really have not heard
+    async fn removal_heard(&self) {
+        let waiting = || async {
+            let nodes = self.state.db.all_nodes().await.unwrap_or_default();
+            nodes.iter().any(|n| n.untold && self.state.is_online(n.id))
+        };
+        for _ in 0..40 {
+            if !waiting().await {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 
     pub async fn stop(mut self) {

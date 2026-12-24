@@ -57,6 +57,15 @@ impl retail_web::Backend for Glue {
                 .map_err(text)
         })
     }
+    fn remove_invited(&self, id: i64, keep: Vec<i64>) -> BoxFut<'_, Result<(), String>> {
+        Box::pin(async move {
+            match self.backend.server_remove_invited(id, keep).await {
+                Ok(true) => Ok(()),
+                Ok(false) => Err("no such invite".into()),
+                Err(e) => Err(text(e)),
+            }
+        })
+    }
     fn delete_node(&self, id: i64, revoke_invite: bool) -> BoxFut<'_, Result<(), String>> {
         Box::pin(async move {
             self.backend
@@ -100,6 +109,24 @@ impl retail_web::Backend for Glue {
     }
     fn set_tags(&self, id: i64, tags: Vec<String>) -> BoxFut<'_, Result<(), String>> {
         Box::pin(async move { self.backend.host.set_tags(id, &tags).await.map_err(text) })
+    }
+    fn set_group(&self, group: retail_proto::group::Group) -> BoxFut<'_, Result<(), String>> {
+        Box::pin(async move { self.backend.host.set_group(group).await.map_err(text) })
+    }
+    fn delete_group(&self, id: i64) -> BoxFut<'_, Result<(), String>> {
+        Box::pin(async move { self.backend.host.delete_group(id).await.map_err(text) })
+    }
+    fn set_node_groups(&self, id: i64, groups: Vec<i64>) -> BoxFut<'_, Result<(), String>> {
+        Box::pin(async move {
+            let host = &self.backend.host;
+            host.set_node_groups(id, &groups).await.map_err(text)
+        })
+    }
+    fn set_invite_groups(&self, id: i64, groups: Vec<i64>) -> BoxFut<'_, Result<(), String>> {
+        Box::pin(async move {
+            let host = &self.backend.host;
+            host.set_invite_groups(id, &groups).await.map_err(text)
+        })
     }
     fn set_tunnel(&self, on: bool) -> BoxFut<'_, Result<(), String>> {
         Box::pin(async move { self.backend.host.set_tunnel(on).await.map_err(text) })

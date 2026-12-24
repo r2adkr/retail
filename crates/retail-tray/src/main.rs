@@ -5,7 +5,9 @@
 //! `retail-tray --preview out.png [--settings | --server] [--dark] [--lang <en|ko|ja|zh|es>] [--state <name>]`
 //! renders a window to a PNG without opening it. Popup states are `connected`,
 //! `stopped`, `login`, `offline`, `many`, `exit` and `exit-menu`. Settings
-//! adds `change`, and the server window takes `idle` or `running`.
+//! adds `change`. The server window takes `idle`, `running`, `many`, `cgnat`,
+//! `tunnel`, `invite-menu`, and the form for an invite as `create`,
+//! `create-group`, `create-mine`, `create-many` or `create-once`.
 //! `--setup [--os windows|macos|linux]` draws the installer: `welcome`,
 //! `update`, `join`, `switch`, `network`, `network-error`, `working`, `done`,
 //! `done-joined` or `failed`.
@@ -29,9 +31,11 @@ mod install;
 mod mac;
 mod main_app;
 mod notice;
+mod page;
 mod pathwatch;
 mod settings;
 mod setup;
+mod ssh;
 mod sysproxy;
 mod text;
 mod tray;
@@ -46,19 +50,21 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
-use retail_proto::api::{BackendState, StatusResponse};
+use retail_proto::api::{BackendState, SshAccess, StatusResponse};
 use tiny_skia::Pixmap;
 use winit::application::ApplicationHandler;
 use winit::dpi::{LogicalPosition, LogicalSize, PhysicalPosition, PhysicalSize};
-use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event::{ElementState, KeyEvent, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, ModifiersState, NamedKey};
+use winit::monitor::MonitorHandle;
 use winit::window::{Theme, Window, WindowAttributes, WindowId, WindowLevel};
 
 use crate::api::{ActionKind, ApiEvent, Command, Origin, ServerCommand};
 use crate::config::{Config, ThemePref};
 use crate::dashboard::{DashAction, Dashboard};
 use crate::i18n::{LangPref, tr, trf};
+use crate::page::Turn;
 use crate::settings::{AUTH_KEY, DEVICE, SERVER, Settings, SettingsAction};
 use crate::text::Fonts;
 use crate::tray::{Anchor, Tray};
@@ -74,14 +80,21 @@ pub enum UserEvent {
     Api(ApiEvent),
     /// Shows or updates the notice with this key (files.rs)
     Notice(String, notice::Body),
-    /// The offer is gone: its notice closes if it is still asking
-    OfferGone(u64),
+    /// The answer to this request for a terminal did not arrive
+    AskAgain(u64),
+    /// A terminal that a notice tells of was closed
+    Closed,
+    /// The question in the notice with this key is over: it closes if it is
+    /// still asking
+    Unasked(String),
 }
 
 /// A notice and its window
 struct NoticeWin {
     n: notice::Notice,
     c: Canvas,
+    /// Drawn while its buttons did not work yet
+    waits: bool,
 }
 
 struct Canvas {
@@ -154,6 +167,7 @@ struct App {
     notices: Vec<NoticeWin>,
     /// Devices dropping to the relay and coming back, for notices
     path_watch: pathwatch::PathWatch,
+    ssh_watch: ssh::Watch,
     /// The notice about another VPN was shown for this conflict
     conflict_told: bool,
     tray: Option<Tray>,
@@ -246,7 +260,8 @@ impl App {
                     round_corners(&c.window);
                     #[cfg(target_os = "macos")]
                     mac::show_everywhere(&c.window);
-                    self.notices.push(NoticeWin { n, c });
+                    let waits = false;
+                    self.notices.push(NoticeWin { n, c, waits });
                 }
                 Err(e) => return eprintln!("retail-tray: cannot show a notice: {e}"),
             }
@@ -273,7 +288,7 @@ impl App {
         } else {
             64.0
         };
-        for w in self.notices.iter().rev() {
+        for w in self.notices.iter_mut().rev() {
             let h = w.n.height(&self.fonts) as f64;
             let y = if cfg!(target_os = "macos") {
                 origin.y + offset
@@ -285,6 +300,7 @@ impl App {
                 w.c.window
                     .request_inner_size(LogicalSize::new(notice::WIDTH as f64, h));
             w.c.window.set_outer_position(LogicalPosition::new(x, y));
+            w.n.placed(x, y, h);
             w.c.window.request_redraw();
         }
     }
@@ -300,6 +316,7 @@ impl App {
             return;
         };
         let h = w.n.height(fonts);
+        w.waits = w.n.settles().is_some();
         let n = &mut w.n;
         w.c.present(notice::WIDTH, h, |pix, scale| n.render(fonts, pix, scale));
     }
@@ -329,21 +346,35 @@ impl App {
                 let Some((x, y)) = w.n.cursor else { return };
                 let api = self.api;
                 match w.n.action_at(x, y) {
-                    Some(notice::Action::Accept(id, name)) => {
-                        std::thread::spawn(move || files::accept(api, id, &name));
+                    Some(notice::Action::Accept(id, name, guest)) => {
+                        std::thread::spawn(move || files::accept(api, id, &name, guest));
                     }
                     Some(notice::Action::Decline(id)) => {
                         std::thread::spawn(move || files::decline(api, id));
                         self.close_notice(i);
+                    }
+                    Some(notice::Action::Answer(id, device, answer)) => {
+                        self.close_notice(i);
+                        self.answer_request(id, device, answer);
+                    }
+                    Some(notice::Action::EndTerminals(ids)) => {
+                        self.close_notice(i);
+                        self.in_background(move || ssh::end(api, ids));
                     }
                     Some(notice::Action::Show(file)) => {
                         notice::show_in_folder(&file);
                         self.close_notice(i);
                     }
                     Some(notice::Action::Close) => {
-                        // Closing an offer answers it
-                        if let notice::Body::Offer { id, .. } = w.n.body {
-                            std::thread::spawn(move || files::decline(api, id));
+                        // Closing a question answers it
+                        match w.n.body {
+                            notice::Body::Offer { id, .. } => {
+                                std::thread::spawn(move || files::decline(api, id));
+                            }
+                            notice::Body::Request { id, device, .. } => {
+                                self.answer_request(id, device, ssh::Answer::No)
+                            }
+                            _ => {}
                         }
                         self.close_notice(i);
                     }
@@ -352,6 +383,35 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    fn answer_request(&self, id: u64, device: retail_proto::Key, answer: ssh::Answer) {
+        let (api, proxy) = (self.api, self.proxy.clone());
+        self.in_background(move || {
+            let failed = ssh::answer(api, id, device, answer);
+            if failed.is_some() {
+                let _ = proxy.send_event(UserEvent::AskAgain(id));
+            }
+            failed
+        });
+    }
+
+    fn ssh_access(&mut self, req: SshAccess) {
+        self.settings.ssh_failed(None);
+        let (addr, proxy) = (self.api, self.proxy.clone());
+        std::thread::spawn(move || {
+            let _ = proxy.send_event(UserEvent::Api(api::ssh_access(addr, &req)));
+        });
+    }
+
+    /// Runs `work` on a thread of its own, and shows what it has to say
+    fn in_background(&self, work: impl FnOnce() -> Option<notice::Body> + Send + 'static) {
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            if let Some(body) = work() {
+                let _ = proxy.send_event(UserEvent::Notice(ssh::PROBLEM.into(), body));
+            }
+        });
     }
 
     fn create_popup(&mut self, el: &ActiveEventLoop) -> Result<(), String> {
@@ -466,6 +526,11 @@ impl App {
                 self.hide_popup();
                 files::choose_and_send(ip, name);
             }
+            Action::Terminal(device) => {
+                self.ui.menu = None;
+                self.hide_popup();
+                self.in_background(move || ssh::open(&device));
+            }
             Action::OpenSettings => {
                 self.ui.gear = false;
                 self.hide_popup();
@@ -528,10 +593,8 @@ impl App {
             ThemePref::Dark => Some(Theme::Dark),
         };
         // A screen too short for the page gets a window that fits, which scrolls
-        let monitor = el.primary_monitor();
-        self.settings.scroll = 0.0;
-        self.settings.max_view = monitor.as_ref().map_or(f32::MAX, |m| {
-            let h = m.size().to_logical::<f64>(m.scale_factor()).height as f32;
+        self.settings.page.scroll = 0.0;
+        self.settings.page.max_view = screen_height(el).map_or(f32::MAX, |h| {
             // The taskbar or menu bar and the title bar stay clear
             (h - 96.0 - chrome::top()).max(320.0)
         });
@@ -545,7 +608,7 @@ impl App {
                 (view + chrome::top()) as f64,
             ));
         attrs = chrome::attributes(attrs);
-        if let Some(m) = monitor {
+        if let Some(m) = el.primary_monitor() {
             let ms = m.size().to_logical::<f64>(m.scale_factor());
             let mp = m.position().to_logical::<f64>(m.scale_factor());
             attrs = attrs.with_position(LogicalPosition::new(
@@ -569,20 +632,21 @@ impl App {
     fn close_settings(&mut self) {
         self.settings_win = None;
         self.settings.focus = None;
-        self.settings.cursor = None;
+        self.settings.point(None);
         self.settings.changing = false;
         self.settings.adding = false;
         self.settings.server_menu = None;
         self.settings.confirm_logout = None;
+        self.settings.ssh_failed(None);
         self.settings.inputs[AUTH_KEY].clear();
         self.update_poll_rate();
     }
 
     fn redraw_settings(&mut self) {
         let (st, fonts) = (&mut self.settings, &self.fonts);
-        st.clamp_scroll();
+        st.lay_out(fonts);
         let h = st.view_height() + chrome::top();
-        let pointer = st.cursor.map(|p| chrome::to_window(st.to_view(p)));
+        let pointer = st.cursor.map(|p| chrome::to_window(st.page.to_view(p)));
         let dark = st.dark;
         if let Some(w) = &mut self.settings_win {
             w.present(settings::WIDTH, h, |pix, scale| {
@@ -609,13 +673,19 @@ impl App {
             ThemePref::Light => Some(Theme::Light),
             ThemePref::Dark => Some(Theme::Dark),
         };
+        // It opens an eighth down the screen, and scrolls where that leaves
+        // too little room above the taskbar
+        self.dashboard.page.scroll = 0.0;
+        self.dashboard.page.max_view = screen_height(el).map_or(f32::MAX, |h| {
+            (h * 7.0 / 8.0 - 56.0 - chrome::top()).max(320.0)
+        });
         let mut attrs = Window::default_attributes()
             .with_title("retail Server")
             .with_resizable(false)
             .with_theme(theme)
             .with_inner_size(LogicalSize::new(
                 dashboard::WIDTH as f64,
-                (self.dashboard.height() + chrome::top()) as f64,
+                (self.dashboard.view_height() + chrome::top()) as f64,
             ));
         attrs = chrome::attributes(attrs);
         if let Some(m) = el.primary_monitor() {
@@ -642,7 +712,7 @@ impl App {
 
     fn close_dashboard(&mut self) {
         self.dashboard_win = None;
-        self.dashboard.cursor = None;
+        self.dashboard.point(None);
         self.dashboard.confirm_stop = None;
         self.dashboard.confirm_remove = None;
         // Don't keep an invite (a secret) on screen after the window closes
@@ -657,13 +727,14 @@ impl App {
         let (d, fonts) = (&mut self.dashboard, &self.fonts);
         if let Some(w) = &mut self.dashboard_win {
             let mut changed = false;
-            let (dark, pointer) = (d.dark, d.cursor.map(chrome::to_window));
+            let pointer = d.cursor.map(|p| chrome::to_window(d.page.to_view(p)));
+            let dark = d.dark;
             w.present(
                 dashboard::WIDTH,
-                d.height() + chrome::top(),
+                d.view_height() + chrome::top(),
                 |pix, scale| {
                     chrome::frame(pix, fonts, scale, dashboard::WIDTH, dark, pointer, |pix| {
-                        changed = d.render(fonts, pix, scale)
+                        changed = d.render_view(fonts, pix, scale)
                     })
                 },
             );
@@ -676,8 +747,11 @@ impl App {
     fn run_dashboard_action(&mut self, action: DashAction) {
         let d = &mut self.dashboard;
         let menu = d.invite_menu.take();
-        if !matches!(action, DashAction::FocusName)
-            && let Some(draft) = d.draft.as_mut()
+        // Typing goes on in the name while the rest is chosen
+        if !matches!(
+            action,
+            DashAction::FocusName | DashAction::DraftTtl(_) | DashAction::DraftGroup(_)
+        ) && let Some(draft) = d.draft.as_mut()
         {
             draft.focused = false;
         }
@@ -721,9 +795,11 @@ impl App {
                 d.draft = Some(crate::dashboard::Draft {
                     multi: true,
                     ttl: None,
+                    groups: Vec::new(),
                     name: crate::input::TextInput::new("", false),
                     focused: true,
                 });
+                d.bring_into_view = true;
             }
             DashAction::DraftMulti(multi) => {
                 if let Some(draft) = d.draft.as_mut() {
@@ -734,6 +810,11 @@ impl App {
             DashAction::DraftTtl(ttl) => {
                 if let Some(draft) = d.draft.as_mut() {
                     draft.ttl = ttl;
+                }
+            }
+            DashAction::DraftGroup(id) => {
+                if let Some(draft) = d.draft.as_mut() {
+                    retail_client::groups::toggle(&mut draft.groups, id);
                 }
             }
             DashAction::FocusName => {
@@ -760,6 +841,7 @@ impl App {
                     d.creating = Some((trf("Invite '{name}'", &[("name", &name)]), false));
                     d.invite_note = Some((tr("New code made. The old code and the installers that contain it no longer work.").into(), false));
                     d.saved = None;
+                    // No groups: it keeps those it has
                     let req = retail_proto::api::InviteRequest {
                         name: Some(name),
                         ..Default::default()
@@ -815,12 +897,14 @@ impl App {
 
     fn create_invite(&mut self) {
         let d = &mut self.dashboard;
+        // Enter asks for it too, whatever is still missing
+        if !d.draft_ready() {
+            return;
+        }
         let Some(draft) = &d.draft else { return };
+        let groups = draft.groups.clone();
         let name = draft.name.trimmed().to_string();
         let req = if draft.multi {
-            if name.is_empty() {
-                return;
-            }
             let exists = matches!(&d.status, Some(Ok(s)) if s.invites.iter().any(|i| i.name.as_deref() == Some(name.as_str())));
             if exists {
                 d.invite_note = Some((tr("An invite with this name exists: its code was replaced, and the old one no longer works.").into(), false));
@@ -829,11 +913,15 @@ impl App {
             retail_proto::api::InviteRequest {
                 name: Some(name),
                 ttl_hours: draft.ttl,
+                groups,
                 ..Default::default()
             }
         } else {
             d.creating = Some((tr("One-time invite").into(), true));
-            retail_proto::api::InviteRequest::default()
+            retail_proto::api::InviteRequest {
+                groups,
+                ..Default::default()
+            }
         };
         d.busy = Some(Instant::now());
         let _ = self
@@ -849,22 +937,22 @@ impl App {
             }
             return;
         }
-        let Some(draft) = d.draft.as_mut().filter(|dr| dr.focused) else {
+        let Some(draft) = d.draft.as_mut() else {
             return;
         };
         if event.logical_key == Key::Named(NamedKey::Enter) {
             self.create_invite();
-            return;
+        } else if draft.focused {
+            edit::key(&mut draft.name, event, self.mods);
         }
-        edit::key(&mut draft.name, event, self.mods);
     }
 
     /// Host of the server this device uses, unless it is the network hosted here
     fn other_network(&self) -> Option<String> {
-        let View::Status(s) = &self.ui.view else {
+        let (View::Status(s), Some(Ok(hosted))) = (&self.ui.view, &self.dashboard.status) else {
             return None;
         };
-        retail_client::server::other_network(s)
+        retail_client::server::other_network(s, hosted)
     }
 
     fn run_settings_action(&mut self, action: SettingsAction) {
@@ -908,7 +996,7 @@ impl App {
                 st.tab = tab;
                 st.focus = None;
                 st.peer_scroll = 0;
-                st.scroll = 0.0;
+                st.page.scroll = 0.0;
             }
             SettingsAction::ForgetServer(server) => {
                 st.busy = Some(Instant::now());
@@ -926,14 +1014,26 @@ impl App {
                 }
             }
             SettingsAction::Theme(pref) => {
-                self.config.theme = pref;
-                self.config.save();
+                self.config = Config::change(|c| c.theme = pref);
                 self.apply_theme();
             }
+            SettingsAction::TakeOwnFiles(on) => {
+                if let Some(server) = self.settings.server() {
+                    self.config = Config::change(|c| c.take_own_files(&server, on));
+                    self.settings.own_files_from = self.config.own_files_from.clone();
+                }
+            }
+            SettingsAction::Ssh(on) => self.ssh_access(SshAccess {
+                on: Some(on),
+                ..Default::default()
+            }),
+            SettingsAction::SshAlwaysOwn(on) => self.ssh_access(SshAccess {
+                always_own: Some(on),
+                ..Default::default()
+            }),
             SettingsAction::LangMenu => {}
             SettingsAction::Lang(pref) => {
-                self.config.language = pref;
-                self.config.save();
+                self.config = Config::change(|c| c.language = pref);
                 i18n::set(pref);
                 self.settings.lang = pref;
                 self.redraw_all();
@@ -981,6 +1081,16 @@ impl App {
             SettingsAction::RelayForOthers(on) => {
                 let req = retail_proto::api::PrefsRequest {
                     relay_for_others: Some(on),
+                    ..Default::default()
+                };
+                let _ = self.commands.send(Command::Prefs {
+                    req,
+                    origin: Origin::Settings,
+                });
+            }
+            SettingsAction::SteadyWifi(on) => {
+                let req = retail_proto::api::PrefsRequest {
+                    steady_wifi: Some(on),
                     ..Default::default()
                 };
                 let _ = self.commands.send(Command::Prefs {
@@ -1106,7 +1216,30 @@ impl App {
         };
         self.settings.view = self.ui.view.clone();
         if let View::Status(s) = &self.ui.view {
-            files::on_offers(&s.file_offers);
+            let take_own = self.config.takes_own_files(s.server.as_deref());
+            files::on_offers(self.api, &s.file_offers, take_own);
+            for e in self.ssh_watch.update(s.ssh.as_ref()) {
+                match e {
+                    ssh::Event::Show(key, body) => {
+                        let _ = self.proxy.send_event(UserEvent::Notice(key, body));
+                    }
+                    ssh::Event::Close(key) => {
+                        let _ = self.proxy.send_event(UserEvent::Unasked(key));
+                    }
+                }
+            }
+            let open = |id| {
+                let sessions = s.ssh.iter().flat_map(|ssh| &ssh.sessions);
+                sessions.into_iter().any(|t| t.id == id)
+            };
+            let mut closed = false;
+            for w in &mut self.notices {
+                closed |= w.n.still_open(open);
+            }
+            if closed {
+                let _ = self.proxy.send_event(UserEvent::Closed);
+            }
+            self.settings.ssh_error_seen();
             for e in self.path_watch.update(&s.peers, Instant::now()) {
                 let (key, body) = path_notice(&s.peers, e);
                 let _ = self.proxy.send_event(UserEvent::Notice(key, body));
@@ -1123,8 +1256,7 @@ impl App {
                 && update.latest.is_some()
                 && update.latest != self.config.notified_update
             {
-                self.config.notified_update = update.latest.clone();
-                self.config.save();
+                self.config = Config::change(|c| c.notified_update = update.latest.clone());
                 self.notice_pending = true;
             }
         }
@@ -1191,8 +1323,15 @@ impl App {
     fn on_ask(&mut self, el: &ActiveEventLoop, what: Ask) {
         match what {
             Ask::Show => {
-                if !main_app::open(&self.proxy) {
-                    self.on_ask(el, Ask::Popup);
+                let why = match main_app::open(&self.proxy) {
+                    main_app::Opened::Starting => return,
+                    main_app::Opened::Missing => Some(main_app::missing()),
+                    main_app::Opened::Failed => Some(main_app::failed()),
+                    main_app::Opened::NotForThisSystem => None,
+                };
+                self.on_ask(el, Ask::Popup);
+                if let Some(why) = why {
+                    self.show_notice(el, main_app::NOTICE.into(), why);
                 }
             }
             Ask::Popup if !self.popup_visible() => self.show_popup(self.last_anchor),
@@ -1204,6 +1343,7 @@ impl App {
                 self.config = Config::load();
                 i18n::set(self.config.language);
                 self.settings.lang = self.config.language;
+                self.settings.own_files_from = self.config.own_files_from.clone();
                 self.apply_theme();
                 self.redraw_all();
             }
@@ -1261,7 +1401,9 @@ impl App {
                 self.on_status(Ok(s));
             }
             // The switch itself shows the new setting
-            (Origin::Settings, Ok(s)) if kind == ActionKind::Prefs => self.on_status(Ok(s)),
+            (Origin::Settings, Ok(s)) if matches!(kind, ActionKind::Prefs | ActionKind::Ssh) => {
+                self.on_status(Ok(s))
+            }
             (Origin::Settings, Ok(s)) => {
                 let st = &mut self.settings;
                 st.busy = None;
@@ -1294,6 +1436,10 @@ impl App {
                 st.inputs[AUTH_KEY].clear();
                 self.on_status(Ok(s));
             }
+            (Origin::Settings, Err(e)) if kind == ActionKind::Ssh => {
+                self.settings.ssh_failed(Some(e));
+                let _ = self.commands.send(Command::Refresh);
+            }
             (Origin::Settings, Err(e)) => {
                 if kind == ActionKind::Update {
                     self.settings.checking = None;
@@ -1311,6 +1457,12 @@ impl App {
     }
 }
 
+/// What opens at startup: what this was started for or, without an icon to
+/// click, the popup
+fn opens_at_start(has_icon: bool, asked: Option<Ask>) -> Option<Ask> {
+    asked.or((!has_icon).then_some(Ask::Popup))
+}
+
 impl ApplicationHandler<UserEvent> for App {
     fn resumed(&mut self, el: &ActiveEventLoop) {
         if self.popup.is_none()
@@ -1324,17 +1476,13 @@ impl ApplicationHandler<UserEvent> for App {
             #[cfg(target_os = "macos")]
             mac::on_reopen(self.proxy.clone());
             match Tray::new(self.proxy.clone()) {
-                Ok(t) => {
-                    self.tray = Some(t);
-                    if let Some(what) = self.asked_on_start.take() {
-                        self.on_ask(el, what);
-                    }
-                }
-                Err(e) => {
-                    // Without a tray host, show the popup as a plain window
-                    eprintln!("retail-tray: {e}");
-                    self.show_popup(self.last_anchor);
-                }
+                Ok(t) => self.tray = Some(t),
+                // Without a tray host the popup is a plain window
+                Err(e) => eprintln!("retail-tray: {e}"),
+            }
+            let asked = self.asked_on_start.take();
+            if let Some(what) = opens_at_start(self.tray.is_some(), asked) {
+                self.on_ask(el, what);
             }
         }
     }
@@ -1342,12 +1490,13 @@ impl ApplicationHandler<UserEvent> for App {
     fn user_event(&mut self, el: &ActiveEventLoop, event: UserEvent) {
         match event {
             UserEvent::Notice(key, body) => self.show_notice(el, key, body),
-            UserEvent::OfferGone(id) => {
-                let key = files::offer_key(id);
+            UserEvent::Closed => self.place_notices(),
+            UserEvent::AskAgain(id) => self.ssh_watch.ask_again(id),
+            UserEvent::Unasked(key) => {
                 if let Some(i) = self
                     .notices
                     .iter()
-                    .position(|w| w.n.key == key && matches!(w.n.body, notice::Body::Offer { .. }))
+                    .position(|w| w.n.key == key && w.n.asks())
                 {
                     self.close_notice(i);
                 }
@@ -1379,23 +1528,12 @@ impl ApplicationHandler<UserEvent> for App {
                 self.redraw_all();
             }
             UserEvent::Api(ApiEvent::Server(result)) => {
-                let d = &mut self.dashboard;
-                let was_busy = d.is_busy();
-                d.busy = None;
-                match result {
-                    Ok(s) => {
-                        if !s.running {
-                            d.shown = None;
-                            d.draft = None;
-                        }
-                        d.status = Some(Ok(s));
-                    }
-                    // A failed command keeps the last status and shows why
-                    Err(e) if was_busy || matches!(d.status, Some(Ok(_))) => {
-                        d.message = Some((e, true))
-                    }
-                    Err(e) => d.status = Some(Err(e)),
-                }
+                self.dashboard.done(result);
+                self.dashboard.other_network = self.other_network();
+                self.redraw_dashboard();
+            }
+            UserEvent::Api(ApiEvent::Looked(result)) => {
+                self.dashboard.looked(result);
                 self.dashboard.other_network = self.other_network();
                 self.redraw_dashboard();
             }
@@ -1408,12 +1546,11 @@ impl ApplicationHandler<UserEvent> for App {
                             .creating
                             .take()
                             .unwrap_or_else(|| (tr("One-time invite").into(), true));
-                        d.shown = Some(dashboard::Shown {
+                        d.show(dashboard::Shown {
                             title,
                             code: inv.code,
                             expires_at: one_time.then_some(inv.expires_at),
                         });
-                        d.draft = None;
                         d.message = None;
                     }
                     Err(e) => {
@@ -1438,12 +1575,11 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                     Ok(code) => {
                         let name = d.invite_name(id).unwrap_or_default();
-                        d.shown = Some(dashboard::Shown {
+                        d.show(dashboard::Shown {
                             title: trf("Invite '{name}'", &[("name", &name)]),
                             code,
                             expires_at: None,
                         });
-                        d.draft = None;
                     }
                     Err(e) => d.invite_note = Some((e, true)),
                 }
@@ -1493,14 +1629,15 @@ impl ApplicationHandler<UserEvent> for App {
                 WindowEvent::RedrawRequested => self.redraw_dashboard(),
                 WindowEvent::CloseRequested => self.close_dashboard(),
                 WindowEvent::CursorMoved { position, .. } => {
-                    self.dashboard.cursor = Some(chrome::to_content((
+                    let at = chrome::to_content((
                         (position.x / scale) as f32,
                         (position.y / scale) as f32,
-                    )));
+                    ));
+                    self.dashboard.point(Some(self.dashboard.page.to_page(at)));
                     self.redraw_dashboard();
                 }
                 WindowEvent::CursorLeft { .. } => {
-                    self.dashboard.cursor = None;
+                    self.dashboard.point(None);
                     self.redraw_dashboard();
                 }
                 WindowEvent::MouseInput {
@@ -1529,17 +1666,18 @@ impl ApplicationHandler<UserEvent> for App {
                     let Some(at) = self.dashboard.cursor else {
                         return;
                     };
-                    match chrome::button_at(dashboard::WIDTH, chrome::to_window(at)) {
+                    let in_window = chrome::to_window(self.dashboard.page.to_view(at));
+                    match chrome::button_at(dashboard::WIDTH, in_window) {
                         Some(chrome::Button::Close) => return self.close_dashboard(),
                         Some(chrome::Button::Minimize) => {
-                            self.dashboard.cursor = None;
+                            self.dashboard.point(None);
                             if let Some(d) = &self.dashboard_win {
                                 d.window.set_minimized(true);
                             }
                         }
                         None => match self.dashboard.action_at(at.0, at.1) {
                             Some(a) => self.run_dashboard_action(a),
-                            None if chrome::drags(chrome::to_window(at)) => {
+                            None if chrome::drags(in_window) => {
                                 if let Some(d) = &self.dashboard_win {
                                     let _ = d.window.drag_window();
                                 }
@@ -1564,15 +1702,7 @@ impl ApplicationHandler<UserEvent> for App {
                     }
                 }
                 WindowEvent::MouseWheel { delta, .. } => {
-                    let rows = match delta {
-                        MouseScrollDelta::LineDelta(_, y) => -y.signum() as i32,
-                        MouseScrollDelta::PixelDelta(p) => -(p.y / 40.0) as i32,
-                    };
-                    if let Some((x, y)) = self.dashboard.cursor
-                        && rows != 0
-                        && (self.dashboard.scroll_nodes(x, y, rows)
-                            || self.dashboard.scroll_invites(x, y, rows))
-                    {
+                    if self.dashboard.scroll(Turn::new(delta, scale)) {
                         self.redraw_dashboard();
                     }
                 }
@@ -1599,11 +1729,11 @@ impl ApplicationHandler<UserEvent> for App {
                         (position.x / scale) as f32,
                         (position.y / scale) as f32,
                     ));
-                    self.settings.cursor = Some(self.settings.to_page(at));
+                    self.settings.point(Some(self.settings.page.to_page(at)));
                     self.redraw_settings();
                 }
                 WindowEvent::CursorLeft { .. } => {
-                    self.settings.cursor = None;
+                    self.settings.point(None);
                     self.redraw_settings();
                 }
                 WindowEvent::MouseInput {
@@ -1631,11 +1761,11 @@ impl ApplicationHandler<UserEvent> for App {
                     let Some(at) = self.settings.cursor else {
                         return;
                     };
-                    let in_window = chrome::to_window(self.settings.to_view(at));
+                    let in_window = chrome::to_window(self.settings.page.to_view(at));
                     match chrome::button_at(settings::WIDTH, in_window) {
                         Some(chrome::Button::Close) => return self.close_settings(),
                         Some(chrome::Button::Minimize) => {
-                            self.settings.cursor = None;
+                            self.settings.point(None);
                             if let Some(s) = &self.settings_win {
                                 s.window.set_minimized(true);
                             }
@@ -1671,34 +1801,7 @@ impl ApplicationHandler<UserEvent> for App {
                     self.redraw_settings();
                 }
                 WindowEvent::MouseWheel { delta, .. } => {
-                    let rows = match delta {
-                        MouseScrollDelta::LineDelta(_, y) => -y.signum() as i32,
-                        MouseScrollDelta::PixelDelta(p) => -(p.y / 40.0) as i32,
-                    };
-                    let st = &mut self.settings;
-                    let scrolled = match st.cursor {
-                        Some((x, y)) if rows != 0 && st.over_server_list(x, y) => {
-                            st.scroll_servers(rows)
-                        }
-                        Some((x, y)) if rows != 0 && st.over_peer_list(x, y) => {
-                            st.scroll_peers(rows)
-                        }
-                        // The page itself, when the window is shorter than it
-                        _ => {
-                            let px = match delta {
-                                MouseScrollDelta::LineDelta(_, y) => -y * 48.0,
-                                MouseScrollDelta::PixelDelta(p) => (-p.y / scale) as f32,
-                            };
-                            let before = st.cursor.map(|p| st.to_view(p));
-                            let moved = st.scroll_page(px);
-                            // The pointer stays put on screen while the page moves under it
-                            if moved && let Some(p) = before {
-                                st.cursor = Some(st.to_page(p));
-                            }
-                            moved
-                        }
-                    };
-                    if scrolled {
+                    if self.settings.scroll(Turn::new(delta, scale)) {
                         self.redraw_settings();
                     }
                 }
@@ -1743,11 +1846,7 @@ impl ApplicationHandler<UserEvent> for App {
                 }
             }
             WindowEvent::MouseWheel { delta, .. } => {
-                let rows = match delta {
-                    MouseScrollDelta::LineDelta(_, y) => -y.signum() as i32,
-                    MouseScrollDelta::PixelDelta(p) => -(p.y / 40.0) as i32,
-                };
-                if rows != 0 && self.ui.scroll_by(rows) {
+                if self.ui.scroll_by(Turn::new(delta, scale)) {
                     self.redraw_popup();
                 }
             }
@@ -1796,7 +1895,16 @@ impl ApplicationHandler<UserEvent> for App {
         {
             self.close_notice(i);
         }
-        let notice_deadline = self.notices.iter().filter_map(|w| w.n.expires).min();
+        for w in &mut self.notices {
+            if w.waits && w.n.settles().is_none() {
+                w.waits = false;
+                w.c.window.request_redraw();
+            }
+        }
+        let notice_deadline = (self.notices.iter())
+            .flat_map(|w| [w.n.expires, w.n.settles()])
+            .flatten()
+            .min();
         let deadline = popup_deadline
             .into_iter()
             .chain(confirmation_deadline)
@@ -1833,6 +1941,14 @@ fn popup_animations_enabled() -> bool {
 #[cfg(not(any(windows, target_os = "macos")))]
 fn popup_animations_enabled() -> bool {
     true
+}
+
+/// How tall the screen is that a window opens on. Wayland does not say which
+/// is the primary one, so there it is the lowest: the window fits on any.
+fn screen_height(el: &ActiveEventLoop) -> Option<f32> {
+    let height = |m: MonitorHandle| m.size().to_logical::<f64>(m.scale_factor()).height as f32;
+    (el.primary_monitor().map(height))
+        .or_else(|| el.available_monitors().map(height).min_by(f32::total_cmp))
 }
 
 /// Positions the popup next to the tray icon, inside the icon's monitor:
@@ -2107,11 +2223,13 @@ fn main() {
 
     let config = Config::load();
     i18n::set(config.language);
+    let mut settings = Settings::new(false, config.theme, config.language);
+    settings.own_files_from = config.own_files_from.clone();
     let mut app = App {
         proxy,
         fonts,
         ui: Ui::new(false),
-        settings: Settings::new(false, config.theme, config.language),
+        settings,
         config,
         popup: None,
         settings_win: None,
@@ -2119,6 +2237,7 @@ fn main() {
         dashboard_win: None,
         notices: Vec::new(),
         path_watch: Default::default(),
+        ssh_watch: Default::default(),
         conflict_told: false,
         tray: None,
         commands,
@@ -2204,6 +2323,8 @@ mod preview {
     fn peer(name: &str, last: u8, online: bool, direct: bool, hs: Option<u64>) -> PeerStatus {
         PeerStatus {
             wireguard: false,
+            refuses_files: false,
+            takes_ssh: true,
             hostname: name.into(),
             ip: std::net::Ipv4Addr::new(100, 64, 0, last),
             node_key: Key([last; 32]),
@@ -2225,6 +2346,7 @@ mod preview {
             rtt_ms: None,
             rtt_history: vec![],
             can_wake: !online,
+            own: true,
         }
     }
 
@@ -2256,6 +2378,7 @@ mod preview {
             },
             peer("nas", 3, true, true, Some(3)),
             PeerStatus {
+                takes_ssh: false,
                 path: Some("relay".into()),
                 ..peer("phone", 6, true, false, Some(40))
             },
@@ -2350,6 +2473,14 @@ mod preview {
             return View::Offline;
         }
         View::Status(Box::new(StatusResponse {
+            ssh: (backend != BackendState::NeedsLogin).then(|| retail_proto::api::SshStatus {
+                on: state == "port",
+                always_own: state == "port",
+                account: (state == "port").then(|| "alex".into()),
+                unavailable: (state == "no-sshd")
+                    .then_some(retail_proto::api::SshUnavailable::NoSshd),
+                ..Default::default()
+            }),
             state: backend,
             server: (backend != BackendState::NeedsLogin).then(|| "https://vpn.example.com".into()),
             control_connected: backend == BackendState::Running && state != "unreachable",
@@ -2363,6 +2494,7 @@ mod preview {
                 node_key: Key([1; 32]),
                 endpoints: vec![],
                 dns_name: "work-laptop.retail.internal".into(),
+                own: Some(state != "guest"),
             }),
             peers: if backend == BackendState::Running {
                 peers
@@ -2382,6 +2514,7 @@ mod preview {
                 open_router_port: matches!(state, "port" | "port-refused"),
                 upload_limit_mbit: (state == "port").then_some(50),
                 relay_for_others: state == "port",
+                steady_wifi: state == "port",
                 ..Default::default()
             },
             router_port: match state {
@@ -2475,6 +2608,7 @@ mod preview {
         );
         st.view = sample(match state {
             "change" | "server-menu" | "many-servers" | "language" => "connected",
+            "ssh-error" => "port",
             "info" => "info",
             "info-many" => "many",
             "info-off" => "login",
@@ -2482,6 +2616,9 @@ mod preview {
             _ => state,
         });
         st.lang_open = state == "language";
+        if state == "port" {
+            st.own_files_from.extend(st.server());
+        }
         if state.starts_with("info") {
             st.tab = crate::settings::Tab::Info;
         }
@@ -2534,17 +2671,14 @@ mod preview {
                 true,
             ));
         }
-        // A short screen: the window fits it and the page scrolls
-        if let Some(h) = std::env::var("RETAIL_PREVIEW_MAX_H")
-            .ok()
-            .and_then(|v| v.parse().ok())
-        {
-            st.max_view = h;
-            st.scroll = std::env::var("RETAIL_PREVIEW_SCROLL")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(0.0);
+        if state == "ssh-error" {
+            let why = crate::i18n::tr(
+                "Run this once in a terminal, then turn it on again: sudo retaild service register",
+            );
+            st.ssh_failed(Some(why.into()));
         }
+        st.lay_out(&fonts);
+        short_screen(&mut st.page);
         let w = crate::settings::WIDTH;
         save(out, w, st.view_height() + crate::chrome::top(), |pix, s| {
             crate::chrome::frame(pix, &fonts, s, w, dark, None, |pix| {
@@ -2553,13 +2687,24 @@ mod preview {
         })
     }
 
+    /// A short screen: the window fits it and the page scrolls
+    fn short_screen(page: &mut crate::page::Page) {
+        let var = |name| std::env::var(name).ok().and_then(|v| v.parse().ok());
+        if let Some(h) = var("RETAIL_PREVIEW_MAX_H") {
+            page.max_view = h;
+            page.scroll = var("RETAIL_PREVIEW_SCROLL").unwrap_or(0.0);
+        }
+    }
+
     /// `--state idle` (not hosting) or `running` (with devices and an invite)
     pub fn render_dashboard(out: &str, state: &str, dark: bool) -> Result<(), String> {
         use retail_proto::api::{ServerNode, ServerStatus};
+        use retail_proto::group::{GUESTS, Group, MINE};
         let fonts = Fonts::load()?;
         let mut d = crate::dashboard::Dashboard::new(dark);
         let node = |id: i64, name: &str, last: u8, online: bool, exit: bool| ServerNode {
             wireguard: false,
+            removal_pending: false,
             id,
             hostname: name.into(),
             os: if id == 1 {
@@ -2584,6 +2729,7 @@ mod preview {
             expires_at: None,
             expired: false,
             invite_id: None,
+            groups: vec![MINE],
         };
         d.status = Some(Ok(if state == "idle" {
             ServerStatus::default()
@@ -2606,6 +2752,8 @@ mod preview {
                     node(2, "desktop-home", 2, true, true),
                     node(3, "phone", 3, false, false),
                 ],
+                groups: Group::defaults(),
+                own: Some(1),
                 ..Default::default()
             }
         }));
@@ -2627,6 +2775,38 @@ mod preview {
                     .push(node(4 + i as i64, name, 4 + i as u8, i % 2 == 0, false));
             }
             d.node_scroll = 2;
+            // One was away when a device was removed
+            if let Some(Ok(st)) = &mut d.status {
+                st.nodes[3].removal_pending = true;
+            }
+        }
+        // Groups the administrator made, one that reaches a device
+        let names: &[&str] = if state == "create-many" {
+            &[
+                "게임 친구",
+                "Office",
+                "우리 가족과 가까운 친척들이 함께 쓰는 거실 텔레비전과 태블릿, 게임기",
+                "Contractors who help out in the summer",
+                "NAS",
+                "학교",
+            ]
+        } else {
+            &["게임 친구"]
+        };
+        if let Some(Ok(st)) = &mut d.status
+            && st.running
+        {
+            for (i, name) in names.iter().enumerate() {
+                let mut g = Group {
+                    id: 10 + i as i64,
+                    name: name.to_string(),
+                    ..Default::default()
+                };
+                g.reach.nodes = vec![2];
+                st.groups.push(g);
+            }
+            st.nodes[1].groups = vec![];
+            st.nodes[2].groups = st.groups.iter().map(|g| g.id).skip(1).collect();
         }
         // Behind CGNAT, with the internet tunnel off or on
         if (state == "cgnat" || state == "tunnel")
@@ -2661,6 +2841,7 @@ mod preview {
                     created_at: now,
                     name: name.map(str::to_string),
                     uses,
+                    groups: vec![GUESTS],
                 }
             };
             st.invites = vec![
@@ -2668,15 +2849,23 @@ mod preview {
                 invite(6, Some("Office"), 1, now + 20 * 24 * 3600),
                 invite(9, None, 0, now + 20 * 3600),
             ];
+            st.invites[0].groups = st.groups.iter().map(|g| g.id).collect();
         }
         if state == "idle" {
             d.other_network = Some("vpn.example.com".into());
-        } else if state == "create" {
+        } else if state.starts_with("create") {
             let mut name = crate::input::TextInput::new("", false);
             name.set("Friends");
             d.draft = Some(crate::dashboard::Draft {
-                multi: true,
+                multi: state != "create-once",
                 ttl: Some(168),
+                groups: match state {
+                    "create-group" => vec![10],
+                    "create-mine" => vec![MINE, 10],
+                    "create-many" => vec![GUESTS, 12],
+                    "create-once" => vec![GUESTS],
+                    _ => vec![],
+                },
                 name,
                 focused: true,
             });
@@ -2691,11 +2880,12 @@ mod preview {
         }
         // Lay out once to learn the height, then draw at that size
         let mut probe = Pixmap::new(1, 1).ok_or("bad size")?;
-        d.render(&fonts, &mut probe, 1.0);
+        short_screen(&mut d.page);
+        d.render_view(&fonts, &mut probe, 1.0);
         let w = crate::dashboard::WIDTH;
-        save(out, w, d.height() + crate::chrome::top(), |pix, s| {
+        save(out, w, d.view_height() + crate::chrome::top(), |pix, s| {
             crate::chrome::frame(pix, &fonts, s, w, dark, None, |pix| {
-                d.render(&fonts, pix, s);
+                d.render_view(&fonts, pix, s);
             })
         })
     }
@@ -2762,8 +2952,8 @@ mod preview {
         })
     }
 
-    /// `--state offer`, `waiting`, `sending`, `saved`, `failed`, `relayed`
-    /// or `direct`
+    /// `--state offer`, `offer-guest`, `waiting`, `sending`, `saved`, `failed`, `relayed`,
+    /// `direct`, `ssh`, `ssh-renamed`, `ssh-guest`, `ssh-open` or `ssh-closed`
     pub fn render_notice(out: &str, state: &str, dark: bool) -> Result<(), String> {
         use crate::notice::{Body, Notice, WIDTH};
         let fonts = crate::text::Fonts::load()?;
@@ -2787,6 +2977,19 @@ mod preview {
                 programs: vec!["Tailscale".into()],
                 range: "100.64.0.0/10".into(),
             }),
+            "ssh" | "ssh-renamed" | "ssh-guest" => Body::Request {
+                id: 1,
+                device: Key([4; 32]),
+                name: "work-macbook".into(),
+                renamed: state == "ssh-renamed",
+                guest: state == "ssh-guest",
+            },
+            "ssh-open" | "ssh-closed" => Body::Terminal {
+                name: "work-macbook".into(),
+                ids: (state == "ssh-open").then_some(1).into_iter().collect(),
+            },
+            "app-missing" => super::main_app::missing(),
+            "app-failed" => super::main_app::failed(),
             "relayed" => Body::Path {
                 device: "gaming-pc".into(),
                 text: "Now going through the relay, which is slower. A router or firewall blocked direct UDP".into(),
@@ -2807,9 +3010,14 @@ mod preview {
                 from: "work-laptop".into(),
                 name: "holiday-photos.zip".into(),
                 size: 1_024_000_000,
+                guest: state == "offer-guest",
             },
         };
         let mut n = Notice::new("preview".into(), body, dark);
+        // As once its buttons work
+        if std::env::var_os("RETAIL_PREVIEW_NEW").is_none() {
+            std::thread::sleep(std::time::Duration::from_millis(750));
+        }
         n.rate = 48_000_000.0;
         let h = n.height(&fonts);
         save(out, WIDTH, h, |pix, s| n.render(&fonts, pix, s))
@@ -2947,6 +3155,23 @@ mod placement_tests {
         assert_eq!(
             corner(m, (-1920.0, 0.0, 1920.0, 1032.0), POPUP, 10.0),
             (-350.0, 522.0)
+        );
+    }
+}
+
+#[cfg(test)]
+mod start_tests {
+    use super::*;
+
+    #[test]
+    fn opening_the_app_opens_it_with_or_without_a_tray_icon() {
+        assert_eq!(opens_at_start(true, Some(Ask::Show)), Some(Ask::Show));
+        assert_eq!(opens_at_start(false, Some(Ask::Show)), Some(Ask::Show));
+        assert_eq!(opens_at_start(true, None), None, "at sign-in");
+        assert_eq!(
+            opens_at_start(false, None),
+            Some(Ask::Popup),
+            "no icon to click"
         );
     }
 }

@@ -1,12 +1,16 @@
+use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
-use retail_proto::api::{BackendState, PeerStatus, PortState, SavedServer, StatusResponse};
+use retail_proto::api::{
+    BackendState, PeerStatus, PortState, SavedServer, SshStatus, SshUnavailable, StatusResponse,
+};
 use tiny_skia::{Color, Pixmap, Rect};
 
 use crate::config::ThemePref;
 use crate::draw::{Canvas, Theme, contains, shade, with_alpha};
 use crate::i18n::{LangPref, tr, trf};
 use crate::input::TextInput;
+use crate::page::{ListWheel, Page, Turn};
 use crate::text::{Fonts, Weight};
 use crate::ui::View;
 use retail_client::words::{self, bytes, date, duration, path_reason, server_label};
@@ -53,6 +57,12 @@ pub enum SettingsAction {
     AdvertiseExit(bool),
     OpenRouterPort(bool),
     RelayForOthers(bool),
+    SteadyWifi(bool),
+    TakeOwnFiles(bool),
+    /// Let other devices ask for a terminal here
+    Ssh(bool),
+    /// Let one's own in unasked
+    SshAlwaysOwn(bool),
     /// Mbit/s, 0 for none
     UploadLimit(u32),
     CheckUpdate,
@@ -62,14 +72,11 @@ pub enum SettingsAction {
     StartDaemon,
 }
 
-const NETWORK_H: f32 = 268.0;
 /// What clicking the upload limit steps through, in Mbit/s (0: none)
 const UPLOAD_STEPS: [u32; 9] = [0, 5, 10, 20, 50, 100, 200, 500, 1000];
 /// The About card: version, then the update row and the automatic-update toggle
 const ABOUT_H: f32 = 60.0 + 64.0 + 60.0;
 const ROW_H: f32 = 50.0;
-/// The title and tabs, which stay at the top while the page scrolls
-const HEADER_H: f32 = 64.0;
 /// Saved servers shown at once; more scroll
 const MAX_ROWS: usize = 4;
 /// The usage card: totals, time connected, this connection, memory
@@ -87,6 +94,13 @@ enum Style {
     Danger,
 }
 
+/// The lists that scroll
+#[derive(PartialEq)]
+enum List {
+    Servers,
+    Peers,
+}
+
 pub struct Settings {
     pub tab: Tab,
     /// The first device shown on the Info tab, when there are more than fit
@@ -95,6 +109,8 @@ pub struct Settings {
     pub dark: bool,
     pub theme: ThemePref,
     pub lang: LangPref,
+    /// `Config::own_files_from`
+    pub own_files_from: BTreeSet<String>,
     /// The language list is showing
     pub lang_open: bool,
     pub cursor: Option<(f32, f32)>,
@@ -114,14 +130,19 @@ pub struct Settings {
     pub checking: Option<Instant>,
     /// Result line under the server card: (text, is_error)
     pub message: Option<(String, bool)>,
+    /// Why a switch about terminals did not work, told under it, and how the
+    /// switches stood when that was first shown
+    ssh_error: Option<(String, Option<(bool, bool)>)>,
+    /// The two above in lines that fit (see `lay_out`), and whether a line
+    /// is the first of what is told
+    message_lines: Vec<(bool, String)>,
+    ssh_lines: Vec<(bool, String)>,
     /// First click on "Log out" arms it, and a second click within 4 s confirms
     pub confirm_logout: Option<Instant>,
     /// Whether the daemon is coming back from an update, or being started
     pub daemon: crate::ui::DaemonWait,
-    /// How far the page is scrolled, when it is taller than the window
-    pub scroll: f32,
-    /// The tallest the window's content may be on its screen
-    pub max_view: f32,
+    pub page: Page,
+    wheel: ListWheel,
     regions: Vec<(Rect, SettingsAction)>,
 }
 
@@ -134,6 +155,7 @@ impl Settings {
             dark,
             theme,
             lang,
+            own_files_from: BTreeSet::new(),
             lang_open: false,
             cursor: None,
             inputs: [
@@ -149,10 +171,13 @@ impl Settings {
             busy: None,
             checking: None,
             message: None,
+            ssh_error: None,
+            message_lines: Vec::new(),
+            ssh_lines: Vec::new(),
             confirm_logout: None,
             daemon: Default::default(),
-            scroll: 0.0,
-            max_view: f32::MAX,
+            page: Page::new(),
+            wheel: ListWheel::default(),
             regions: Vec::new(),
         }
     }
@@ -179,20 +204,49 @@ impl Settings {
             && (self.adding || (!self.logged_in() && self.servers().is_empty()))
     }
 
-    /// Scrolls the saved servers by `rows`; true if anything moved
-    pub fn scroll_servers(&mut self, rows: i32) -> bool {
-        let max = self.servers().len().saturating_sub(MAX_ROWS);
-        let next = (self.server_scroll as i32 + rows).clamp(0, max as i32) as usize;
-        let moved = next != self.server_scroll;
-        self.server_scroll = next;
-        if moved {
-            self.server_menu = None;
+    /// The pointer is at `at` on the page, or not in the window
+    pub fn point(&mut self, at: Option<(f32, f32)>) {
+        let before = self.list();
+        self.cursor = at;
+        if self.list() != before {
+            self.wheel.reset();
         }
-        moved
+    }
+
+    /// The list under the pointer
+    fn list(&self) -> Option<List> {
+        match self.cursor? {
+            (x, y) if self.over_server_list(x, y) => Some(List::Servers),
+            (x, y) if self.over_peer_list(x, y) => Some(List::Peers),
+            _ => None,
+        }
+    }
+
+    /// Scrolls the list under the pointer, or else the page, when the window
+    /// is shorter than it; true if anything moved
+    pub fn scroll(&mut self, turn: Turn) -> bool {
+        let (servers, peers) = (self.servers().len(), self.peers().len());
+        let moved = match self.list() {
+            Some(List::Servers) => {
+                let last = servers.saturating_sub(MAX_ROWS);
+                let moved = self.wheel.turn(turn, &mut self.server_scroll, last);
+                if moved == Some(true) {
+                    self.server_menu = None;
+                }
+                moved
+            }
+            Some(List::Peers) => {
+                let last = peers.saturating_sub(MAX_PEERS);
+                self.wheel.turn(turn, &mut self.peer_scroll, last)
+            }
+            None => None,
+        };
+        let height = self.height();
+        moved.unwrap_or_else(|| self.page.scroll_by(turn.px, height, &mut self.cursor))
     }
 
     /// Whether (x, y) is over the saved servers
-    pub fn over_server_list(&self, x: f32, y: f32) -> bool {
+    fn over_server_list(&self, x: f32, y: f32) -> bool {
         let top = 76.0 + 14.0 + 8.0;
         let bottom = top + self.servers().len().min(MAX_ROWS) as f32 * ROW_H;
         self.tab == Tab::General
@@ -219,19 +273,10 @@ impl Settings {
         76.0 + 14.0 + USAGE_H + USAGE_HINT_H + 40.0 + 14.0
     }
 
-    pub fn over_peer_list(&self, x: f32, y: f32) -> bool {
+    fn over_peer_list(&self, x: f32, y: f32) -> bool {
         let top = self.peers_top();
         let bottom = top + 8.0 + self.peers().len().min(MAX_PEERS) as f32 * PEER_ROW_H;
         self.tab == Tab::Info && (PAD..=WIDTH - PAD).contains(&x) && (top..=bottom).contains(&y)
-    }
-
-    /// Scrolls the devices on the Info tab by `rows`; true if anything moved
-    pub fn scroll_peers(&mut self, rows: i32) -> bool {
-        let max = self.peers().len().saturating_sub(MAX_PEERS);
-        let next = (self.peer_scroll as i32 + rows).clamp(0, max as i32) as usize;
-        let moved = next != self.peer_scroll;
-        self.peer_scroll = next;
-        moved
     }
 
     /// The saved servers, to switch between
@@ -313,95 +358,94 @@ impl Settings {
         self.logged_in() && !self.show_form() && !self.show_list()
     }
 
-    /// The window's content height: the page, or less on a small screen
+    /// The server this device is registered with
+    pub fn server(&self) -> Option<String> {
+        self.status().and_then(|s| s.server.clone())
+    }
+
+    /// Whether there may be other devices of the same person: not on a
+    /// guest's, where a setting about them would do nothing
+    fn has_own(&self) -> bool {
+        let me = self.status().and_then(|s| s.self_node.as_ref());
+        me.is_none_or(|me| me.own != Some(false)) && self.server().is_some()
+    }
+
+    /// Terminals on this device, where they can be opened at all
+    fn ssh(&self) -> Option<&SshStatus> {
+        let ssh = self.status()?.ssh.as_ref()?;
+        (ssh.unavailable != Some(SshUnavailable::System)).then_some(ssh)
+    }
+
+    pub fn ssh_failed(&mut self, why: Option<String>) {
+        self.ssh_error = why.map(|why| (why, None));
+    }
+
+    /// With a new status: an error is about switches that have been changed
+    /// since, elsewhere say, no longer
+    pub fn ssh_error_seen(&mut self) {
+        let now = self.ssh().map(|s| (s.on, s.always_own));
+        if let Some((_, at)) = &mut self.ssh_error {
+            match *at {
+                None => *at = now,
+                then if then != now => self.ssh_error = None,
+                _ => {}
+            }
+        }
+    }
+
+    /// Whether to show the switch for one's own devices, under that for all
+    fn has_ssh_own(&self) -> bool {
+        self.has_own() && self.ssh().is_some_and(|s| s.on)
+    }
+
+    /// The "this device" card. The row about AirDrop is for Macs only.
+    fn network_h(&self) -> f32 {
+        let rows = [
+            self.has_own(),
+            self.ssh().is_some(),
+            self.has_ssh_own(),
+            cfg!(target_os = "macos"),
+        ];
+        let ssh_error = match self.ssh_lines.len() {
+            _ if self.ssh().is_none() => 0.0,
+            0 => 0.0,
+            n => 10.0 + n as f32 * 16.0,
+        };
+        268.0 + 64.0 * rows.into_iter().filter(|r| *r).count() as f32 + ssh_error
+    }
+
+    /// Breaks what it has to tell into lines, which its height depends on
+    pub fn lay_out(&mut self, fonts: &Fonts) {
+        let lines = |text: &str, px: f32, w: f32| -> Vec<(bool, String)> {
+            (text.lines().enumerate())
+                .flat_map(|(i, line)| {
+                    let parts = crate::text::wrap(fonts, line, px, w);
+                    parts.into_iter().map(move |p| (i == 0, p))
+                })
+                .collect()
+        };
+        let w = WIDTH - 2.0 * PAD;
+        let message = self.message.as_ref().map_or("", |(m, _)| m);
+        self.message_lines = lines(message, 12.5, w - 8.0);
+        let ssh = self.ssh_error.as_ref().map_or("", |(why, _)| why);
+        self.ssh_lines = lines(ssh, 12.0, w - 32.0);
+    }
+
     pub fn view_height(&self) -> f32 {
-        self.height().min(self.max_view)
+        self.page.view_height(self.height())
     }
 
-    /// Scrolls the page by `px`; false when it did not move
-    pub fn scroll_page(&mut self, px: f32) -> bool {
-        let before = self.scroll;
-        self.clamp_scroll();
-        self.scroll = (self.scroll + px).clamp(0.0, self.height() - self.view_height());
-        self.scroll != before
-    }
-
-    pub fn clamp_scroll(&mut self) {
-        self.scroll = self
-            .scroll
-            .clamp(0.0, (self.height() - self.view_height()).max(0.0));
-    }
-
-    /// A point in the window's content to one on the page (the title and
-    /// tabs stay put)
-    pub fn to_page(&self, p: (f32, f32)) -> (f32, f32) {
-        if p.1 < HEADER_H {
-            p
-        } else {
-            (p.0, p.1 + self.scroll)
-        }
-    }
-
-    /// A point on the page to one in the window's content
-    pub fn to_view(&self, p: (f32, f32)) -> (f32, f32) {
-        if p.1 < HEADER_H {
-            p
-        } else {
-            (p.0, p.1 - self.scroll)
-        }
-    }
-
-    /// Draws the page scrolled into `pix` (the window's content), with a
-    /// scroll bar when it does not fit
+    /// Draws the page scrolled into `pix` (the window's content)
     pub fn render_view(&mut self, fonts: &Fonts, pix: &mut Pixmap, scale: f32) {
-        self.clamp_scroll();
-        let (page_h, view_h) = (self.height(), self.view_height());
-        if page_h <= view_h + 0.5 {
-            return self.render(fonts, pix, scale);
-        }
-        let Some(mut page) = Pixmap::new(pix.width(), (page_h * scale).ceil() as u32) else {
+        let height = self.height();
+        self.page.scroll_by(0.0, height, &mut self.cursor);
+        let Some(mut page) = self.page.whole(pix, height, scale) else {
             return self.render(fonts, pix, scale);
         };
         self.render(fonts, &mut page, scale);
-        pix.draw_pixmap(
-            0,
-            -(self.scroll * scale).round() as i32,
-            page.as_ref(),
-            &tiny_skia::PixmapPaint::default(),
-            tiny_skia::Transform::identity(),
-            None,
-        );
-        // The title and tabs over it, as they are at the top
-        let header = (HEADER_H * scale).round() as u32;
-        if self.scroll > 0.0
-            && let Some(top) = tiny_skia::IntRect::from_xywh(0, 0, page.width(), header)
-                .and_then(|r| page.clone_rect(r))
-        {
-            pix.draw_pixmap(
-                0,
-                0,
-                top.as_ref(),
-                &tiny_skia::PixmapPaint::default(),
-                tiny_skia::Transform::identity(),
-                None,
-            );
-        }
-        let t = Theme::new(self.dark);
         let mut c = Canvas { pix, fonts, scale };
-        if self.scroll > 0.0 {
-            c.hline(0.0, WIDTH, HEADER_H, t.border);
-        }
-        let track = view_h - HEADER_H;
-        let thumb = (track * view_h / page_h).max(32.0);
-        let y = HEADER_H + (track - thumb) * self.scroll / (page_h - view_h);
-        c.fill_rrect(
-            WIDTH - 7.0,
-            y + 2.0,
-            4.0,
-            thumb - 4.0,
-            2.0,
-            with_alpha(t.dim, 0.5),
-        );
+        self.page
+            .show(&page, height, &mut c, &Theme::new(self.dark));
     }
 
     pub fn height(&self) -> f32 {
@@ -419,12 +463,12 @@ impl Settings {
         }
         // Mirrors `render`: title, then the sections (label 14 + content),
         // 40 between sections, 24 bottom padding
-        let message = self
-            .message
-            .as_ref()
-            .map_or(0.0, |(m, _)| 30.0 + 18.0 * m.matches('\n').count() as f32);
+        let message = match self.message_lines.len() {
+            0 => 0.0,
+            n => 30.0 + 18.0 * (n - 1) as f32,
+        };
         let network = if self.show_network() {
-            40.0 + 14.0 + NETWORK_H
+            40.0 + 14.0 + self.network_h()
         } else {
             0.0
         };
@@ -456,6 +500,7 @@ impl Settings {
         let t = Theme::new(self.dark);
         let mut c = Canvas { pix, fonts, scale };
         self.regions.clear();
+        self.lay_out(fonts);
         let h = self.height();
         c.fill_rect(0.0, 0.0, WIDTH, h, t.bg);
 
@@ -540,20 +585,13 @@ impl Settings {
             View::Status(s) => self.account(&mut c, &t, &s, inner_x, y + 16.0, inner_w),
         }
         y += card_h;
-        if let Some((msg, error)) = &self.message {
+        if let Some((_, error)) = &self.message {
             let color = if *error { t.red } else { t.accent };
-            // A second line is the hint under an error
-            for (i, line) in msg.lines().enumerate() {
-                let color = if i == 0 { color } else { t.dim };
-                c.text(
-                    line,
-                    PAD + 4.0,
-                    y + 22.0,
-                    12.5,
-                    Weight::Regular,
-                    color,
-                    Some(WIDTH - 2.0 * PAD - 8.0),
-                );
+            // After the first come hints
+            for (i, (first, line)) in self.message_lines.iter().enumerate() {
+                let color = if *first { color } else { t.dim };
+                let y0 = y + if i == 0 { 22.0 } else { 10.0 };
+                c.text(line, PAD + 4.0, y0, 12.5, Weight::Regular, color, None);
                 y += if i == 0 { 30.0 } else { 18.0 };
             }
         }
@@ -565,7 +603,7 @@ impl Settings {
             section(&mut c, &t, tr("This device"), y);
             y += 14.0;
             self.network(&mut c, &t, &s, y);
-            y += NETWORK_H;
+            y += self.network_h();
         }
 
         y += 40.0;
@@ -1296,7 +1334,7 @@ impl Settings {
 
     fn network(&mut self, c: &mut Canvas, t: &Theme, s: &StatusResponse, y: f32) {
         let (x, w) = (PAD, WIDTH - 2.0 * PAD);
-        c.fill_rrect(x, y, w, NETWORK_H, 12.0, t.surface);
+        c.fill_rrect(x, y, w, self.network_h(), 12.0, t.surface);
         let ix = x + 16.0;
         c.text(
             tr("Offer as exit node"),
@@ -1435,27 +1473,73 @@ impl Settings {
             SettingsAction::UploadLimit(next),
         );
 
-        let y = y + 64.0;
-        c.hline(ix, x + w - 16.0, y, t.border);
-        c.text(
+        let relay = (
             tr("Relay for others"),
-            ix,
-            y + 26.0,
-            13.5,
-            Weight::Regular,
-            t.text,
-            Some(w - 100.0),
-        );
-        c.text(
             tr("Devices that cannot connect directly go through this one."),
-            ix,
-            y + 44.0,
-            11.5,
-            Weight::Regular,
-            t.dim,
-            Some(w - 100.0),
         );
         let on = s.prefs.relay_for_others;
+        let y = y + 64.0;
+        self.switch_row(c, t, y, relay, on, SettingsAction::RelayForOthers(!on));
+
+        let mut y = y + 64.0;
+        if self.has_own() {
+            let which = words::own_devices(s);
+            let files = (tr("Always accept files from my devices"), which.as_str());
+            let on = self
+                .server()
+                .is_some_and(|s| self.own_files_from.contains(&s));
+            self.switch_row(c, t, y, files, on, SettingsAction::TakeOwnFiles(!on));
+            y += 64.0;
+        }
+        if let Some(ssh) = self.ssh() {
+            let (on, about) = (ssh.on, words::ssh(ssh));
+            let row = (tr("Receive terminals (SSH)"), about.as_str());
+            self.switch_row(c, t, y, row, on, SettingsAction::Ssh(!on));
+            y += 64.0;
+        }
+        if self.has_ssh_own() {
+            let on = self.ssh().is_some_and(|s| s.always_own);
+            let own = (
+                tr("Always allow SSH from my devices"),
+                tr("Whoever controls the network's server could get in too."),
+            );
+            self.switch_row(c, t, y, own, on, SettingsAction::SshAlwaysOwn(!on));
+            y += 64.0;
+        }
+        if self.ssh().is_some() && !self.ssh_lines.is_empty() {
+            for (i, (first, line)) in self.ssh_lines.iter().enumerate() {
+                let color = if *first { t.red } else { t.dim };
+                let y0 = y + 8.0 + i as f32 * 16.0;
+                c.text(line, ix, y0, 12.0, Weight::Regular, color, None);
+            }
+            y += 10.0 + self.ssh_lines.len() as f32 * 16.0;
+        }
+        if cfg!(target_os = "macos") {
+            let steady = (
+                tr("Smoother streaming"),
+                tr("AirDrop and AirPlay pause during streams and downloads."),
+            );
+            let on = s.prefs.steady_wifi;
+            self.switch_row(c, t, y, steady, on, SettingsAction::SteadyWifi(!on));
+        }
+    }
+
+    /// A row of the "this device" card: a name, a line about it, a switch
+    fn switch_row(
+        &mut self,
+        c: &mut Canvas,
+        t: &Theme,
+        y: f32,
+        (name, about): (&str, &str),
+        on: bool,
+        action: SettingsAction,
+    ) {
+        let (x, w) = (PAD, WIDTH - 2.0 * PAD);
+        let ix = x + 16.0;
+        c.hline(ix, x + w - 16.0, y, t.border);
+        let width = Some(w - 100.0);
+        c.text(name, ix, y + 26.0, 13.5, Weight::Regular, t.text, width);
+        c.text(about, ix, y + 44.0, 11.5, Weight::Regular, t.dim, width);
         let (tw, th) = (42.0, 24.0);
         let (tx, ty) = (x + w - 16.0 - tw, y + 18.0);
         let r = Rect::from_xywh(tx - 6.0, ty - 6.0, tw + 12.0, th + 12.0).unwrap();
@@ -1472,7 +1556,7 @@ impl Settings {
             tx + th / 2.0
         };
         c.circle(kx, ty + th / 2.0, th / 2.0 - 3.0, t.knob);
-        self.regions.push((r, SettingsAction::RelayForOthers(!on)));
+        self.regions.push((r, action));
     }
 
     fn account(&mut self, c: &mut Canvas, t: &Theme, s: &StatusResponse, x: f32, y: f32, w: f32) {
@@ -1815,5 +1899,59 @@ fn rtt_graph(c: &mut Canvas, t: &Theme, history: &[u16], x: f32, y: f32) {
             t.red
         };
         c.fill_rect(bx, y + GRAPH_H - h, 1.0, h, color);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_error_stays_until_the_switches_have_changed() {
+        let mut s = Settings::new(false, ThemePref::Light, LangPref::En);
+        let see = |s: &mut Settings, on: bool| {
+            let status = serde_json::json!({
+                "state": "running", "control_connected": true, "peers": [], "ssh": {"on": on}
+            });
+            s.view = View::Status(Box::new(serde_json::from_value(status).unwrap()));
+            s.ssh_error_seen();
+            s.ssh_error.is_some()
+        };
+        s.ssh_failed(Some("first".into()));
+        assert!(see(&mut s, false) && see(&mut s, false));
+        // It was turned on elsewhere, and now it does not go off
+        assert!(!see(&mut s, true));
+        s.ssh_failed(Some("second".into()));
+        assert!(see(&mut s, true) && see(&mut s, true));
+        // Another before that one was seen to be over
+        s.ssh_failed(None);
+        s.ssh_failed(Some("third".into()));
+        assert!(see(&mut s, false) && see(&mut s, false));
+    }
+
+    /// A line that is too long ends in dots, and these say who gets in
+    #[test]
+    fn the_rows_about_terminals_fit() {
+        let fonts = Fonts::load().unwrap();
+        for (en, px) in [
+            ("Receive terminals (SSH)", 13.5),
+            ("Other devices can then ask for one here.", 11.5),
+            ("They open as {account}. New devices are asked about.", 11.5),
+            (
+                "They open as {account}. My devices are not asked about.",
+                11.5,
+            ),
+            ("Always allow SSH from my devices", 13.5),
+            (
+                "Whoever controls the network's server could get in too.",
+                11.5,
+            ),
+        ] {
+            for text in crate::i18n::in_all(en) {
+                let text = text.replace("{account}", "server-c");
+                let w = fonts.measure(&text, px, Weight::Regular);
+                assert!(w <= WIDTH - 2.0 * PAD - 100.0, "{w}: {text}");
+            }
+        }
     }
 }

@@ -17,8 +17,9 @@ A self-hosted mesh VPN. Your devices reach each other directly over WireGuard, f
 - **Works behind CGNAT** with a helper node (any member device that other networks can reach, or a VPS), or with no other machine at all through an opt-in Cloudflare quick tunnel.
 - **MagicDNS**: reach devices by name, such as `nas.retail.internal`.
 - **Android app** with the same connections as on a computer: direct paths, the relay, files and exit nodes.
-- **iPhone** (and any other phone) through the official WireGuard app: scan a QR code from the main app or `retail server phone NAME`. The hosting device must be reachable over UDP.
-- **Access control** with device tags and rules.
+- **iPhone** (and any other phone) through the official WireGuard app: scan a QR code from the main app or `retail server phone NAME --group mine`. The hosting device must be reachable over UDP.
+- **Groups** say what each device may do: your own reach everything, a friend's only what you allow. Access rules, by device, tag or port, narrow that further.
+- **Terminals over SSH** without passwords or keys to set up: turn them on for a device once, and its user is asked the first time another one wants in.
 - **Subnet routes**: reach a whole LAN (printers, NAS, cameras) through one device in it.
 - **Lost devices** are cut off with one click; device keys can expire, and devices gone for long are cleaned up.
 - **Encrypted server backups** to restore or move the server; devices keep their addresses and names.
@@ -74,11 +75,11 @@ See [Self-hosting](docs/SELF-HOSTING.md) for both.
 
 ## Quick start
 
-On the device that will be the server, in the app: **Manage server → Open server** (in the tray popup, under ⚙), then **Create invite**. Or:
+On the device that will be the server, in the app: **Manage server → Open server** (in the tray popup, under ⚙), then **Create invite**, where you choose the groups of the device that joins: **My devices** for your own (full access), **Guests** or a group you made for anyone else's. Or:
 
 ```sh
 retail server start
-retail server invite
+retail server invite --group mine     # for a device of your own; --group guests for a friend's
 ```
 
 On the other devices, paste the code in **⚙ → Settings** and click **Connect**. Or:
@@ -94,7 +95,9 @@ Then, for example:
 ```sh
 retail set --advertise-exit-node                                      # offer this device as the way to the internet
 retail set --exit-node <device>                                       # send internet traffic through another device
-retail server acl allow --from '*' --to tag:server --ports tcp:443    # access rules
+retail ssh <device>                                                   # a terminal there, once it has `retail ssh-access on`
+retail server groups set guests --reach nas --files on                # what guests may do
+retail server acl allow --from '*' --to tag:server --ports tcp:443    # access rules, which narrow what groups allow
 retail server helper-device <device>                                  # helper node behind CGNAT
 retail server tunnel on                                               # or a Cloudflare tunnel, no other machine
 retail set --advertise-routes 192.168.1.0/24                          # route this LAN (then: retail server routes <device>)
@@ -106,7 +109,7 @@ retail server web                                                     # open the
 
 ## Documentation
 
-- [Self-hosting](docs/SELF-HOSTING.md): servers, helper nodes, CDN and REALITY, access rules, subnet routes, backups, updates
+- [Self-hosting](docs/SELF-HOSTING.md): servers, helper nodes, CDN and REALITY, groups and access rules, subnet routes, backups, updates
 - [Design](docs/DESIGN.md): how it works, security model, performance, known limitations
 - [Development](docs/DEVELOPMENT.md): building, tests, releases
 

@@ -20,6 +20,7 @@ pub struct Transfer {
 /// The fixed texts of the app, which it looks up by their English
 pub const LABELS: &[&str] = &[
     "Accept",
+    "Always accept files from my devices",
     "Address",
     "Android did not allow the VPN. Press Connect and allow it.",
     "Back",
@@ -83,6 +84,50 @@ fn lines((what, hint): (String, Option<String>)) -> Value {
     json!([what, hint.unwrap_or_default()])
 }
 
+/// How a file is taken, and how that ended. `from` is the sending device of a
+/// file nobody was asked about: no question named it.
+pub fn receiving(name: &str, from: Option<&str>) -> String {
+    let name = words::file_name(name);
+    match from {
+        Some(device) => trf(
+            "Receiving {name} from {device}…",
+            &[("device", &device), ("name", &name)],
+        ),
+        None => trf("Receiving {name}…", &[("name", &name)]),
+    }
+}
+
+pub fn saved(name: &str, from: Option<&str>) -> String {
+    let name = words::file_name(name);
+    match from {
+        Some(device) => trf(
+            "Saved {name} from {device} in Downloads.",
+            &[("device", &device), ("name", &name)],
+        ),
+        None => trf("Saved {name} in Downloads.", &[("name", &name)]),
+    }
+}
+
+pub fn not_saved(name: &str, error: &str) -> String {
+    let name = words::file_name(name);
+    trf(
+        "Could not save {name}: {error}",
+        &[("name", &name), ("error", &error)],
+    )
+}
+
+/// Whose files are saved without asking: the devices by name, so that one put
+/// into the group by mistake is seen
+fn own_devices(s: &StatusResponse) -> String {
+    let own = s.peers.iter().filter(|p| p.own);
+    let names: Vec<&str> = own.map(|p| p.hostname.as_str()).collect();
+    if names.is_empty() {
+        tr("Saved in Downloads without asking.").to_string()
+    } else {
+        names.join(", ")
+    }
+}
+
 /// The server's address without the scheme, as people know it
 fn server_name(url: &str) -> &str {
     url.trim_start_matches("https://")
@@ -120,7 +165,7 @@ pub fn state(s: &StatusResponse, transfers: &[Transfer]) -> Value {
                 "exit": p.exit_node,
                 "exitUsed": used,
                 "canWake": p.can_wake && !p.online,
-                "files": p.online && !p.wireguard,
+                "files": p.online && p.takes_files(),
                 "sent": words::bytes(p.total_tx_bytes.unwrap_or(p.tx_bytes)),
                 "received": words::bytes(p.total_rx_bytes.unwrap_or(p.rx_bytes)),
             })
@@ -135,14 +180,22 @@ pub fn state(s: &StatusResponse, transfers: &[Transfer]) -> Value {
         .file_offers
         .iter()
         .map(|o| {
-            let size = words::bytes(o.size);
+            let (name, size) = (words::file_name(&o.name), words::bytes(o.size));
+            let mut text = trf(
+                "{from} wants to send you {name} ({size}).",
+                &[("from", &o.from), ("name", &name), ("size", &size)],
+            );
+            if o.guest {
+                text += " ";
+                text += tr("It is not one of your own devices.");
+            }
             json!({
                 "id": o.id,
+                // What it is saved as; the others are shown
                 "name": o.name,
-                "text": trf(
-                    "{from} wants to send you {name} ({size}).",
-                    &[("from", &o.from), ("name", &o.name), ("size", &size)],
-                ),
+                "title": trf("File from {device}", &[("device", &o.from)]),
+                "own": o.own,
+                "text": text,
             })
         })
         .collect();
@@ -167,7 +220,16 @@ pub fn state(s: &StatusResponse, transfers: &[Transfer]) -> Value {
         }),
         "error": words::error_text(s).map(lines),
         "conflict": words::conflict_text(s).map(lines),
-        "me": s.self_node.as_ref().map(|n| json!({"name": n.hostname, "ip": n.ip.to_string()})),
+        "me": s.self_node.as_ref().map(|n| {
+            // Whether there may be others of the same person: not on a guest's
+            let own = n.own != Some(false);
+            json!({
+                "name": n.hostname, "ip": n.ip.to_string(), "own": own,
+                "ownDevices": own_devices(s),
+            })
+        }),
+        // Which network this is: a setting may hold for some only
+        "server": s.server.as_deref().unwrap_or_default(),
         "count": trf(
             "{online} of {total} connected",
             &[("online", &online), ("total", &s.peers.len())],
@@ -216,6 +278,72 @@ mod tests {
         assert_eq!(p["received"], "2.0 KB");
         assert_eq!((&p["files"], &p["canWake"]), (&json!(true), &json!(false)));
         assert_eq!(p["key"], key);
+    }
+
+    #[test]
+    fn the_setting_names_the_devices_it_covers() {
+        let peer = |name: &str, own: bool| {
+            json!({
+                "hostname": name, "ip": "100.64.0.2", "online": false, "own": own,
+                "node_key": retail_proto::Key([7; 32]).to_string(), "endpoint": null,
+                "candidates": [], "last_handshake_secs": null, "tx_bytes": 0, "rx_bytes": 0,
+            })
+        };
+        let covered = |peers: Value| {
+            let mut s = status(peers);
+            s.self_node = serde_json::from_value(json!({
+                "hostname": "phone", "ip": "100.64.0.9", "endpoints": [],
+                "node_key": retail_proto::Key([9; 32]).to_string(),
+            }))
+            .unwrap();
+            state(&s, &[])["me"]["ownDevices"].clone()
+        };
+        assert_eq!(
+            covered(json!([
+                peer("desk", true),
+                peer("guest", false),
+                peer("laptop", true)
+            ])),
+            "desk, laptop"
+        );
+        assert_eq!(
+            covered(json!([peer("guest", false)])),
+            tr("Saved in Downloads without asking.")
+        );
+    }
+
+    #[test]
+    fn the_app_knows_the_network_and_whose_file_it_is() {
+        let mut s = status(json!([]));
+        s.file_offers = serde_json::from_value(json!([
+            {"id": 1, "from": "desk", "name": "a.txt", "size": 1, "own": true},
+            {"id": 2, "from": "guest", "name": "b.txt", "size": 1, "guest": true},
+        ]))
+        .unwrap();
+        let v = state(&s, &[]);
+        assert_eq!(v["server"], "https://192.0.2.1:8443");
+        assert_eq!(v["offers"][0]["own"], true);
+        assert_eq!(v["offers"][1]["own"], false);
+        let text = |n: usize| v["offers"][n]["text"].as_str().unwrap().to_string();
+        assert!(!text(0).contains("own devices") && text(1).contains("own devices"));
+        s.server = None;
+        assert_eq!(state(&s, &[])["server"], "");
+    }
+
+    #[test]
+    fn a_file_taken_unasked_names_its_device() {
+        assert_eq!(
+            receiving("a.txt", Some("desk")),
+            "Receiving a.txt from desk…"
+        );
+        assert_eq!(
+            saved("a.txt", Some("desk")),
+            "Saved a.txt from desk in Downloads."
+        );
+        // The question did already
+        assert_eq!(receiving("a.txt", None), "Receiving a.txt…");
+        assert_eq!(saved("a.txt", None), "Saved a.txt in Downloads.");
+        assert_eq!(not_saved("a.txt", "full"), "Could not save a.txt: full");
     }
 
     /// The app asks for texts by their English: one it does not find here

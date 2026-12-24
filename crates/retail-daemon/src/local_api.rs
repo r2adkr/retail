@@ -17,7 +17,8 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use retail_proto::api::{
     ApiError, HelperStartRequest, HelperStatus, InviteRequest, PrefsRequest, ServerSelect,
-    ServerStartRequest, SystemProxy, UpRequest,
+    ServerStartRequest, SshAccess, SshAction, SshAnswer, SshDeviceRequest, SshOpen, SystemProxy,
+    UpRequest,
 };
 
 use crate::backend::Backend;
@@ -71,6 +72,27 @@ impl Drop for UnixSocketPath {
     }
 }
 
+/// Who is at the other end of the local API's socket
+#[cfg(target_os = "macos")]
+#[derive(Clone, Copy)]
+pub struct UnixCaller(Option<u32>);
+
+#[cfg(target_os = "macos")]
+impl
+    axum::extract::connect_info::Connected<
+        axum::serve::IncomingStream<'_, tokio::net::UnixListener>,
+    > for UnixCaller
+{
+    fn connect_info(s: axum::serve::IncomingStream<'_, tokio::net::UnixListener>) -> Self {
+        UnixCaller(s.io().peer_cred().ok().map(|c| c.uid()))
+    }
+}
+
+/// The account a request comes from, as the kernel says. `None` where it does
+/// not (a TCP connection on macOS and Windows).
+#[derive(Clone, Copy)]
+struct Uid(Option<u32>);
+
 /// Whether the request carried the administrator token
 #[derive(Clone, Copy)]
 struct Admin(bool);
@@ -94,6 +116,13 @@ pub fn router(
         .route("/wake", post(wake))
         .route("/files/{id}/accept", post(accept_file))
         .route("/files/{id}/decline", post(decline_file))
+        .route("/files/{id}/saved", post(file_saved))
+        .route("/ssh/access", post(ssh_access))
+        .route("/ssh/devices", post(ssh_device))
+        .route("/ssh/requests/{id}", post(ssh_answer))
+        .route("/ssh/sessions/{id}/end", post(ssh_end))
+        .route("/ssh/open", post(ssh_open))
+        .route("/ssh/stream/{ticket}", post(ssh_stream))
         .route("/server", get(server_status))
         .route("/server/start", post(server_start))
         .route("/server/stop", post(server_stop))
@@ -102,6 +131,9 @@ pub fn router(
         .route("/server/wireguard", post(server_wireguard))
         .route("/server/nodes/{id}/delete", post(server_delete_node))
         .route("/server/nodes/{id}/tags", post(server_tags))
+        .route("/server/nodes/{id}/groups", post(server_node_groups))
+        .route("/server/groups", post(server_group))
+        .route("/server/groups/{id}/delete", post(server_delete_group))
         .route("/server/nodes/{id}/routes", post(server_routes))
         .route("/server/nodes/{id}/renew", post(server_renew))
         .route("/server/expiry", post(server_expiry))
@@ -112,6 +144,8 @@ pub fn router(
         .route("/server/helper-device", post(server_helper_device))
         .route("/server/tunnel", post(server_tunnel))
         .route("/server/invites/{id}/revoke", post(server_revoke_invite))
+        .route("/server/invites/{id}/groups", post(server_invite_groups))
+        .route("/server/invites/{id}/remove", post(server_remove_invited))
         // POST so the guard asks for the token: the answer is a reusable invite
         .route("/server/invites/{id}/code", post(server_named_code))
         // The installer of a named invite, for the tray's server window
@@ -154,13 +188,20 @@ async fn guard(
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
         .map(|c| c.0);
     let user = peer.and_then(|p| local_user(p, api));
-    if req.method() != axum::http::Method::GET {
+    let terminals = req.uri().path().starts_with("/ssh/");
+    if terminals || req.method() != axum::http::Method::GET {
         let given = req
             .headers()
             .get(retail_proto::local::TOKEN_HEADER)
             .map(|v| v.as_bytes());
-        let ok = given.is_some_and(|g| same_secret(g, token.as_bytes())) || user.is_some();
-        if !ok {
+        let token = given.is_some_and(|g| same_secret(g, token.as_bytes()));
+        if !allowed(terminals, token, user.is_some()) {
+            if user.is_some() {
+                return error(
+                    StatusCode::FORBIDDEN,
+                    "terminals need the token: sign in to this computer again",
+                );
+            }
             return error(
                 StatusCode::FORBIDDEN,
                 "not allowed: run as administrator/root, or (Linux) join the `retail` group",
@@ -173,7 +214,25 @@ async fn guard(
         .is_some_and(|g| same_secret(g.as_bytes(), admin.as_bytes()))
         || user == Some(LocalUser::Root);
     req.extensions_mut().insert(Admin(is_admin));
+    #[cfg(target_os = "macos")]
+    let uid = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<UnixCaller>>()
+        .and_then(|c| c.0.0);
+    #[cfg(target_os = "linux")]
+    let uid = peer.and_then(|p| retail_proto::listener::peer_uid(p, api));
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let uid = None;
+    req.extensions_mut().insert(Uid(uid));
     next.run(req).await
+}
+
+/// Whether a request may change something. Being the user is not enough for
+/// terminals: a program shut in a sandbox or container that shares this
+/// computer's network has the user's number too, but not their files, and a
+/// terminal would be the way out.
+fn allowed(terminals: bool, token: bool, user: bool) -> bool {
+    token || (user && !terminals)
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -336,7 +395,7 @@ async fn accept_file(
     State(b): State<Arc<Backend>>,
     axum::extract::Path(id): axum::extract::Path<u64>,
 ) -> Response {
-    match b.accept_file(id).await {
+    match b.accept_file(id) {
         Ok((offer, body)) => {
             let mut r = Response::new(body);
             r.headers_mut()
@@ -357,6 +416,124 @@ async fn decline_file(
 ) -> Response {
     b.decline_file(id);
     Json(serde_json::json!({})).into_response()
+}
+
+async fn file_saved(
+    State(b): State<Arc<Backend>>,
+    axum::extract::Path(id): axum::extract::Path<u64>,
+) -> Response {
+    b.file_saved(id);
+    Json(serde_json::json!({})).into_response()
+}
+
+async fn done(b: &Backend, result: anyhow::Result<()>) -> Response {
+    match result {
+        Ok(()) => Json(b.status().await).into_response(),
+        Err(e) => failed(e),
+    }
+}
+
+/// Goes on when the app that asked has given up waiting: what was turned off
+/// or blocked is not to stay as it was
+async fn to_the_end<T: Send + 'static>(
+    work: impl Future<Output = anyhow::Result<T>> + Send + 'static,
+) -> anyhow::Result<T> {
+    tokio::spawn(work).await?
+}
+
+async fn ssh_access(
+    State(b): State<Arc<Backend>>,
+    axum::Extension(uid): axum::Extension<Uid>,
+    Json(req): Json<SshAccess>,
+) -> Response {
+    let gives = req.on == Some(true) || req.always_own == Some(true);
+    let work = {
+        let b = b.clone();
+        async move { b.ssh_access(uid.0, req).await }
+    };
+    // Turned on later than the user was told it failed would be a surprise
+    let result = if gives {
+        work.await
+    } else {
+        to_the_end(work).await
+    };
+    done(&b, result).await
+}
+
+async fn ssh_device(
+    State(b): State<Arc<Backend>>,
+    axum::Extension(uid): axum::Extension<Uid>,
+    Json(req): Json<SshDeviceRequest>,
+) -> Response {
+    let gives = req.action == SshAction::Allow;
+    let work = {
+        let b = b.clone();
+        async move { b.ssh_device(uid.0, req).await }
+    };
+    let result = if gives {
+        work.await
+    } else {
+        to_the_end(work).await
+    };
+    done(&b, result).await
+}
+
+async fn ssh_answer(
+    State(b): State<Arc<Backend>>,
+    Path(id): Path<u64>,
+    axum::Extension(uid): axum::Extension<Uid>,
+    Json(req): Json<SshAnswer>,
+) -> Response {
+    done(&b, b.ssh_answer(uid.0, id, req).await).await
+}
+
+async fn ssh_end(State(b): State<Arc<Backend>>, Path(id): Path<u64>) -> Response {
+    b.ssh_end(id);
+    done(&b, Ok(())).await
+}
+
+/// A line of JSON for each step, and the connection closes after the last
+async fn ssh_open(State(b): State<Arc<Backend>>, Json(req): Json<SshOpen>) -> Response {
+    let steps = match b.ssh_open(req).await {
+        Ok(s) => s,
+        Err(e) => return failed(e),
+    };
+    let lines = futures_util::stream::unfold(steps, |mut steps| async {
+        let mut line = serde_json::to_vec(&steps.recv().await?);
+        if let Ok(l) = &mut line {
+            l.push(b'\n');
+        }
+        Some((line, steps))
+    });
+    Response::new(axum::body::Body::from_stream(lines))
+}
+
+/// Becomes the connection to the other device's SSH server
+async fn ssh_stream(
+    State(b): State<Arc<Backend>>,
+    Path(ticket): Path<String>,
+    mut req: Request,
+) -> Response {
+    let Some(upgrade) = (req.extensions_mut()).remove::<hyper::upgrade::OnUpgrade>() else {
+        return error(StatusCode::BAD_REQUEST, "not an upgrade");
+    };
+    let terminal = match b.ssh_take(&ticket).await {
+        Ok(t) => t,
+        Err(e) => return failed(e),
+    };
+    tokio::spawn(async move {
+        if let Ok(local) = upgrade.await {
+            terminal.run(hyper_util::rt::TokioIo::new(local)).await;
+        }
+    });
+    (
+        StatusCode::SWITCHING_PROTOCOLS,
+        [
+            (header::CONNECTION, "upgrade"),
+            (header::UPGRADE, "retail-ssh"),
+        ],
+    )
+        .into_response()
 }
 
 async fn wake(
@@ -535,6 +712,46 @@ async fn server_tags(
     }
 }
 
+/// Changes a group, or makes one when its id is 0
+async fn server_group(
+    State(b): State<Arc<Backend>>,
+    Json(req): Json<retail_proto::group::Group>,
+) -> Response {
+    match b.host.set_group(req).await {
+        Ok(()) => Json(b.server_status().await).into_response(),
+        Err(e) => failed(e),
+    }
+}
+
+async fn server_delete_group(State(b): State<Arc<Backend>>, Path(id): Path<i64>) -> Response {
+    match b.host.delete_group(id).await {
+        Ok(()) => Json(b.server_status().await).into_response(),
+        Err(e) => failed(e),
+    }
+}
+
+async fn server_node_groups(
+    State(b): State<Arc<Backend>>,
+    Path(id): Path<i64>,
+    Json(req): Json<retail_proto::api::GroupsRequest>,
+) -> Response {
+    match b.host.set_node_groups(id, &req.groups).await {
+        Ok(()) => Json(b.server_status().await).into_response(),
+        Err(e) => failed(e),
+    }
+}
+
+async fn server_invite_groups(
+    State(b): State<Arc<Backend>>,
+    Path(id): Path<i64>,
+    Json(req): Json<retail_proto::api::GroupsRequest>,
+) -> Response {
+    match b.host.set_invite_groups(id, &req.groups).await {
+        Ok(()) => Json(b.server_status().await).into_response(),
+        Err(e) => failed(e),
+    }
+}
+
 async fn server_routes(
     State(b): State<Arc<Backend>>,
     Path(id): Path<i64>,
@@ -629,7 +846,41 @@ async fn server_revoke_invite(State(b): State<Arc<Backend>>, Path(id): Path<i64>
     }
 }
 
+async fn server_remove_invited(
+    State(b): State<Arc<Backend>>,
+    Path(id): Path<i64>,
+    Json(req): Json<retail_proto::api::RemoveInvitedRequest>,
+) -> Response {
+    match b.server_remove_invited(id, req.keep).await {
+        Ok(true) => Json(b.server_status().await).into_response(),
+        Ok(false) => error(StatusCode::NOT_FOUND, "no such invite"),
+        Err(e) => failed(e),
+    }
+}
+
 /// Runs in time independent of where the inputs differ
 fn same_secret(a: &[u8], b: &[u8]) -> bool {
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::allowed;
+
+    #[test]
+    fn terminals_take_more_than_being_the_user() {
+        for (terminals, token, user, ok) in [
+            (false, false, false, false),
+            (false, false, true, true),
+            (false, true, false, true),
+            (true, false, true, false),
+            (true, true, false, true),
+        ] {
+            assert_eq!(
+                allowed(terminals, token, user),
+                ok,
+                "{terminals} {token} {user}"
+            );
+        }
+    }
 }

@@ -104,7 +104,8 @@ pub struct Node {
     pub endpoints: Vec<SocketAddr>,
     /// Holds a poll connection to the control server
     pub online: bool,
-    /// Offers to route other nodes' internet traffic
+    /// Offers to route other nodes' internet traffic, the netmap's owner's
+    /// included
     #[serde(default)]
     pub exit_node: bool,
     /// `<name>.retail.internal`, unique in the network
@@ -113,6 +114,27 @@ pub struct Node {
     /// What the netmap's owner accepts from this node
     #[serde(default)]
     pub accept: crate::acl::Accept,
+    /// The netmap's owner takes no files from it (`group.rs`)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_files: bool,
+    /// The netmap's owner is no exit node for it
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub no_exit: bool,
+    /// It takes no files from the netmap's owner, so there is no point in
+    /// offering any
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub refuses_files: bool,
+    /// Both it and the netmap's owner are the administrator's own devices
+    /// (`group::MINE`)
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub own: bool,
+    /// It may ask the netmap's owner for a terminal (`group.rs`). A server
+    /// from before terminals allows none.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ssh: bool,
+    /// The netmap's owner may ask it for one
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub takes_ssh: bool,
     /// Networks routed through this node (subnet routes), approved and offered
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub routes: Vec<crate::route::Ipv4Net>,
@@ -128,15 +150,17 @@ pub struct Node {
     pub via: Option<Key>,
     /// To that device only: what the plain WireGuard device takes from each
     /// of the others. It has no access rules of its own, so the device
-    /// passing its traffic on applies them.
+    /// passing its traffic on applies them. That one runs the server too, so
+    /// both sides of this are always of one version.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub takes: Vec<Takes>,
 }
 
-/// What a plain WireGuard device takes from the device at `ip`
+/// What a plain WireGuard device takes from the devices at `ips`. Those with
+/// the same rules are together: there is a list for each such device.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Takes {
-    pub ip: Ipv4Addr,
+    pub ips: Vec<Ipv4Addr>,
     pub accept: crate::acl::Accept,
 }
 
@@ -285,7 +309,10 @@ pub struct ServerStatus {
     /// The member device's helper is up and linked
     #[serde(default)]
     pub helper_device_linked: bool,
-    /// `None`: every device reaches every other
+    /// What devices may do, by group. Empty from a server before 1.4.
+    #[serde(default)]
+    pub groups: Vec<crate::group::Group>,
+    /// Rules that narrow what groups allow, `None` for none
     #[serde(default)]
     pub acl: Option<crate::acl::AclPolicy>,
     /// Device keys expire this many days after joining or renewal
@@ -298,6 +325,12 @@ pub struct ServerStatus {
     #[serde(default)]
     pub tunnel: Option<TunnelStatus>,
     pub nodes: Vec<ServerNode>,
+    /// Which of them this device is
+    #[serde(default)]
+    pub own: Option<i64>,
+    /// This device uses this network now, rather than another it is in
+    #[serde(default)]
+    pub own_in_use: bool,
     pub invites: Vec<ServerInvite>,
     pub last_error: Option<String>,
 }
@@ -372,6 +405,13 @@ pub struct ServerNode {
     /// A plain WireGuard app, connected through the hosting device
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub wireguard: bool,
+    /// Has not confirmed hearing that a device was removed. Until it is back
+    /// in touch with the server it may still talk to that device directly.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub removal_pending: bool,
+    /// Groups it is in (`group.rs`)
+    #[serde(default)]
+    pub groups: Vec<i64>,
 }
 
 /// `POST /server/wireguard`: adds a device that runs a plain WireGuard app
@@ -381,6 +421,9 @@ pub struct WireguardRequest {
     /// Name of the new device
     #[serde(default)]
     pub name: String,
+    /// Groups the new device goes in, at least one
+    #[serde(default)]
+    pub groups: Vec<i64>,
     /// This device, whose old configuration stops working
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<i64>,
@@ -423,6 +466,16 @@ pub struct ServerInvite {
     /// Devices that joined with it
     #[serde(default)]
     pub uses: u64,
+    /// Groups the devices that join with it go in
+    #[serde(default)]
+    pub groups: Vec<i64>,
+}
+
+impl ServerInvite {
+    /// Whether a device can still join with it
+    pub fn usable(&self, now: i64) -> bool {
+        self.expires_at > now && (self.reusable || !self.used)
+    }
 }
 
 /// `POST /server/start`
@@ -495,6 +548,10 @@ pub struct InviteRequest {
     /// Named invites are reusable and never expire unless `ttl_hours` is set.
     #[serde(default)]
     pub name: Option<String>,
+    /// Groups the devices that join with it go in. An invite needs at least
+    /// one; a new code for a named one keeps those it has when this is empty.
+    #[serde(default)]
+    pub groups: Vec<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -564,6 +621,193 @@ pub struct StatusResponse {
     /// Another VPN has the mesh's addresses: devices cannot be reached
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub conflict: Option<AddressConflict>,
+    /// Terminals other devices open on this one. `None` while in no network.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh: Option<SshStatus>,
+}
+
+/// Receiving terminals (SSH) in the current network. All of it is this
+/// device's own; the server only says who may ask.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SshStatus {
+    /// Set if this device cannot receive any
+    #[serde(default)]
+    pub unavailable: Option<SshUnavailable>,
+    pub on: bool,
+    /// The account terminals open in: that of whoever turned it on, and the
+    /// only one that may allow devices
+    #[serde(default)]
+    pub account: Option<String>,
+    #[serde(default)]
+    pub account_id: Option<u32>,
+    /// The administrator's own devices are not asked about
+    #[serde(default)]
+    pub always_own: bool,
+    /// Devices decided about before, or let in as one's own
+    #[serde(default)]
+    pub devices: Vec<SshDevice>,
+    /// Waiting for an answer
+    #[serde(default)]
+    pub requests: Vec<SshRequest>,
+    #[serde(default)]
+    pub sessions: Vec<SshSession>,
+    /// Ended a moment ago, for programs that look only now and then
+    #[serde(default)]
+    pub recent: Vec<SshSession>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SshUnavailable {
+    /// Not on this kind of system
+    System,
+    /// No SSH server (`sshd`) is installed
+    NoSshd,
+    /// Linux without systemd, or in a container
+    NoSystemd,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SshDevice {
+    pub node_key: Key,
+    pub name: String,
+    pub state: SshKnown,
+    /// Unix time
+    #[serde(default)]
+    pub last_used: Option<i64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SshKnown {
+    /// Let in without asking
+    Allowed,
+    /// Refused without asking, whatever else allows it
+    Blocked,
+    /// Was let in because one's own devices are
+    Own,
+    /// Asked about, though one's own devices are not
+    Ask,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SshRequest {
+    pub id: u64,
+    pub node_key: Key,
+    pub name: String,
+    /// Another device had this name when it was allowed or blocked
+    #[serde(default)]
+    pub renamed: bool,
+    /// It is not in 'My devices', and this one is. It chose its name itself.
+    #[serde(default)]
+    pub guest: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SshSession {
+    pub id: u64,
+    pub node_key: Key,
+    pub name: String,
+    pub secs: u64,
+}
+
+/// `POST /ssh/access`: what is set changes
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SshAccess {
+    #[serde(default)]
+    pub on: Option<bool>,
+    /// Only for root, which has no account terminals could open in
+    #[serde(default)]
+    pub account: Option<String>,
+    #[serde(default)]
+    pub always_own: Option<bool>,
+}
+
+/// `POST /ssh/devices`
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SshDeviceRequest {
+    /// Its name, mesh address or key
+    pub device: String,
+    pub action: SshAction,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SshAction {
+    Allow,
+    Block,
+    /// Asked about again the next time
+    Forget,
+}
+
+/// `POST /ssh/requests/{id}`
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SshAnswer {
+    pub allow: bool,
+    /// The device that was shown
+    pub node_key: Key,
+}
+
+/// `POST /ssh/open`, answered with a line of JSON (`SshOpening`) for each
+/// step
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SshOpen {
+    /// The device's name, mesh address or key
+    pub device: String,
+    /// Go on though the name belonged to another device before
+    #[serde(default)]
+    pub new_device: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SshOpening {
+    /// Someone must allow it on that device first
+    Waiting {
+        name: String,
+    },
+    Ready(SshReady),
+    /// For a reason the user can do something about
+    Refused {
+        name: String,
+        why: SshRefusal,
+    },
+    Failed {
+        error: String,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SshRefusal {
+    /// The network's groups do not let this device ask
+    Groups,
+    /// The name belonged to another device the last time, and `new_device`
+    /// was not set
+    OtherDevice,
+    /// It receives no terminals
+    Off,
+    NoAnswer,
+    /// By its user or its settings
+    NotAllowed,
+    /// Too many terminals or requests there
+    Busy,
+    /// Its SSH server did not start
+    Broken,
+}
+
+/// What the system's `ssh` needs for this one connection. None of it works a
+/// second time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SshReady {
+    pub name: String,
+    pub account: String,
+    /// For `known_hosts`: `ssh-ed25519 AAAA…`
+    pub host_key: String,
+    /// The private key, in OpenSSH's format
+    pub key: String,
+    /// For `POST /ssh/stream/{ticket}`, which becomes the connection
+    pub ticket: String,
 }
 
 /// Another program receives what is sent to the mesh's addresses
@@ -711,6 +955,13 @@ pub struct TagsRequest {
     pub tags: Vec<String>,
 }
 
+/// `POST /server/nodes/{id}/groups` and `POST /server/invites/{id}/groups`:
+/// the groups a device is in, or those an invite adds devices to
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GroupsRequest {
+    pub groups: Vec<i64>,
+}
+
 /// `POST /server/nodes/{id}/routes`: the networks it may route
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct RoutesRequest {
@@ -741,6 +992,15 @@ pub struct RemoveRequest {
     /// with it again
     #[serde(default)]
     pub revoke_invite: bool,
+}
+
+/// `POST /server/invites/{id}/remove`: revokes the invite and removes every
+/// device that joined with it
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RemoveInvitedRequest {
+    /// Devices that stay. The hosting device always does.
+    #[serde(default)]
+    pub keep: Vec<i64>,
 }
 
 /// `POST /server/backup`
@@ -813,6 +1073,10 @@ pub struct Prefs {
     /// but not each other
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub relay_for_others: bool,
+    /// On a Mac: AWDL (AirDrop, AirPlay) off while a stream such as a remote
+    /// desktop comes in over Wi-Fi, which it interrupts twice a second
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub steady_wifi: bool,
 }
 
 /// `POST /prefs`. Fields left out stay as they are.
@@ -841,6 +1105,8 @@ pub struct PrefsRequest {
     pub upload_limit_mbit: Option<u32>,
     #[serde(default)]
     pub relay_for_others: Option<bool>,
+    #[serde(default)]
+    pub steady_wifi: Option<bool>,
 }
 
 /// `POST /proxy/system`: the proxies the signed-in user's settings choose for
@@ -883,6 +1149,10 @@ pub struct SelfStatus {
     pub endpoints: Vec<SocketAddr>,
     #[serde(default)]
     pub dns_name: String,
+    /// Whether it is one of the administrator's own devices, known while
+    /// connected. Servers before groups say no.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -936,6 +1206,23 @@ pub struct PeerStatus {
     /// A plain WireGuard app: it takes no files
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub wireguard: bool,
+    /// It takes no files from this device, as the network's groups have it
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub refuses_files: bool,
+    /// Another of the administrator's own devices, as this one is
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub own: bool,
+    /// This device may ask it for a terminal, as the network's groups have
+    /// it. Whether it receives any only shows when asked.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub takes_ssh: bool,
+}
+
+impl PeerStatus {
+    /// Whether to offer sending it files
+    pub fn takes_files(&self) -> bool {
+        !self.wireguard && !self.refuses_files
+    }
 }
 
 /// A file another device wants to send this one (see `retaild` files.rs)
@@ -947,6 +1234,12 @@ pub struct FileOffer {
     /// A plain file name, already made safe
     pub name: String,
     pub size: u64,
+    /// From another of the administrator's own devices, as this one is
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub own: bool,
+    /// This device is one of the administrator's own, and the sender is not
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub guest: bool,
 }
 
 /// `POST /wake`
@@ -1047,6 +1340,12 @@ mod tests {
             online: true,
             exit_node: false,
             dns_name: "a.retail.internal".into(),
+            no_files: true,
+            no_exit: true,
+            refuses_files: true,
+            own: true,
+            ssh: true,
+            takes_ssh: true,
             accept: crate::acl::Accept::Ports {
                 ports: vec![crate::acl::PortRule::parse("tcp:22").unwrap()],
             },
@@ -1059,7 +1358,7 @@ mod tests {
             relay: true,
             via: Some(Key([2; 32])),
             takes: vec![Takes {
-                ip: Ipv4Addr::new(100, 64, 0, 2),
+                ips: vec![Ipv4Addr::new(100, 64, 0, 2)],
                 accept: crate::acl::Accept::All,
             }],
         };

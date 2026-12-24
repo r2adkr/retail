@@ -21,7 +21,7 @@ pub fn peer_uid(client: SocketAddr, server: SocketAddr) -> Option<u32> {
     } else {
         "/proc/net/tcp6"
     };
-    imp::socket_uid(&std::fs::read_to_string(table).ok()?, client, server)
+    proc_net::socket_uid(&std::fs::read_to_string(table).ok()?, client, server)
 }
 
 #[cfg_attr(target_os = "android", allow(dead_code))]
@@ -40,8 +40,8 @@ mod imp {
             "/proc/net/tcp6"
         };
         let text = std::fs::read_to_string(table).map_err(|e| format!("reading {table}: {e}"))?;
-        let uid =
-            listener_uid(&text, addr).ok_or_else(|| format!("nothing is listening on {addr}"))?;
+        let uid = proc_net::listener_uid(&text, addr)
+            .ok_or_else(|| format!("nothing is listening on {addr}"))?;
         let me = unsafe { libc::geteuid() };
         if uid == 0 || uid == me {
             Ok(())
@@ -49,8 +49,14 @@ mod imp {
             Err(refuse(addr, &format!("user id {uid}")))
         }
     }
+}
 
-    /// How `/proc/net/tcp` writes an address
+/// `/proc/net/tcp`, apart from reading it, so that every system tests it
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+mod proc_net {
+    use super::*;
+
+    /// How the kernel writes an address there
     fn hex(addr: SocketAddr) -> String {
         match addr {
             SocketAddr::V4(a) => format!(
@@ -70,27 +76,30 @@ mod imp {
         }
     }
 
-    /// The owner of the socket from `local` to `remote`
-    pub(super) fn socket_uid(table: &str, local: SocketAddr, remote: SocketAddr) -> Option<u32> {
-        let (l, r) = (hex(local), hex(remote));
+    /// The owner of the first row that `is` the wanted one, by its local and
+    /// remote address and its state, and whose socket some program holds
+    fn uid(table: &str, is: impl Fn(&str, &str, &str) -> bool) -> Option<u32> {
         table.lines().skip(1).find_map(|line| {
             let f: Vec<&str> = line.split_whitespace().collect();
-            (f.len() > 7 && f[1] == l && f[2] == r)
+            (f.len() > 9 && f[9] != "0" && is(f[1], f[2], f[3]))
                 .then(|| f[7].parse().ok())
                 .flatten()
         })
     }
 
-    /// The owner of the listening socket for `addr` in a `/proc/net/tcp` table
+    /// The owner of the open socket from `local` to `remote`. Once its owner
+    /// closed it, it belongs to nobody, which the kernel writes as user 0.
+    pub(super) fn socket_uid(table: &str, local: SocketAddr, remote: SocketAddr) -> Option<u32> {
+        let (l, r) = (hex(local), hex(remote));
+        uid(table, |local, remote, state| {
+            local == l && remote == r && state == "01"
+        })
+    }
+
+    /// The owner of the listening socket for `addr`
     pub(super) fn listener_uid(table: &str, addr: SocketAddr) -> Option<u32> {
         let want = hex(addr);
-        table.lines().skip(1).find_map(|line| {
-            let f: Vec<&str> = line.split_whitespace().collect();
-            // local, remote, state (0A is LISTEN), ..., uid
-            (f.len() > 7 && f[1] == want && f[3] == "0A")
-                .then(|| f[7].parse().ok())
-                .flatten()
-        })
+        uid(table, |local, _, state| local == want && state == "0A")
     }
 }
 
@@ -304,17 +313,16 @@ mod imp {
 mod tests {
     use super::*;
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn proc_net_tcp_rows() {
         let table = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
              0: 0100007F:A0A8 00000000:0000 0A 00000000:00000000 00:00000000 00000000  1000        0 12345 1\n\
              1: 0100007F:A0A9 00000000:0000 01 00000000:00000000 00:00000000 00000000     0        0 12346 1\n";
         let addr: SocketAddr = "127.0.0.1:41128".parse().unwrap();
-        assert_eq!(imp::listener_uid(table, addr), Some(1000));
+        assert_eq!(proc_net::listener_uid(table, addr), Some(1000));
         // Not listening (state 01): no owner
         assert_eq!(
-            imp::listener_uid(table, "127.0.0.1:41129".parse().unwrap()),
+            proc_net::listener_uid(table, "127.0.0.1:41129".parse().unwrap()),
             None
         );
         let conn = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
@@ -323,8 +331,31 @@ mod tests {
             "127.0.0.1:54321".parse().unwrap(),
             "127.0.0.1:41128".parse().unwrap(),
         );
-        assert_eq!(imp::socket_uid(conn, client, server), Some(1001));
-        assert_eq!(imp::socket_uid(conn, server, client), None);
+        assert_eq!(proc_net::socket_uid(conn, client, server), Some(1001));
+        assert_eq!(proc_net::socket_uid(conn, server, client), None);
+    }
+
+    /// The kernel gives a socket its owner has closed to root. Taken for the
+    /// one who asked, any user could change settings by hanging up at once.
+    #[test]
+    fn a_closed_socket_has_no_owner() {
+        let (client, server) = (
+            "127.0.0.1:54321".parse().unwrap(),
+            "127.0.0.1:41128".parse().unwrap(),
+        );
+        let row = |state: &str, uid: u32, inode: u32| {
+            let t = format!(
+                "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n\
+                 0: 0100007F:D431 0100007F:A0A8 {state} 00000000:00000000 00:00000000 00000000  {uid}        0 {inode} 1\n"
+            );
+            proc_net::socket_uid(&t, client, server)
+        };
+        assert_eq!(row("01", 0, 12347), Some(0), "root's own, still open");
+        // FIN_WAIT1, FIN_WAIT2, TIME_WAIT, CLOSE
+        for state in ["04", "05", "06", "07"] {
+            assert_eq!(row(state, 0, 0), None, "{state}");
+        }
+        assert_eq!(row("01", 0, 0), None, "nobody holds it");
     }
 
     #[test]

@@ -22,6 +22,7 @@ use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
+use crate::passed_on::Counted;
 use crate::slots::Slot;
 use crate::tls::BoxIo;
 
@@ -260,8 +261,8 @@ async fn handle(
     };
     let work = picked.await;
     shared.pending.lock().unwrap().remove(&id);
-    let mut work = work.context("the server did not pick up the connection")?;
-    let mut io = io;
+    let work = work.context("the server did not pick up the connection")?;
+    let (mut io, mut work) = (Counted(io), Counted(work));
     tokio::io::copy_bidirectional(&mut io, &mut work).await?;
     Ok(())
 }

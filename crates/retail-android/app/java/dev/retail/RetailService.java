@@ -10,6 +10,7 @@ import android.content.ContentResolver;
 import android.content.ContentValues;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.net.IpPrefix;
 import android.net.Uri;
 import android.net.VpnService;
@@ -21,8 +22,15 @@ import android.os.ParcelFileDescriptor;
 import android.provider.MediaStore;
 import android.system.OsConstants;
 import android.webkit.MimeTypeMap;
+import java.io.IOException;
 import java.net.InetAddress;
+import java.time.LocalDateTime;
+import java.time.format.DateTimeFormatter;
+import java.util.Collections;
+import java.util.HashSet;
 import java.util.Locale;
+import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -34,6 +42,7 @@ public final class RetailService extends VpnService {
     private static final String DECLINE = "decline";
     private static final String CONNECTION = "connection";
     private static final String FILES = "files";
+    private static final String OWN_FILES = "own_files_servers";
     private static final int RUNNING = 1;
 
     private static RetailService current;
@@ -41,6 +50,13 @@ public final class RetailService extends VpnService {
     static volatile String error;
     /** A request is under way */
     static volatile boolean busy;
+    /**
+     * Offers accepted so far, asked about or not. They stay: no number comes twice, and a second
+     * press may come when the file is saved already.
+     */
+    static final Set<Long> TAKEN = ConcurrentHashMap.newKeySet();
+    /** Held while Android names a file: of two with one name at once it may keep only one */
+    private static final Object NAMING = new Object();
 
     private final Handler main = new Handler(Looper.getMainLooper());
     private int lastStart;
@@ -63,6 +79,32 @@ public final class RetailService extends VpnService {
 
     static boolean wasOn(Context c) {
         return c.getSharedPreferences("retail", 0).getBoolean("on", false);
+    }
+
+    /**
+     * Files from the administrator's own devices are saved without asking. Chosen for each server:
+     * in someone else's network those are not the user's.
+     */
+    static boolean takesOwnFiles(Context c, String server) {
+        return c.getSharedPreferences("retail", 0)
+                .getStringSet(OWN_FILES, Collections.emptySet())
+                .contains(server);
+    }
+
+    static void takeOwnFiles(Context c, String server, boolean on) {
+        SharedPreferences p = c.getSharedPreferences("retail", 0);
+        // A copy: the set Android hands out must not be changed
+        Set<String> servers = new HashSet<>(p.getStringSet(OWN_FILES, Collections.emptySet()));
+        if (on) {
+            servers.add(server);
+        } else {
+            servers.remove(server);
+        }
+        p.edit().putStringSet(OWN_FILES, servers).apply();
+        if (on) {
+            // One may be waiting already
+            Native.BACKGROUND.execute(RetailService::answerOffers);
+        }
     }
 
     @Override
@@ -230,18 +272,35 @@ public final class RetailService extends VpnService {
                         () -> {
                             while (true) {
                                 Native.waitForFile();
-                                RetailService s = current();
-                                JSONArray offers = Native.status().optJSONArray("offers");
-                                for (int i = 0;
-                                        s != null && offers != null && i < offers.length();
-                                        i++) {
-                                    s.offer(offers.optJSONObject(i));
-                                }
+                                answerOffers();
                             }
                         },
                         "files");
         t.setDaemon(true);
         t.start();
+    }
+
+    /** Takes the listed offers that need no question, and asks about the others */
+    private static void answerOffers() {
+        // One pass at a time, or one would ask about what the other takes
+        synchronized (TAKEN) {
+            JSONObject state = Native.status();
+            JSONArray offers = state.optJSONArray("offers");
+            RetailService s = current();
+            if (s == null || offers == null) {
+                return;
+            }
+            boolean own = takesOwnFiles(s, state.optString("server"));
+            for (int i = 0; i < offers.length(); i++) {
+                JSONObject o = offers.optJSONObject(i);
+                long id = o.optLong("id");
+                if (own && o.optBoolean("own")) {
+                    s.take(id, o.optString("name"), true);
+                } else if (!TAKEN.contains(id)) {
+                    s.offer(o);
+                }
+            }
+        }
     }
 
     private Notification.Action action(String what, String label, JSONObject offer) {
@@ -264,7 +323,7 @@ public final class RetailService extends VpnService {
                 new Notification.Builder(this, FILES)
                         .setSmallIcon(R.drawable.notification)
                         .setColor(getColor(R.color.blue))
-                        .setContentTitle(o.optString("name"))
+                        .setContentTitle(o.optString("title"))
                         .setContentText(text)
                         .setStyle(new Notification.BigTextStyle().bigText(text))
                         .setContentIntent(screen())
@@ -292,17 +351,34 @@ public final class RetailService extends VpnService {
     }
 
     void accept(long id, String name) {
-        getSystemService(NotificationManager.class).cancel(FILES, (int) id);
+        take(id, name, false);
+    }
+
+    private void take(long id, String name, boolean unasked) {
+        boolean first = TAKEN.add(id);
+        if (first) {
+            getSystemService(NotificationManager.class).cancel(FILES, (int) id);
+        }
         Native.BACKGROUND.execute(
                 () -> {
-                    save(id, name);
+                    if (first) {
+                        save(id, name, unasked);
+                    }
+                    // Also after a second press, which may have started the service
                     settle();
                 });
     }
 
-    /** Into Downloads, where it appears once it is whole */
-    private void save(long id, String name) {
-        ContentResolver r = getContentResolver();
+    /** `name` with the time in it, for when there are too many files of that name */
+    private static String dated(String name) {
+        int dot = name.lastIndexOf('.');
+        int end = dot > 0 ? dot : name.length();
+        DateTimeFormatter f = DateTimeFormatter.ofPattern("yyyy-MM-dd HH-mm-ss", Locale.ROOT);
+        return name.substring(0, end) + " " + LocalDateTime.now().format(f) + name.substring(end);
+    }
+
+    /** A new file in Downloads, which only this app sees until `publish` */
+    private static Uri create(ContentResolver r, String name) throws IOException {
         ContentValues v = new ContentValues();
         v.put(MediaStore.Downloads.DISPLAY_NAME, name);
         v.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS);
@@ -312,42 +388,93 @@ public final class RetailService extends VpnService {
                 MimeTypeMap.getSingleton()
                         .getMimeTypeFromExtension(name.substring(dot + 1).toLowerCase(Locale.ROOT));
         v.put(MediaStore.Downloads.MIME_TYPE, type == null ? "application/octet-stream" : type);
+        Uri file;
+        try {
+            file = r.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
+        } catch (RuntimeException e) {
+            // Android 10 counts the files of one name here, later ones in `publish`
+            android.util.Log.w("retail", "a new file", e);
+            v.put(MediaStore.Downloads.DISPLAY_NAME, dated(name));
+            file = r.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
+        }
+        if (file == null) {
+            throw new IOException("Android made no file");
+        }
+        return file;
+    }
+
+    private static void publish(ContentResolver r, Uri file, String name) throws IOException {
+        ContentValues v = new ContentValues();
+        v.put(MediaStore.Downloads.IS_PENDING, 0);
+        try {
+            if (r.update(file, v, null, null) > 0) {
+                return;
+            }
+        } catch (RuntimeException e) {
+            // Android numbers 32 files of one name and refuses the next
+            android.util.Log.w("retail", "showing a file", e);
+        }
+        v.put(MediaStore.Downloads.DISPLAY_NAME, dated(name));
+        if (r.update(file, v, null, null) < 1) {
+            throw new IOException("Android did not show the file");
+        }
+    }
+
+    /** Into Downloads, where it appears once it is whole */
+    private void save(long id, String name, boolean unasked) {
+        ContentResolver r = getContentResolver();
         Uri to = null;
         JSONObject result = new JSONObject();
         try {
-            to = r.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
-            ParcelFileDescriptor fd = r.openFileDescriptor(to, "w");
-            result = Native.receiveFile(id, fd.detachFd());
-        } catch (Exception e) {
+            ParcelFileDescriptor fd;
+            synchronized (NAMING) {
+                to = create(r, name);
+                // Only now it is on the disk, where Android looks for names in use
+                fd = r.openFileDescriptor(to, "w");
+            }
+            if (fd == null) {
+                throw new IOException("Android did not open the file");
+            }
+            result = Native.receiveFile(id, fd.detachFd(), unasked);
+            if (!result.has("text")) {
+                throw new IOException(result.optString("error"));
+            }
+            if (!result.optBoolean("failed")) {
+                synchronized (NAMING) {
+                    publish(r, to, name);
+                }
+            }
+        } catch (IOException | RuntimeException e) {
             android.util.Log.e("retail", "saving a file", e);
+            String why = e.getMessage() == null ? e.toString() : e.getMessage();
+            result = Native.fileNotSaved(id, result.optLong("transfer"), name, why);
         }
         boolean saved = result.has("text") && !result.optBoolean("failed");
-        if (saved) {
-            v.clear();
-            v.put(MediaStore.Downloads.IS_PENDING, 0);
-            r.update(to, v, null, null);
-        } else if (to != null) {
-            r.delete(to, null, null);
-        }
-        if (result.has("text")) {
-            Notification.Builder n =
-                    new Notification.Builder(this, FILES)
-                            .setSmallIcon(R.drawable.notification)
-                            .setColor(getColor(R.color.blue))
-                            .setContentTitle(name)
-                            .setContentText(result.optString("text"))
-                            .setOnlyAlertOnce(true)
-                            .setAutoCancel(true);
-            if (saved) {
-                Intent open =
-                        new Intent(Intent.ACTION_VIEW)
-                                .setDataAndType(to, r.getType(to))
-                                .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
-                n.setContentIntent(
-                        PendingIntent.getActivity(
-                                this, (int) id, open, PendingIntent.FLAG_IMMUTABLE));
+        if (!saved && to != null) {
+            try {
+                r.delete(to, null, null);
+            } catch (RuntimeException e) {
+                android.util.Log.w("retail", "removing what was not saved", e);
             }
-            getSystemService(NotificationManager.class).notify(FILES, (int) id, n.build());
         }
+        String text = result.optString("text");
+        Notification.Builder n =
+                new Notification.Builder(this, FILES)
+                        .setSmallIcon(R.drawable.notification)
+                        .setColor(getColor(R.color.blue))
+                        .setContentTitle(name)
+                        .setContentText(text)
+                        .setStyle(new Notification.BigTextStyle().bigText(text))
+                        .setOnlyAlertOnce(true)
+                        .setAutoCancel(true);
+        if (saved) {
+            Intent open =
+                    new Intent(Intent.ACTION_VIEW)
+                            .setDataAndType(to, r.getType(to))
+                            .addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+            n.setContentIntent(
+                    PendingIntent.getActivity(this, (int) id, open, PendingIntent.FLAG_IMMUTABLE));
+        }
+        getSystemService(NotificationManager.class).notify(FILES, (int) id, n.build());
     }
 }

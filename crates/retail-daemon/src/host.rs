@@ -188,6 +188,24 @@ pub struct Host {
     mesh_ip: Mutex<Option<std::net::Ipv4Addr>>,
 }
 
+/// Tells the network hosted here from others a device is in
+pub struct Hosted {
+    url: String,
+    pin: Option<String>,
+}
+
+impl Hosted {
+    /// Whether a registration with `server` is with this network. One made
+    /// with an invite names an address others use, too, so the certificate
+    /// decides where there is one.
+    pub fn is(&self, server: Option<&str>, pin: Option<&str>) -> bool {
+        match (pin, self.pin.as_deref()) {
+            (Some(a), Some(b)) => a == b,
+            _ => server == Some(self.url.as_str()),
+        }
+    }
+}
+
 impl Host {
     pub fn new(state_dir: &std::path::Path, wg_port: u16) -> Self {
         Host {
@@ -513,7 +531,35 @@ impl Host {
         f(&r.server)
     }
 
-    /// `None` lets every device reach every other
+    /// Changes a group, or makes one when its id is 0
+    pub async fn set_group(&self, group: retail_proto::group::Group) -> Result<()> {
+        self.with_server(|s| s.set_group(group)).await.map(|_| ())
+    }
+
+    pub async fn delete_group(&self, id: i64) -> Result<()> {
+        if !self.with_server(|s| s.delete_group(id)).await? {
+            bail!("there is no group {id}");
+        }
+        Ok(())
+    }
+
+    /// The groups a device is in
+    pub async fn set_node_groups(&self, id: i64, groups: &[i64]) -> Result<()> {
+        if !self.with_server(|s| s.set_node_groups(id, groups)).await? {
+            bail!("there is no device {id}");
+        }
+        Ok(())
+    }
+
+    /// The groups an invite adds devices to
+    pub async fn set_invite_groups(&self, id: i64, groups: &[i64]) -> Result<()> {
+        if !(self.with_server(|s| s.set_invite_groups(id, groups))).await? {
+            bail!("no such invite");
+        }
+        Ok(())
+    }
+
+    /// `None`: groups alone decide
     pub async fn set_acl(&self, acl: Option<retail_proto::acl::AclPolicy>) -> Result<()> {
         self.with_server(|s| s.set_acl(acl)).await
     }
@@ -542,6 +588,31 @@ impl Host {
 
     pub async fn keep_forever(&self, id: i64, key: &retail_proto::Key) -> Result<()> {
         self.with_server(|s| s.keep_forever(id, key)).await
+    }
+
+    /// The pin of the network hosted here, also while it is off
+    pub fn saved_pin(&self) -> Option<String> {
+        retail_control::saved_pin(&self.dir)
+            .as_ref()
+            .map(encode_pin)
+    }
+
+    /// The network hosted here, `None` while it is not running
+    pub async fn hosted(&self) -> Option<Hosted> {
+        Some(Hosted {
+            url: self.local_url().await?,
+            pin: self.pin().await,
+        })
+    }
+
+    /// The first of these registrations that the server has
+    pub async fn known(
+        &self,
+        of: Vec<(i64, retail_proto::Key)>,
+    ) -> Option<(i64, retail_proto::Key)> {
+        let known =
+            |s: &retail_control::Server| Ok(of.into_iter().find(|(id, key)| s.is_node(*id, key)));
+        self.with_server(known).await.ok().flatten()
     }
 
     pub async fn set_expiry(
@@ -802,6 +873,7 @@ impl Host {
             helper_linked: r.helper_linked.load(std::sync::atomic::Ordering::Relaxed),
             helper_device: r.server.helper_device(),
             helper_device_linked: r.device_linked.load(std::sync::atomic::Ordering::Relaxed),
+            groups: r.server.groups(),
             acl: r.server.acl(),
             nodes: nodes
                 .into_iter()
@@ -821,8 +893,13 @@ impl Host {
                     expired: n.expired,
                     invite_id: n.invite_id,
                     wireguard: n.wireguard,
+                    removal_pending: n.removal_pending,
+                    groups: n.groups,
                 })
                 .collect(),
+            // The backend knows (`Backend::server_status`)
+            own: None,
+            own_in_use: false,
             invites: invites
                 .into_iter()
                 .map(|k| ServerInvite {
@@ -833,6 +910,7 @@ impl Host {
                     created_at: k.created_at,
                     name: k.name,
                     uses: k.uses,
+                    groups: k.groups,
                 })
                 .collect(),
             last_error,
@@ -854,7 +932,7 @@ impl Host {
                     bail!("an invite name is 1 to 40 characters");
                 }
                 let ttl = req.ttl_hours.map(max);
-                let (_, key) = r.server.set_named_key(name, ttl).await?;
+                let (_, key) = r.server.set_named_key(name, ttl, &req.groups).await?;
                 let expires = ttl.map_or(i64::MAX, |t| {
                     retail_control::now_unix() + t.as_secs() as i64
                 });
@@ -862,7 +940,7 @@ impl Host {
             }
             None => {
                 let ttl = req.ttl_hours.map_or(INVITE_TTL, max);
-                let key = r.server.create_key(req.reusable, ttl).await?;
+                let key = r.server.create_key(req.reusable, ttl, &req.groups).await?;
                 (key, retail_control::now_unix() + ttl.as_secs() as i64)
             }
         };
@@ -916,7 +994,9 @@ impl Host {
                 .context("this device has no network address for the phone to connect to")?;
         let private = StaticSecret::random_from_rng(rand::rngs::OsRng);
         let public = retail_proto::Key(PublicKey::from(&private).to_bytes());
-        let (id, name, ip) = r.server.set_wireguard(req.id, name, public, hub)?;
+        let (id, name, ip) = r
+            .server
+            .set_wireguard(req.id, name, public, hub, &req.groups)?;
         let config = wireguard_config(&private, ip, hub, r.server.mesh_cidr(), &endpoint);
         Ok(WireguardResponse {
             id,
@@ -985,6 +1065,23 @@ impl Host {
             .server
             .delete_node(id, revoke_invite)
             .await
+    }
+
+    /// Whether there is such an invite
+    pub async fn remove_invited(&self, invite: i64, keep: &[i64]) -> Result<bool> {
+        let gone = {
+            let running = self.running.lock().await;
+            running
+                .as_ref()
+                .context("the server is not running")?
+                .server
+                .remove_invited(invite, keep)
+                .await?
+        };
+        for id in gone.iter().flatten() {
+            let _ = self.set_web_admin(*id, false);
+        }
+        Ok(gone.is_some())
     }
 
     pub async fn revoke_invite(&self, id: i64) -> Result<bool> {
@@ -1412,6 +1509,23 @@ mod tests {
             unmapped_ip: unmapped.map(|s| s.parse().unwrap()),
             ..Reach::default()
         }
+    }
+
+    #[test]
+    fn the_hosted_network_is_told_by_its_certificate() {
+        let mut here = Hosted {
+            url: "https://127.0.0.1:443".into(),
+            pin: Some("ours".into()),
+        };
+        // Joined with an invite, and by the server itself
+        assert!(here.is(Some("https://203.0.113.1:443"), Some("ours")));
+        assert!(here.is(Some("https://127.0.0.1:443"), Some("ours")));
+        // Another server had this port before
+        assert!(!here.is(Some("https://127.0.0.1:443"), Some("theirs")));
+        assert!(!here.is(Some("https://203.0.113.1:443"), None));
+        here.pin = None;
+        assert!(here.is(Some("https://127.0.0.1:443"), None));
+        assert!(!here.is(None, None));
     }
 
     #[test]

@@ -14,7 +14,7 @@
 //! Tunnels carry the pinned TLS inside, so a proxy or CDN that decrypts the
 //! outer layer still cannot read or alter the connection.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -47,8 +47,24 @@ pub struct Dialed {
     pub io: BoxIo,
     /// For status, e.g. "HTTPS" or "WebSocket tunnel via proxy http://p:3128"
     pub via: String,
-    /// The server's address when reached directly, where its STUN server is
-    pub server_addr: Option<SocketAddr>,
+    /// When the server is reached directly
+    pub ends: Option<Ends>,
+}
+
+/// Of a connection to the server itself
+#[derive(Clone, Copy, Debug)]
+pub struct Ends {
+    /// Where its STUN server is
+    pub server: SocketAddr,
+    /// This device's own address
+    pub local: Option<IpAddr>,
+}
+
+impl Ends {
+    fn of(tcp: &tokio::net::TcpStream) -> Option<Self> {
+        let local = tcp.local_addr().ok().map(|a| a.ip().to_canonical());
+        tcp.peer_addr().ok().map(|server| Ends { server, local })
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -141,7 +157,7 @@ pub async fn dial_reporting(target: &Target, report: impl Fn(&anyhow::Error)) ->
     while let Some(done) = set.join_next().await {
         let Ok((label, result)) = done else { continue };
         match result {
-            Ok((io, server_addr)) => {
+            Ok((io, ends)) => {
                 let mut last = LAST.lock().unwrap();
                 last.retain(|(u, _)| *u != target.url);
                 last.push((target.url.clone(), label.clone()));
@@ -150,7 +166,7 @@ pub async fn dial_reporting(target: &Target, report: impl Fn(&anyhow::Error)) ->
                 return Ok(Dialed {
                     io,
                     via: label,
-                    server_addr,
+                    ends,
                 });
             }
             Err(e) => {
@@ -257,42 +273,42 @@ async fn carry_verified<F>(
     url: &crate::http::Url<'_>,
     alts: &[String],
     handshake: impl Fn(BoxIo) -> F,
-) -> Result<(BoxIo, Option<SocketAddr>)>
+) -> Result<(BoxIo, Option<Ends>)>
 where
     F: Future<Output = Result<BoxIo>>,
 {
     match carrier {
         Carrier::Direct => {
             let shake = |tcp| {
+                let ends = Ends::of(&tcp);
                 let io = tuned(tcp).map(&handshake);
-                async move { io?.await }
+                async move { Ok((io?.await?, ends)) }
             };
-            let (io, peer) =
-                crate::happy::connect_verified(url.host, url.port, alts, shake).await?;
-            Ok((io, Some(peer)))
+            let (done, _) = crate::happy::connect_verified(url.host, url.port, alts, shake).await?;
+            Ok(done)
         }
         Carrier::Proxy(p) => Ok((handshake(p.connect(url.host, url.port).await?).await?, None)),
     }
 }
 
-/// A byte stream to `host:port`, and the address when direct
+/// A byte stream to `host:port`, and its ends when direct
 async fn carry(
     carrier: &Carrier,
     host: &str,
     port: u16,
     alts: &[String],
-) -> Result<(BoxIo, Option<SocketAddr>)> {
+) -> Result<(BoxIo, Option<Ends>)> {
     match carrier {
         Carrier::Direct => {
             let tcp = crate::happy::connect_many(host, port, alts).await?;
-            let peer = tcp.peer_addr().ok();
-            Ok((tuned(tcp)?, peer))
+            let ends = Ends::of(&tcp);
+            Ok((tuned(tcp)?, ends))
         }
         Carrier::Proxy(p) => Ok((p.connect(host, port).await?, None)),
     }
 }
 
-async fn attempt(target: &Target, way: &Way) -> Result<(BoxIo, Option<SocketAddr>)> {
+async fn attempt(target: &Target, way: &Way) -> Result<(BoxIo, Option<Ends>)> {
     let url = parse_url(&target.url)?;
     match &way.mode {
         Mode::Direct => {
@@ -697,8 +713,9 @@ mod tests {
             mode: Mode::Direct,
             delay: Duration::ZERO,
         };
-        let (_, peer) = attempt(&target, &way).await.unwrap();
-        assert_eq!(peer, Some(real));
+        let (_, ends) = attempt(&target, &way).await.unwrap();
+        assert_eq!(ends.unwrap().server, real);
+        assert_eq!(ends.unwrap().local, Some(real.ip()));
         // With no other address the reason is still the impostor's answer
         target.alts.clear();
         let e = attempt(&target, &way).await.err().unwrap();

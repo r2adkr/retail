@@ -67,7 +67,7 @@
 #   acl           B is tagged `web` and only TCP 5201 to `tag:web` is allowed:
 #                 A reaches B's port but cannot ping it, B cannot start
 #                 anything towards A, with no rules they no longer see each
-#                 other, and turning access control off restores everything
+#                 other, and turning the rules off restores everything
 #   helper-device B hosts behind a router that opens nothing (as behind
 #                 CGNAT); C, a member on a public address, becomes its helper
 #                 node, and A on another network joins through C
@@ -91,6 +91,12 @@
 #   restore       the server is backed up, dies, and is restored on another
 #                 machine at another address (a wrong passphrase is refused):
 #                 A and B join it with a new invite and keep their addresses
+#   ssh           B runs as its systemd unit, with all that this forbids it:
+#                 A may not open a terminal on B before B turns this on and
+#                 allows A; then commands run as the account, exit codes and
+#                 1 MB come through, a blocked A is cut off at once, and
+#                 killing the daemon leaves nothing running. Needs systemd,
+#                 sshd and an account: SSH_ACCOUNT, or who ran sudo
 #   server-cli    the server set up with the CLI only, as on a VPS:
 #                 `retaild install --server` copies the programs, starts the
 #                 daemon and a server that does not join, and prints an
@@ -134,6 +140,11 @@ cleanup() {
     pkill -f "scripts/netns/" 2>/dev/null || true
     pkill -f "http.server 8080 --bind 203.0.113.80" 2>/dev/null || true
     pkill -f "$WORK/" 2>/dev/null || true
+    if [ -e "$SSH_UNIT" ]; then
+        systemctl stop retaild-netns 'retail-ssh-*' 2>/dev/null
+        rm -rf "$SSH_UNIT" /var/lib/retail-netns
+        systemctl daemon-reload
+    fi
     server_kill 2>/dev/null || true
     ip link del web0 2>/dev/null || true
     ip link del web1 2>/dev/null || true
@@ -148,6 +159,86 @@ cleanup() {
     iptables -D FORWARD -i vC -j ACCEPT 2>/dev/null || true
     iptables -D FORWARD -i vD -j ACCEPT 2>/dev/null || true
     teardown
+}
+
+SSH_UNIT=/run/systemd/system/retaild-netns.service
+
+# B as the packaged unit, in its own namespace. Its programs and state are in
+# one folder, since the unit sees neither /home nor /tmp.
+start_unit() {
+    local dir=/var/lib/retail-netns
+    install -D "$BIN/retaild" "$dir/retaild"
+    sed -E "s#^ExecStart=.*#ExecStart=$dir/retaild --state-dir $dir/state#; s#^StateDirectory=.*#StateDirectory=retail-netns#" \
+        "$SCRIPTS/../packaging/systemd/retaild.service" >"$SSH_UNIT"
+    sed -i "/^\\[Service\\]/a NetworkNamespacePath=/run/netns/hB\\nEnvironment=RETAIL_API_TOKEN_FILE=$dir/token RUST_LOG=retaild=debug" "$SSH_UNIT"
+    systemctl daemon-reload
+    systemctl start retaild-netns
+    for _ in $(seq 50); do cli B status >/dev/null 2>&1 && break; sleep 0.1; done
+    NODE_PID=$(systemctl show -p MainPID --value retaild-netns)
+}
+
+ssh_checks() {
+    local ok=1 acct=${SSH_ACCOUNT:-${SUDO_USER:-}} out rc p n
+    [ -n "$acct" ] || { echo "  set SSH_ACCOUNT to an account of this computer"; return 1; }
+    say() { if [ "$1" = 1 ]; then echo "  $2"; else echo "  WRONG: $2"; ok=0; fi; }
+    term() { timeout 40 ip netns exec hA env HOME="$WORK/homeA" RETAIL_API_TOKEN_FILE="$WORK/A.token" "$BIN/retail" ssh b -- "$@" </dev/null; }
+    units() { systemctl list-units --no-legend --plain 'retail-ssh-*' | wc -l; }
+    mkdir -p "$WORK/homeA"
+    term true >"$WORK/ssh1" 2>&1; rc=$?
+    say $((rc != 0)) "refused while B receives none: $(tail -1 "$WORK/ssh1")"
+    cli B ssh-access on --account "$acct" >"$WORK/ssh2" 2>&1
+    say $(($? == 0)) "turned on: $(head -1 "$WORK/ssh2")"
+    # A container that shares the network is root too, but has no token
+    n=$(nsx hB curl -s -m 5 -o /dev/null -w '%{http_code}' -X POST -H 'X-Retail-Local: 1' \
+        -H 'Content-Type: application/json' -d '{"always_own":true}' http://127.0.0.1:41112/ssh/access)
+    say $((n == 403)) "without the token, root is refused too: HTTP $n"
+    term id -un >"$WORK/ssh3" 2>"$WORK/ssh3e" &
+    p=$!
+    for _ in $(seq 100); do cli B ssh-access | grep -q '^Asking now: a' && break; sleep 0.1; done
+    sleep 1
+    [ ! -s "$WORK/ssh3" ]; say $(($? == 0)) "nothing runs before B allows it"
+    cli B ssh-access allow a >/dev/null
+    wait $p; rc=$?
+    out=$(cat "$WORK/ssh3")
+    say $((rc == 0)) "allowed: exit $rc"
+    [ "$out" = "$acct" ]; say $(($? == 0)) "runs as '$out'"
+    [ "$rc" = 0 ] || { cat "$WORK/ssh3e"; journalctl -u retaild-netns -n 40 --no-pager; return 1; }
+    term sh -c "'exit 7'"; rc=$?
+    say $((rc == 7)) "exit code $rc"
+    n=$(term head -c 1000000 /dev/zero | wc -c)
+    say $((n == 1000000)) "$n bytes of 1000000 came through"
+    # As root there it can be in a session of its own, outside that unit, and
+    # an installer still has to know what it runs in
+    if term sudo -n true 2>/dev/null; then
+        n=$(term sudo -n -i cat /proc/self/cgroup | tail -1)
+        out=$(term sudo -n -i "$BIN/retaild" service terminal)
+        case $out in *'goes through retail'*) rc=1 ;; *) rc=0 ;; esac
+        say $rc "root in a terminal knows that it is one: $n"
+    else
+        echo "  ($acct needs a password for sudo: root in a terminal is not tried)"
+    fi
+    out=$("$BIN/retaild" service terminal)
+    [ -z "$out" ]; say $(($? == 0)) "and elsewhere that it is none"
+    term sleep 1000 >/dev/null 2>&1 & p=$!
+    for _ in $(seq 50); do [ "$(units)" = 1 ] && break; sleep 0.1; done
+    say $(($(units) == 1)) "a terminal is a unit of its own"
+    cli B ssh-access block a >/dev/null
+    for _ in $(seq 50); do [ "$(units)" = 0 ] && break; sleep 0.1; done
+    say $(($(units) == 0)) "blocking A ends it"
+    wait $p
+    term true >"$WORK/ssh4" 2>&1; rc=$?
+    say $((rc != 0)) "and A stays out: $(tail -1 "$WORK/ssh4")"
+    cli B ssh-access allow a >/dev/null
+    term sleep 1000 >/dev/null 2>&1 & p=$!
+    for _ in $(seq 50); do [ "$(units)" = 1 ] && break; sleep 0.1; done
+    systemctl kill -s KILL retaild-netns
+    # Counted before A gives up, which would end the terminal as well
+    for _ in $(seq 100); do [ "$(units)" = 0 ] && cli B status >/dev/null 2>&1 && break; sleep 0.1; done
+    say $(($(units) == 0)) "nothing is left once the daemon was killed and is back"
+    wait $p
+    n=$(ls /run/retail-ssh 2>/dev/null | wc -l)
+    say $((n == 0)) "$n folders left in /run/retail-ssh"
+    [ $ok = 1 ]
 }
 
 # Outbound filters on both routers (LAN -> WAN), inserted ahead of everything
@@ -549,20 +640,27 @@ start_helper() {
     echo "$code"
 }
 
+# The key in the web admin's answer to a sign-in, which every request from this
+# computer needs next to the cookie
+web_key() {
+    sed -n 's/.*setItem("key","\([^"]*\)".*/\1/p'
+}
+
 # B's web admin page: closed to A until B allows it, then A creates a named
 # invite and downloads a Linux client package carrying it
 web_checks() {  # ip_b
     local ip_b=$1 W=http://127.0.0.1:41180 jar="$WORK/jar" code
     code=$(nsx hA curl -s -m 3 -o /dev/null -w '%{http_code}' "http://$ip_b:41180/api/status")
     [ "$code" != 200 ] || { echo "  web admin open to A before being allowed"; return 1; }
-    local link
+    local link key
     link=$(cli B server web --print 2>/dev/null)
-    nsx hB curl -s -m 3 -c "$jar" -o /dev/null "$link"
-    nsx hB curl -s -m 3 -b "$jar" -o /dev/null -w '%{http_code}' "$W/api/status" | grep -q 200 || { echo "  local sign-in failed"; return 1; }
+    key=$(nsx hB curl -s -m 3 -c "$jar" "$link" | web_key)
+    nsx hB curl -s -m 3 -b "$jar" -H "X-Retail-Web: $key" -o /dev/null -w '%{http_code}' "$W/api/status" | grep -q 200 || { echo "  local sign-in failed"; return 1; }
+    [ "$(nsx hB curl -s -m 3 -b "$jar" -o /dev/null -w '%{http_code}' "$W/api/status")" = 401 ] || { echo "  web admin open with the cookie alone"; return 1; }
     [ "$(nsx hB curl -s -m 3 -o /dev/null -w '%{http_code}' "$W/api/status")" = 401 ] || { echo "  web admin open without signing in"; return 1; }
     local id_a
-    id_a=$(nsx hB curl -s -m 3 -b "$jar" "$W/api/status" | jq -r '.server.nodes[] | select(.hostname=="a") | .id')
-    nsx hB curl -s -m 3 -b "$jar" -H 'X-Retail-Web: 1' -H 'Content-Type: application/json' -d '{"allowed":true}' "$W/api/nodes/$id_a/admin" >/dev/null
+    id_a=$(nsx hB curl -s -m 3 -b "$jar" -H "X-Retail-Web: $key" "$W/api/status" | jq -r '.server.nodes[] | select(.hostname=="a") | .id')
+    nsx hB curl -s -m 3 -b "$jar" -H "X-Retail-Web: $key" -H 'Content-Type: application/json' -d '{"allowed":true}' "$W/api/nodes/$id_a/admin" >/dev/null
     local up=0
     for i in $(seq 40); do
         [ "$(nsx hA curl -s -m 2 -o /dev/null -w '%{http_code}' "http://$ip_b:41180/api/status")" = 200 ] && { up=$i; break; }
@@ -571,7 +669,7 @@ web_checks() {  # ip_b
     [ "$up" -gt 0 ] || { echo "  A was allowed but cannot open B's web admin"; return 1; }
     echo "  web admin: closed to A, open $(awk -v t="$up" 'BEGIN{printf "%.1f", t/4}')s after B allowed it"
     local M="http://$ip_b:41180" inv pkg="$WORK/client"
-    inv=$(nsx hA curl -s -m 5 -H 'X-Retail-Web: 1' -H 'Content-Type: application/json' -d '{"name":"family"}' "$M/api/invites" | jq -r .code)
+    inv=$(nsx hA curl -s -m 5 -H 'X-Retail-Web: 1' -H 'Content-Type: application/json' -d '{"name":"family","groups":[1]}' "$M/api/invites" | jq -r .code)
     [[ $inv == retail1.* ]] || { echo "  named invite failed"; return 1; }
     local id
     id=$(nsx hA curl -s -m 3 "$M/api/status" | jq -r '.server.invites[] | select(.name=="family") | .id')
@@ -609,14 +707,15 @@ else:
 }
 
 mesh_cidr_checks() {  # old ip_b
-    local old=$1 cidr=10.87.0.0/24 got ip_b identity link
+    local old=$1 cidr=10.87.0.0/24 got ip_b identity link key
     local web=http://127.0.0.1:41180 jar="$WORK/mesh-cidr.cookie"
     identity=$(srv server status --json | jq -c '[.nodes[] | [.id, .dns_name]]')
     link=$(srv server web --print 2>/dev/null) || return 1
-    curl -fsS -m 5 -c "$jar" -o /dev/null "$link" || return 1
-    curl -fsS -m 5 -b "$jar" -H 'Content-Type: application/json' -H 'X-Retail-Web: 1' \
+    key=$(curl -fsS -m 5 -c "$jar" "$link" | web_key)
+    [ -n "$key" ] || return 1
+    curl -fsS -m 5 -b "$jar" -H 'Content-Type: application/json' -H "X-Retail-Web: $key" \
         -d "{\"mesh_cidr\":\"$cidr\"}" -o /dev/null "$web/api/mesh-cidr" || return 1
-    curl -fsS -m 5 -b "$jar" "$web/api/status" \
+    curl -fsS -m 5 -b "$jar" -H "X-Retail-Web: $key" "$web/api/status" \
         | jq -e --arg range "$cidr" '.server.mesh_cidr == $range' >/dev/null || return 1
     for _ in $(seq 100); do
         ip_b=$(cli B ip 2>/dev/null)
@@ -679,7 +778,7 @@ acl_checks() {  # ip_b
     done
     [ "$peers" = 0 ] && echo "  with no rules A no longer sees B" || { echo "  A still sees $peers peers"; ok=0; }
     srv server acl off >/dev/null
-    wait_ping "$ip_b" 15 >/dev/null && echo "  access control off: A pings B again" || { echo "  no ping after turning it off"; ok=0; }
+    wait_ping "$ip_b" 15 >/dev/null && echo "  access rules off: A pings B again" || { echo "  no ping after turning it off"; ok=0; }
     [ "$ok" = 1 ]
 }
 
@@ -727,7 +826,7 @@ subnet_checks() {  # ip_b
     sleep 1
     [ -z "$(whoami)" ] && echo "  limited by an access rule, A cannot reach B's LAN" || { echo "  A reaches B's LAN despite the rule"; ok=0; }
     srv server acl off >/dev/null
-    wait_whoami 192.168.2.10 10 >/dev/null || { echo "  not back after access control went off"; ok=0; }
+    wait_whoami 192.168.2.10 10 >/dev/null || { echo "  not back after the access rules went off"; ok=0; }
     # Exit node and router at once: one set of forwarding rules for both
     cli B set --advertise-exit-node >/dev/null
     sleep 1
@@ -802,7 +901,7 @@ restore_checks() {  # ip_b
     [ "$(s2 server status --json | jq -r .port)" = 443 ] || { echo "  the restored server is not on its old port"; ok=0; }
     [ "$(s2 server status --json | jq '.nodes | length')" = 2 ] || { echo "  the restored server lacks the devices"; return 1; }
     local invite2
-    invite2=$(s2 server invite --reusable 2>/dev/null)
+    invite2=$(s2 server invite --reusable --group mine --yes 2>/dev/null)
     echo "  restored at 10.88.0.2; new invite leads with $(invite_first_addr "$invite2")"
     for s in A B; do
         cli "$s" up --invite "$invite2" >/dev/null || { echo "  $s could not join the restored server"; return 1; }
@@ -972,7 +1071,7 @@ switch_checks() {  # ip_b
         "$BIN/retaild" --state-dir "$WORK/server2" --port 41690 >"$WORK/control2.log" 2>&1 &
     for _ in $(seq 50); do s2 server status >/dev/null 2>&1 && break; sleep 0.1; done
     s2 server start --no-join --port 443 >/dev/null || { echo "  second server did not start"; return 1; }
-    invite2=$(s2 server invite --reusable 2>/dev/null)
+    invite2=$(s2 server invite --reusable --group mine --yes 2>/dev/null)
 
     for s in A B; do
         cli "$s" up --invite "$invite2" >/dev/null || { echo "  $s could not join the second server"; return 1; }
@@ -1037,19 +1136,26 @@ install_test() {
     host hD vD 10.77.2
     sysctl -qw net.ipv4.ip_forward=1
 
-    local ok=1 link port W jar id rc st state nodes
+    local ok=1 link port W jar key id rc st state nodes
     server_start 443
     # The server's own web admin page, signed in from this machine
     link=$(srv server web --print 2>/dev/null)
     port=$(echo "$link" | sed -E 's#http://127.0.0.1:([0-9]+)/.*#\1#')
     W="http://127.0.0.1:$port"
     jar="$WORK/jar"
-    curl -s -m 3 -c "$jar" -o /dev/null "$link"
-    post() { curl -s -m 10 -b "$jar" -H 'X-Retail-Web: 1' -H 'Content-Type: application/json' -d "$2" "$W$1"; }
-    post /api/invites '{"name":"office"}' >/dev/null
-    id=$(curl -s -m 3 -b "$jar" "$W/api/status" | jq -r '.server.invites[] | select(.name=="office") | .id')
-    echo "  clients offered: $(curl -s -m 3 -b "$jar" "$W/api/status" | jq -r '[.clients[] | "\(.id) missing=\(.missing|join(","))"] | join("; ")')"
-    curl -s -m 60 -b "$jar" -o "$WORK/pkg-old" "$W/download/$id/linux-x86_64"
+    key=$(curl -s -m 3 -c "$jar" "$link" | web_key)
+    post() { curl -s -m 10 -b "$jar" -H "X-Retail-Web: $key" -H 'Content-Type: application/json' -d "$2" "$W$1"; }
+    web_status() { curl -s -m 3 -b "$jar" -H "X-Retail-Web: $key" "$W/api/status"; }
+    # Each download needs a ticket of its own
+    web_package() {  # invite file
+        local t
+        t=$(post /api/ticket '{}' | jq -r .ticket)
+        curl -s -m 60 -b "$jar" -o "$2" "$W/download/$1/linux-x86_64?t=$t"
+    }
+    post /api/invites '{"name":"office","groups":[1]}' >/dev/null
+    id=$(web_status | jq -r '.server.invites[] | select(.name=="office") | .id')
+    echo "  clients offered: $(web_status | jq -r '[.clients[] | "\(.id) missing=\(.missing|join(","))"] | join("; ")')"
+    web_package "$id" "$WORK/pkg-old"
     chmod +x "$WORK/pkg-old"
     echo "  package: $(( $(stat -c %s "$WORK/pkg-old") / 1048576 )) MiB"
 
@@ -1065,7 +1171,8 @@ install_test() {
     [ "$rc" = 0 ] && [ "$state" = running ] || { ok=0; cat "$WORK/install-hC.log"; }
     cmp -s "$WORK/hC/bin/retail-tray" "$BIN/retail-tray" || { echo "  installed tray differs from the original"; ok=0; }
 
-    # A new code for the invite: the old package cannot join anymore
+    # A new code for the invite, which keeps its groups: the old package cannot
+    # join anymore
     post /api/invites '{"name":"office"}' >/dev/null
     nsx hD env RETAIL_INSTALL_YES=1 RETAIL_API_TOKEN_FILE="$WORK/hD.token" \
         "$WORK/pkg-old" --prefix "$WORK/hD" --no-service --no-autostart >"$WORK/install-hD.log" 2>&1
@@ -1075,17 +1182,17 @@ install_test() {
     else
         echo "  the old package still joined (exit $rc)"; cat "$WORK/install-hD.log"; ok=0
     fi
-    nodes=$(curl -s -m 3 -b "$jar" "$W/api/status" | jq '[.server.nodes[]] | length')
+    nodes=$(web_status | jq '[.server.nodes[]] | length')
     [ "$nodes" = 1 ] && echo "  hC is still a member" || { echo "  members: $nodes"; ok=0; }
 
     # The tray's way to the same installer: the daemon's local API, with its token.
     # The new code gave the invite a new id
-    id=$(curl -s -m 3 -b "$jar" "$W/api/status" | jq -r '.server.invites[] | select(.name=="office") | .id')
+    id=$(web_status | jq -r '.server.invites[] | select(.name=="office") | .id')
     local api_pkg web_pkg
     api_pkg=$(curl -s -m 60 -o "$WORK/pkg-api" -w '%{http_code} %header{content-disposition}' -X POST \
         -H 'X-Retail-Local: 1' -H "X-Retail-Token: $(cat "$WORK/server.token")" \
         "http://$SERVER_API/server/invites/$id/package/linux-x86_64")
-    curl -s -m 60 -b "$jar" -o "$WORK/pkg-web" "$W/download/$id/linux-x86_64"
+    web_package "$id" "$WORK/pkg-web"
     web_pkg=$(stat -c %s "$WORK/pkg-web")
     if [[ $api_pkg == 200*retail-office-linux* ]] && [ "$(stat -c %s "$WORK/pkg-api")" = "$web_pkg" ]; then
         echo "  the local API hands out the same installer ($api_pkg)"
@@ -1244,7 +1351,7 @@ run_scenario() {
         done
         echo "  B linked to the helper: $linked"
         [ "$linked" = true ] || return 1
-        invite=$(cli B server invite 2>/dev/null)
+        invite=$(cli B server invite --group mine --yes 2>/dev/null)
         echo "  invite leads with $(invite_first_addr "$invite")"
         cli A up --invite "$invite" --hostname a >/dev/null || { echo "  A could not join through the helper"; return 1; }
     elif [ "$sc" = server-cli ]; then
@@ -1259,7 +1366,7 @@ run_scenario() {
         [ "$(srv server status --json | jq -r .running)" = true ] || { echo "  server not running"; return 1; }
         [ "$(srv status --json | jq -r .state)" = needs_login ] || { echo "  the server joined its own network"; return 1; }
         local second
-        second=$(srv server invite 2>/dev/null)
+        second=$(srv server invite --group mine --yes 2>/dev/null)
         for s in A B; do
             RUST_LOG="${RUST_LOG:-retaild=debug}" start_node "$s"
             pid[$s]=$NODE_PID
@@ -1280,7 +1387,7 @@ run_scenario() {
             nsx rB iptables $t
         done
         local code_b
-        code_b=$(cli B server invite --reusable 2>/dev/null)
+        code_b=$(cli B server invite --reusable --group mine --yes 2>/dev/null)
         code_b=$(python3 -c 'import sys,json,base64; p,c=sys.argv[1].split(".",1); d=json.loads(base64.urlsafe_b64decode(c+"="*(-len(c)%4))); d["a"]=["198.51.101.2:443"]; print(p+"."+base64.urlsafe_b64encode(json.dumps(d,separators=(",",":")).encode()).decode().rstrip("="))' "$code_b")
         RETAIL_API_TOKEN_FILE="$WORK/C.token" RETAIL_NO_PORTMAP=1 RUST_LOG="${RUST_LOG:-retaild=debug,retail_control=info}" \
             "$BIN/retaild" --state-dir "$WORK/C" --api 127.0.0.1:41193 --port 41693 --web-port 0 >"$WORK/nodeC.log" 2>&1 &
@@ -1300,7 +1407,7 @@ run_scenario() {
         done
         echo "  B linked to its helper device C: $linked"
         [ "$linked" = true ] || { grep -i helper "$WORK/nodeC.log" | tail -5; return 1; }
-        invite=$(cli B server invite 2>/dev/null)
+        invite=$(cli B server invite --group mine --yes 2>/dev/null)
         echo "  invite leads with $(invite_first_addr "$invite")"
         cli A up --invite "$invite" --hostname a >/dev/null || { echo "  A could not join through C"; return 1; }
     elif [[ $sc == host-* || $sc == mesh-fallback ]]; then
@@ -1320,7 +1427,7 @@ run_scenario() {
         done
         echo "  router: $(cli B server status --json | jq -r '.port_mapping // "nothing"'), public address ${public:-none}"
         [ "$public" = 198.51.101.2:443 ] || { echo "  expected the router's public address 198.51.101.2:443"; return 1; }
-        invite=$(cli B server invite 2>/dev/null)
+        invite=$(cli B server invite --group mine --yes 2>/dev/null)
         echo "  invite leads with $(invite_first_addr "$invite")"
         cli A up --invite "$invite" --hostname a >/dev/null || { echo "  A could not join from outside"; return 1; }
     else
@@ -1341,7 +1448,7 @@ run_scenario() {
         [ -n "$invite" ] || { echo "  server did not start"; tail -5 "$WORK/control.log"; return 1; }
         for s in A B; do
             # shellcheck disable=SC2086
-            start_node "$s" ${envs[$s]}
+            if [ "$sc$s" = sshB ]; then start_unit; else start_node "$s" ${envs[$s]}; fi
             pid[$s]=$NODE_PID
         done
         sleep 0.5
@@ -1432,6 +1539,10 @@ run_scenario() {
     fi
     if [ "$sc" = acl ] && [ "$ok" = 1 ]; then
         acl_checks "$ip_b" || ok=0
+    fi
+    if [ "$sc" = ssh ] && [ "$ok" = 1 ]; then
+        ssh_checks || ok=0
+        pid[B]=$(systemctl show -p MainPID --value retaild-netns)
     fi
     if [ "$sc" = switch ] && [ "$ok" = 1 ]; then
         switch_checks "$ip_b" || ok=0
@@ -1608,7 +1719,7 @@ run_scenario() {
 
 [ "${KEEP:-0}" = 1 ] || trap cleanup EXIT
 if [ "$WHICH" = all ]; then
-    set -- direct udp-blocked relay-load symmetric tcp443-only udp443-only ipv6 recover idle-relay failover failover-a failover-b control-drop exit exit-userspace exit-relay exit-offline host-nat host-upnp reality proxy inspect cdn nat64 helper helper-device peer-relay mesh-fallback magicdns mesh-cidr acl subnet expire restore server-cli switch install update
+    set -- direct udp-blocked relay-load symmetric tcp443-only udp443-only ipv6 recover idle-relay failover failover-a failover-b control-drop exit exit-userspace exit-relay exit-offline host-nat host-upnp reality proxy inspect cdn nat64 helper helper-device peer-relay mesh-fallback magicdns mesh-cidr acl ssh subnet expire restore server-cli switch install update
 else
     set -- "$WHICH"
 fi

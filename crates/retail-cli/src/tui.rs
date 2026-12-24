@@ -4,31 +4,59 @@
 
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Block, Borders, Cell, Clear, Paragraph, Row, Table, TableState, Tabs, Wrap,
+    Block, Borders, Cell, Clear, List, ListState, Paragraph, Row, Table, TableState, Tabs, Wrap,
 };
 use ratatui::{DefaultTerminal, Frame};
 use retail_proto::api::{
-    BackendState, InviteRequest, InviteResponse, PrefsRequest, ServerSelect, ServerStartRequest,
-    ServerStatus, StatusResponse, UpRequest,
+    BackendState, GroupsRequest, InviteRequest, InviteResponse, PrefsRequest, ServerSelect,
+    ServerStartRequest, ServerStatus, StatusResponse, UpRequest,
 };
 
-use crate::Client;
+use crate::{Client, groups, now_unix, removal_note};
+use retail_proto::group;
 
 const TABS: [&str; 3] = ["Network", "Server", "Servers"];
 const REFRESH: Duration = Duration::from_secs(2);
 
 enum Popup {
-    /// A code to copy from the screen
-    Invite(String),
+    /// A code to copy from the screen, and where devices that join with it go
+    Invite(String, String),
+    Groups(Pick),
     /// A question; `y` runs the action
     Confirm(String, Action),
     Help,
+}
+
+/// Groups being chosen
+struct Pick {
+    /// The device they are for, by id and name; `None` for a new invite
+    device: Option<(i64, String)>,
+    /// What was chosen at first
+    opened: Vec<i64>,
+    chosen: Vec<i64>,
+    list: ListState,
+}
+
+impl Pick {
+    fn new(device: Option<(i64, String)>, chosen: Vec<i64>) -> Self {
+        Pick {
+            device,
+            opened: chosen.clone(),
+            chosen,
+            list: ListState::default().with_selected(Some(0)),
+        }
+    }
+
+    /// An invite needs a group; a device may be in none
+    fn ready(&self) -> bool {
+        self.device.is_some() || !self.chosen.is_empty()
+    }
 }
 
 #[derive(Clone)]
@@ -121,13 +149,17 @@ impl App {
 
     /// False to quit
     async fn key(&mut self, k: KeyEvent, client: &Client, term: &mut DefaultTerminal) -> bool {
+        let ctrl_c = k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL);
         if let Some(popup) = self.popup.take() {
-            if let (Popup::Confirm(_, action), KeyCode::Char('y' | 'Y')) = (&popup, k.code) {
-                self.run(action.clone(), client, term).await;
+            match popup {
+                Popup::Confirm(_, action) if matches!(k.code, KeyCode::Char('y' | 'Y')) => {
+                    self.run(action, client, term).await;
+                }
+                Popup::Groups(pick) if !ctrl_c => self.pick(pick, k.code, client).await,
+                _ => {}
             }
             return true;
         }
-        let ctrl_c = k.code == KeyCode::Char('c') && k.modifiers.contains(KeyModifiers::CONTROL);
         match k.code {
             _ if ctrl_c => return false,
             KeyCode::Char('q') | KeyCode::Esc => return false,
@@ -237,13 +269,17 @@ impl App {
                 }
             }
             (1, KeyCode::Char('i')) => {
-                match client
-                    .post::<_, InviteResponse>("/server/invite", Some(&InviteRequest::default()))
-                    .await
-                {
-                    Ok(inv) => self.popup = Some(Popup::Invite(inv.code)),
-                    Err(e) => self.note = Some((format!("{e:#}"), true)),
+                if self.server.as_ref().is_some_and(|s| s.running) {
+                    self.popup = Some(Popup::Groups(Pick::new(None, Vec::new())));
                 }
+            }
+            (1, KeyCode::Char('g')) => {
+                let Some(n) = selected.and_then(|i| self.server.as_ref()?.nodes.get(i).cloned())
+                else {
+                    return;
+                };
+                let name = groups::device(&n).to_string();
+                self.popup = Some(Popup::Groups(Pick::new(Some((n.id, name)), n.groups)));
             }
             (1, KeyCode::Char('d') | KeyCode::Delete) => {
                 let Some(n) = selected.and_then(|i| self.server.as_ref()?.nodes.get(i).cloned())
@@ -253,7 +289,7 @@ impl App {
                 self.popup = Some(Popup::Confirm(
                     format!(
                         "Remove {} from the network? It needs a new invite to come back.",
-                        n.hostname
+                        groups::device(&n)
                     ),
                     Action::RemoveDevice(n.id),
                 ));
@@ -293,6 +329,62 @@ impl App {
                 self.popup = Some(Popup::Confirm(q, Action::Forget(srv.server)));
             }
             _ => {}
+        }
+    }
+
+    /// A key while groups are being chosen
+    async fn pick(&mut self, mut p: Pick, code: KeyCode, client: &Client) {
+        let all = self.server.as_ref().map_or(&[][..], |s| &s.groups);
+        match code {
+            KeyCode::Esc | KeyCode::Char('q') => return,
+            KeyCode::Down | KeyCode::Char('j') => {
+                let next = p.list.selected().map_or(0, |i| i + 1);
+                p.list.select(Some(next.min(all.len().saturating_sub(1))));
+            }
+            KeyCode::Up | KeyCode::Char('k') => p.list.select_previous(),
+            KeyCode::Char(' ') => {
+                if let Some(g) = p.list.selected().and_then(|i| all.get(i)) {
+                    match p.chosen.iter().position(|id| *id == g.id) {
+                        Some(i) => _ = p.chosen.remove(i),
+                        None => p.chosen.push(g.id),
+                    }
+                }
+            }
+            KeyCode::Enter if p.ready() => return self.picked(p, client).await,
+            _ => {}
+        }
+        self.popup = Some(Popup::Groups(p));
+    }
+
+    /// Changes only what was ticked and unticked here
+    async fn regroup(id: i64, p: &Pick, client: &Client) -> Result<()> {
+        let s: ServerStatus = client.get("/server").await?;
+        let n = (s.nodes.iter().find(|n| n.id == id)).context("it was removed in the meantime")?;
+        let groups = group::merged_ids(&p.opened, &p.chosen, &n.groups);
+        let path = format!("/server/nodes/{id}/groups");
+        let _: ServerStatus = client.post(&path, Some(&GroupsRequest { groups })).await?;
+        Ok(())
+    }
+
+    async fn picked(&mut self, p: Pick, client: &Client) {
+        if let Some((id, name)) = &p.device {
+            let saved = Self::regroup(*id, &p, client).await;
+            self.done(saved.map(|()| format!("Changed the groups of {name}")));
+            self.refresh(client).await;
+            return;
+        }
+        let groups = p.chosen;
+        let into = (self.server.as_ref()).map_or_else(String::new, |s| groups::joining(s, &groups));
+        let req = InviteRequest {
+            groups,
+            ..Default::default()
+        };
+        match client
+            .post::<_, InviteResponse>("/server/invite", Some(&req))
+            .await
+        {
+            Ok(inv) => self.popup = Some(Popup::Invite(inv.code, into)),
+            Err(e) => self.note = Some((format!("{e:#}"), true)),
         }
     }
 
@@ -366,8 +458,14 @@ impl App {
             _ => self.servers(f, body),
         }
         f.render_widget(Paragraph::new(self.footer()), foot);
-        if let Some(p) = &self.popup {
-            popup(f, p);
+        match &mut self.popup {
+            Some(Popup::Groups(p)) => {
+                if let Some(s) = &self.server {
+                    picker(f, p, s);
+                }
+            }
+            Some(p) => popup(f, p),
+            None => {}
         }
     }
 
@@ -431,7 +529,7 @@ impl App {
         let keys = match self.tab {
             0 => "space connect/disconnect · e exit node",
             1 if self.server.as_ref().is_some_and(|s| s.running) => {
-                "i invite · d remove device · s stop server"
+                "i invite · g groups · d remove device · s stop server"
             }
             1 => "s start a server here",
             _ => "enter switch · d remove",
@@ -554,11 +652,15 @@ impl App {
         }
         let named = s.invites.iter().filter(|i| i.name.is_some()).count();
         info.push(Line::from(format!(
-            "{} invites ({named} named; manage named ones with retail server invite --name)   access {}",
+            "{} invites ({named} named; manage named ones with retail server invite --name)   access by groups{}",
             s.invites.len(),
-            if s.acl.is_some() { "limited by rules" } else { "open" }
+            if s.acl.is_some() { ", narrowed by rules" } else { "" }
         )));
-        let lines = info.len() as u16 + 1;
+        if let Some(note) = removal_note(s) {
+            info.push(Line::from(note));
+        }
+        let lines = info.iter().map(|l| wrapped(&l.to_string(), area.width));
+        let lines = lines.sum::<u16>() + 1;
         let [top, list] =
             Layout::vertical([Constraint::Length(lines), Constraint::Min(2)]).areas(area);
         f.render_widget(Paragraph::new(info).wrap(Wrap { trim: true }), top);
@@ -568,11 +670,10 @@ impl App {
             } else {
                 Style::new().fg(Color::DarkGray)
             };
-            let name = if n.dns_name.is_empty() {
-                n.hostname.clone()
-            } else {
-                n.dns_name.clone()
-            };
+            let mut name = groups::device(n).to_string();
+            if s.own == Some(n.id) {
+                name += " (this device)";
+            }
             let tags = n
                 .tags
                 .iter()
@@ -588,6 +689,7 @@ impl App {
                 } else {
                     "offline".into()
                 },
+                groups::names(&s.groups, &n.groups),
                 tags,
             ])
             .style(style)
@@ -600,10 +702,11 @@ impl App {
                 Constraint::Length(9),
                 Constraint::Length(8),
                 Constraint::Fill(2),
+                Constraint::Fill(1),
             ],
         )
         .header(
-            Row::new(["DEVICE", "IP", "OS", "", "TAGS"])
+            Row::new(["DEVICE", "IP", "OS", "", "GROUPS", "TAGS"])
                 .style(Style::new().add_modifier(Modifier::BOLD)),
         )
         .block(
@@ -649,29 +752,108 @@ impl App {
 
 fn popup(f: &mut Frame, p: &Popup) {
     let (title, text) = match p {
-        Popup::Invite(code) => (" One-time invite (24 h) ", format!("{code}\n\nOn the other device: retail up --invite <code>, or paste it in Settings.\nAny key closes this.")),
+        Popup::Invite(code, into) => (" One-time invite (24 h) ", format!("{code}\n\n{into}\nOn the other device: retail up --invite <code>, or paste it in Settings.\nAny key closes this.")),
         Popup::Confirm(q, _) => (" Confirm ", format!("{q}\n\ny: yes   any other key: no")),
         Popup::Help => (
             " Keys ",
-            "tab, ←/→, 1-3   switch tabs\n↑/↓ (j/k)        select\n\nNetwork   space: connect or disconnect   e: use the selected device as exit node (again: stop)\nServer    s: start or stop   i: one-time invite   d: remove the selected device\nServers   enter: switch to the selected server   d: remove it from the list\n\nq or esc  quit"
+            "tab, ←/→, 1-3   switch tabs\n↑/↓ (j/k)        select\n\nNetwork   space: connect or disconnect   e: use the selected device as exit node (again: stop)\nServer    s: start or stop   i: one-time invite   g: the device's groups   d: remove it\nServers   enter: switch to the selected server   d: remove it from the list\n\nq or esc  quit"
                 .to_string(),
         ),
+        Popup::Groups(_) => return,
     };
-    let area = f.area();
-    let w = area.width.saturating_sub(4).min(90);
-    let h = (text.lines().count() as u16 + 4).min(area.height);
-    let r = Rect::new(
-        area.x + (area.width - w) / 2,
-        area.y + (area.height.saturating_sub(h)) / 2,
-        w,
-        h,
-    );
+    let r = centered(f.area(), text.lines().count() as u16 + 4);
     f.render_widget(Clear, r);
     f.render_widget(
         Paragraph::new(text)
             .wrap(Wrap { trim: false })
             .block(Block::new().borders(Borders::ALL).title(title)),
         r,
+    );
+}
+
+/// Lines `text` takes when wrapped between words
+fn wrapped(text: &str, width: u16) -> u16 {
+    let (mut lines, mut at) = (1, 0);
+    for word in text.split_whitespace().map(groups::width) {
+        if at > 0 && at + 1 + word > usize::from(width) {
+            (lines, at) = (lines + 1, word);
+        } else {
+            at += word + usize::from(at > 0);
+        }
+    }
+    lines
+}
+
+fn centered(area: Rect, height: u16) -> Rect {
+    let w = area.width.saturating_sub(4).min(90);
+    let h = height.min(area.height);
+    Rect::new(
+        area.x + (area.width - w) / 2,
+        area.y + (area.height - h) / 2,
+        w,
+        h,
+    )
+}
+
+/// The groups to tick, with what to mind about those ticked right below
+fn picker(f: &mut Frame, p: &mut Pick, s: &ServerStatus) {
+    let (note, color) = match groups::note(&s.groups, &p.chosen) {
+        Some((text, true)) => (text, Color::Yellow),
+        Some((text, false)) => (text, Color::Gray),
+        None if !p.ready() => ("Choose at least one group.", Color::Gray),
+        None if p.chosen.is_empty() => {
+            ("In no group, a device can only answer others.", Color::Gray)
+        }
+        None => ("", Color::Gray),
+    };
+    let title = match &p.device {
+        Some((_, name)) => format!(" Groups of {name} "),
+        None => " One-time invite: groups the device goes in ".into(),
+    };
+    let node = (p.device.as_ref()).and_then(|(id, _)| s.nodes.iter().find(|n| n.id == *id));
+    let way_back = |chosen: &[i64]| groups::way_back(s, node?, chosen, now_unix());
+    // Room for it from the start, so that ticking does not move the list
+    let inner = centered(f.area(), 0).width.saturating_sub(2);
+    let height = 4 + way_back(&[]).map_or(0, |text| wrapped(&text, inner));
+    let r = centered(f.area(), s.groups.len() as u16 + 3 + height);
+    f.render_widget(Clear, r);
+    let block = Block::new().borders(Borders::ALL).title(title);
+    let [list, below, keys] = Layout::vertical([
+        Constraint::Min(1),
+        Constraint::Length(height),
+        Constraint::Length(1),
+    ])
+    .areas(block.inner(r));
+    f.render_widget(block, r);
+    let names = s.groups.iter().map(|g| groups::width(&groups::name(g)));
+    let width = names.max().unwrap_or(0);
+    let rows = s.groups.iter().map(|g| {
+        let (mark, style) = if p.chosen.contains(&g.id) {
+            ("[x]", Style::new().fg(Color::LightBlue))
+        } else {
+            ("[ ]", Style::new())
+        };
+        let name = groups::pad(&groups::name(g), width);
+        Line::styled(format!("{mark} {name}  {}", groups::allows(s, g)), style)
+    });
+    let rows = List::new(rows).highlight_style(Style::new().add_modifier(Modifier::REVERSED));
+    f.render_stateful_widget(rows, list, &mut p.list);
+    let mut text = vec![Line::raw("")];
+    if !note.is_empty() {
+        text.push(Line::styled(note, Style::new().fg(color)));
+    }
+    if let Some(note) = way_back(&p.chosen) {
+        text.push(Line::styled(note, Style::new().fg(Color::Yellow)));
+    }
+    f.render_widget(Paragraph::new(text).wrap(Wrap { trim: true }), below);
+    let enter = match &p.device {
+        Some(_) => "enter save",
+        None => "enter make the invite",
+    };
+    f.render_widget(
+        Paragraph::new(format!("↑/↓ select · space choose · {enter} · esc cancel"))
+            .style(Style::new().fg(Color::DarkGray)),
+        keys,
     );
 }
 
@@ -742,5 +924,96 @@ mod tests {
         render(&mut app, 40, 10);
         app.tab = 1;
         render(&mut app, 20, 5);
+        app.server = Some(server());
+        app.popup = Some(Popup::Groups(Pick::new(None, vec![1])));
+        render(&mut app, 20, 5);
+        render(&mut app, 3, 2);
+    }
+
+    fn server() -> ServerStatus {
+        let node = serde_json::json!({
+            "id": 3, "hostname": "nas", "os": "linux", "ip": "100.64.0.1", "online": true,
+            "exit_node": false, "groups": [1, 2],
+        });
+        ServerStatus {
+            running: true,
+            groups: retail_proto::group::Group::defaults(),
+            nodes: vec![serde_json::from_value(node).unwrap()],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn the_server_tab_tells_devices_apart_and_who_missed_a_removal() {
+        let mut app = sample();
+        app.tab = 1;
+        let mut s = server();
+        s.nodes[0].dns_name = "nas-2.retail.internal".into();
+        s.nodes.push(s.nodes[0].clone());
+        s.nodes[1].id = 4;
+        s.nodes[1].dns_name = "nas.retail.internal".into();
+        s.own = Some(4);
+        app.server = Some(s.clone());
+        let screen = render(&mut app, 80, 20);
+        assert!(screen.contains("nas-2 ") && screen.contains("nas (this device)"));
+        assert!(!screen.contains("last removal"));
+        s.nodes[0].removal_pending = true;
+        app.server = Some(s);
+        let screen = render(&mut app, 80, 20);
+        println!("{screen}");
+        assert!(screen.contains("last removal yet: nas-2."));
+        assert!(screen.contains("device directly."), "all of it");
+        assert!(screen.contains("nas (this device)"), "and the devices");
+    }
+
+    #[test]
+    fn leaving_a_group_tells_of_the_invite_that_adds_to_it() {
+        let mut app = sample();
+        app.tab = 1;
+        let mut s = server();
+        s.nodes[0].invite_id = Some(5);
+        let invite = serde_json::json!({
+            "id": 5, "reusable": true, "used": true, "expires_at": i64::MAX, "created_at": 0,
+            "name": "friends", "groups": [1],
+        });
+        s.invites = vec![serde_json::from_value(invite).unwrap()];
+        app.server = Some(s);
+        let mut screen = |chosen: Vec<i64>| {
+            let pick = Pick::new(Some((3, "nas".into())), chosen);
+            app.popup = Some(Popup::Groups(pick));
+            render(&mut app, 80, 24)
+        };
+        assert!(!screen(vec![1]).contains("friends"));
+        let guests = screen(vec![2]);
+        println!("{guests}");
+        assert!(guests.contains("can't connect to others yet"));
+        assert!(guests.contains("the invite 'friends'"));
+        assert!(guests.contains("server revoke 5`)."), "all of it");
+        assert!(guests.contains("enter save"));
+    }
+
+    #[test]
+    fn choosing_groups_warns_of_full_access() {
+        let mut app = sample();
+        app.tab = 1;
+        app.server = Some(server());
+        assert!(render(&mut app, 100, 20).contains("My devices, Guests"));
+        let mut screen = |chosen: Vec<i64>, device| {
+            app.popup = Some(Popup::Groups(Pick::new(device, chosen)));
+            render(&mut app, 100, 20)
+        };
+        let none = screen(vec![], None);
+        assert!(none.contains("Choose at least one group.") && !none.contains("[x]"));
+        let mine = screen(vec![1], None);
+        println!("{mine}");
+        assert!(mine.contains("[x] My devices  reaches every device"));
+        assert!(mine.contains("'My devices' has full access"));
+        assert!(mine.contains("devices you use yourself."), "all of it");
+        assert!(screen(vec![2], None).contains("can't connect to others yet"));
+        let device = screen(vec![], Some((3, "nas".into())));
+        assert!(device.contains("Groups of nas") && device.contains("only answer others"));
+        app.popup = Some(Popup::Groups(Pick::new(None, vec![1])));
+        let narrow = render(&mut app, 80, 20);
+        assert!(narrow.contains("terminals (SSH); exit nodes"), "{narrow}");
     }
 }

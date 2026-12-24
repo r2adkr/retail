@@ -22,7 +22,7 @@ use retail_client::config::{Config, ThemePref};
 use retail_client::i18n::{self, LangPref, tr, trf};
 use retail_client::send::Step;
 use retail_client::single::{self, Ask};
-use retail_client::{local, server, words};
+use retail_client::{local, terminal, words};
 use retail_proto::Key;
 use retail_proto::api::{
     BackendState, PeerStatus, PrefsRequest, StatusResponse, UpRequest, WakeRequest,
@@ -32,13 +32,15 @@ use words::Tone;
 
 use crate::sends::{Send, Sends, State};
 use crate::server::{Back, Said, Server};
-use crate::settings::{Changed, Look, Settings};
+use crate::settings::{self, Changed, Look, Settings};
 
 /// While the window is the active one, and while it is not
 const POLL: Duration = Duration::from_secs(1);
 const POLL_BEHIND: Duration = Duration::from_secs(5);
 /// How long a message at the bottom stays
 const TOAST: Duration = Duration::from_secs(5);
+/// The same for why something failed, which may take a while to read
+const TOAST_FAILED: Duration = Duration::from_secs(12);
 
 /// The local API; in tests an address where nothing answers, never a daemon
 /// that runs on this device
@@ -232,9 +234,14 @@ impl Main {
 
     /// The theme and language as they were last saved, maybe by the tray app
     fn follow_config(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let config = Config::load();
+        self.follow(Config::load(), window, cx);
+    }
+
+    fn follow(&mut self, config: Config, window: &mut Window, cx: &mut Context<Self>) {
         self.apply_theme(config.theme, window, cx);
         self.apply_language(config.language, window, cx);
+        self.settings
+            .update(cx, |s, cx| s.follow_own_files(config.own_files_from, cx));
     }
 
     /// The same as just chosen in the settings
@@ -325,15 +332,14 @@ impl Main {
             self.turning = None;
         }
         if self.page == Page::Server {
-            let other = status.as_ref().ok().and_then(server::other_network);
+            let used = status.as_ref().ok().cloned();
             self.server.update(cx, |s, cx| {
-                s.other = other;
+                s.used = used;
                 s.refresh(cx);
             });
         }
-        if self.toast.as_ref().is_some_and(|t| t.2.elapsed() > TOAST) {
-            self.toast = None;
-        }
+        self.toast
+            .take_if(|(_, failed, at)| at.elapsed() > if *failed { TOAST_FAILED } else { TOAST });
         self.status = Some(status.map(Box::new));
         cx.notify();
     }
@@ -451,6 +457,14 @@ impl Main {
 
     fn send(&mut self, p: &PeerStatus, paths: Vec<PathBuf>, cx: &mut Context<Self>) {
         let (ip, device) = (p.ip, p.hostname.clone());
+        if !p.takes_files() {
+            let why = if p.wireguard {
+                "{device} uses the WireGuard app, which can't receive files."
+            } else {
+                "The network's groups don't allow sending files to {device}."
+            };
+            return self.toast(trf(why, &[("device", &device)]), false, cx);
+        }
         Sends::global(cx).update(cx, |s, cx| s.start(ip, device, paths, cx));
     }
 
@@ -544,6 +558,25 @@ impl Main {
                         )
                     }),
             )
+            // Also in a notice of the tray app, which may have been missed
+            .when(
+                status.is_some_and(|s| settings::asks_for_terminal(s)),
+                |d| {
+                    d.child(
+                        Button::new("asking")
+                            .debug_selector(|| "asking".into())
+                            .outline()
+                            .icon(IconName::SquareTerminal)
+                            .label(tr("Terminal request (SSH)"))
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                if this.page != Page::Settings {
+                                    this.open(Page::Settings, window, cx);
+                                }
+                                this.settings.update(cx, |s, cx| s.show_terminals(cx));
+                            })),
+                    )
+                },
+            )
             .child(
                 Switch::new("on")
                     .checked(self.turning.unwrap_or(running))
@@ -623,6 +656,9 @@ impl Main {
                     .child(
                         side_button("settings", IconName::Settings, tr("Settings"), c)
                             .debug_selector(|| "settings".into())
+                            .when(settings::asks_for_terminal(s), |d| {
+                                d.child(div().flex_1()).child(dot(c.accent))
+                            })
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.open(Page::Settings, window, cx);
                             })),
@@ -641,7 +677,7 @@ impl Main {
         let key = p.node_key;
         let chosen = self.selected == Some(key);
         let ping = p.rtt_ms.map(|ms| format!("{ms} ms"));
-        let peer = p.clone();
+        let (peer, takes_files) = (p.clone(), p.takes_files());
         div()
             .id(SharedString::from(format!("device-{}", p.ip)))
             .debug_selector(|| format!("device-{}", p.ip))
@@ -656,7 +692,9 @@ impl Main {
             .cursor_pointer()
             .when(chosen, |d| d.bg(c.accent.opacity(0.14)))
             .when(!chosen, |d| d.hover(|d| d.bg(c.hover)))
-            .drag_over::<ExternalPaths>(move |d, _, _, _| d.bg(c.accent.opacity(0.3)))
+            .when(takes_files, |d| {
+                d.drag_over::<ExternalPaths>(move |d, _, _, _| d.bg(c.accent.opacity(0.3)))
+            })
             .child(dot(c.tone(tone)))
             .child(
                 div()
@@ -712,7 +750,7 @@ impl Main {
 
         let (send_to, exit, wake) = (p.clone(), p.clone(), p.hostname.clone());
         let mut actions = div().flex().flex_wrap().gap_2();
-        if !p.wireguard {
+        if p.takes_files() {
             actions = actions.child(
                 Button::new("send")
                     .primary()
@@ -720,6 +758,21 @@ impl Main {
                     .label(tr("Send a file or folder…"))
                     .disabled(!running || !p.online)
                     .on_click(cx.listener(move |this, _, _, cx| this.choose(&send_to, cx))),
+            );
+        }
+        if p.takes_ssh {
+            let device = p.node_key;
+            actions = actions.child(
+                Button::new("terminal")
+                    .debug_selector(|| "terminal".into())
+                    .icon(IconName::SquareTerminal)
+                    .label(tr("Open terminal"))
+                    .disabled(!running || !p.online)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if let Err(e) = terminal::open(&device) {
+                            this.toast(e, true, cx);
+                        }
+                    })),
             );
         }
         if used || (p.exit_node && p.online) {
@@ -812,15 +865,19 @@ impl Main {
                             .child(div().min_w_0().truncate().child(line)),
                     ),
             )
-            .child(div().child(actions).when(running && p.online, |d| {
-                d.child(
-                    div()
-                        .mt_2()
-                        .text_sm()
-                        .text_color(c.dim)
-                        .child(tr("Or drop files and folders anywhere here.")),
-                )
-            }))
+            .child(
+                div()
+                    .child(actions)
+                    .when(running && p.online && p.takes_files(), |d| {
+                        d.child(
+                            div()
+                                .mt_2()
+                                .text_sm()
+                                .text_color(c.dim)
+                                .child(tr("Or drop files and folders anywhere here.")),
+                        )
+                    }),
+            )
             .child(card(c).children(rows))
             .children(recent.map(|q| latency(p, q, c)))
             .into_any_element()
@@ -1004,7 +1061,7 @@ impl Main {
                 cx,
             ),
         };
-        let target = peer.filter(|p| p.online && running);
+        let target = peer.filter(|p| p.online && running && p.takes_files());
         div()
             .flex()
             .flex_1()
@@ -1232,6 +1289,12 @@ fn transfer(s: &Send, c: Colors) -> impl IntoElement + use<> {
             None,
             c.text,
         ),
+        State::Running(Step::Reconnecting, _) => (
+            trf("Connection lost. Trying to go on sending {name}…", &args),
+            None,
+            None,
+            c.text,
+        ),
         State::Running(Step::Sending { done, total }, since) => {
             let part = *done as f32 / (*total).max(1) as f32;
             let size = format!("{} / {}", words::bytes(*done), words::bytes(*total));
@@ -1307,7 +1370,9 @@ fn start_tray(what: Ask) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::{FileDropEvent, TestAppContext, VisualTestContext};
+    use gpui::{
+        FileDropEvent, KeyDownEvent, KeyUpEvent, Keystroke, TestAppContext, VisualTestContext,
+    };
     use gpui_component::Root;
 
     fn peer(name: &str) -> PeerStatus {
@@ -1392,40 +1457,67 @@ mod tests {
         assert!(cx.debug_bounds("device-127.0.0.7").is_none());
     }
 
+    /// Drops a file on what is drawn as `on`
+    fn drop_file(cx: &mut VisualTestContext, on: &'static str) {
+        let position = cx.debug_bounds(on).unwrap().center();
+        let paths = ExternalPaths([PathBuf::from("/no/such/file")].into_iter().collect());
+        cx.simulate_event(FileDropEvent::Entered { position, paths });
+        cx.simulate_event(FileDropEvent::Pending { position });
+        cx.simulate_event(FileDropEvent::Submit { position });
+        cx.run_until_parked();
+    }
+
+    /// The devices files were sent to
+    fn sent(cx: &mut VisualTestContext) -> Vec<String> {
+        cx.update(|_, cx| {
+            let sends = Sends::global(cx);
+            let sends = sends.read(cx);
+            sends.list.iter().map(|s| s.device.clone()).collect()
+        })
+    }
+
     #[gpui::test]
     fn dropped_files_go_to_the_device_under_them(cx: &mut TestAppContext) {
         let (_, cx) = window(cx);
-        let row = cx.debug_bounds("device-127.0.0.8").unwrap().center();
-        let pane = cx.debug_bounds("pane").unwrap().center();
-        for position in [pane, row] {
-            let paths = ExternalPaths([PathBuf::from("/no/such/file")].into_iter().collect());
-            cx.simulate_event(FileDropEvent::Entered { position, paths });
-            cx.simulate_event(FileDropEvent::Pending { position });
-            cx.simulate_event(FileDropEvent::Submit { position });
-            cx.run_until_parked();
+        drop_file(cx, "pane");
+        drop_file(cx, "device-127.0.0.8");
+        assert_eq!(sent(cx), ["windows", "거실-Mac"]);
+    }
+
+    #[gpui::test]
+    fn a_device_that_takes_no_files_is_sent_none(cx: &mut TestAppContext) {
+        let (main, cx) = window(cx);
+        let mut status = devices();
+        status.peers[0].refuses_files = true;
+        status.peers[1].wireguard = true;
+        main.update(cx, |m, cx| m.on_status(Ok(status), cx));
+        cx.run_until_parked();
+        asked(&main, cx);
+        drop_file(cx, "pane");
+        assert!(!asked(&main, cx), "nothing to drop on");
+        // On a row the reason is said, and neither device is asked
+        for row in ["device-127.0.0.7", "device-127.0.0.8"] {
+            drop_file(cx, row);
+            assert!(asked(&main, cx), "{row}");
         }
-        let sent = cx.update(|_, cx| {
-            let sends = Sends::global(cx);
-            let sends = sends.read(cx);
-            sends
-                .list
-                .iter()
-                .map(|s| s.device.clone())
-                .collect::<Vec<_>>()
-        });
-        assert_eq!(sent, ["windows", "거실-Mac"]);
+        assert!(sent(cx).is_empty());
     }
 
     fn hosted() -> retail_proto::api::ServerStatus {
         serde_json::from_value(serde_json::json!({
             "running": true, "port": 443, "public": "203.0.113.5:443", "lan": [],
             "port_mapping": null, "warning": null, "domain": null, "last_error": null,
+            "groups": [{"id": 1, "reach": {"all": true}, "files": true, "exit_node": true},
+                       {"id": 2, "files": true},
+                       {"id": 10, "name": "게임", "reach": {"nodes": [3]}},
+                       {"id": 11, "name": "회사"}],
             "nodes": [{"id": 3, "hostname": "맥북", "os": "macos", "ip": "100.64.0.3",
-                       "online": true, "exit_node": false, "last_seen": null},
+                       "online": true, "exit_node": false, "last_seen": null, "groups": [1]},
                       {"id": 4, "hostname": "아이폰", "os": "wireguard", "ip": "100.64.0.4",
-                       "online": true, "exit_node": false, "last_seen": null, "wireguard": true}],
+                       "online": true, "exit_node": false, "last_seen": null, "wireguard": true,
+                       "groups": [10]}],
             "invites": [{"id": 5, "reusable": true, "used": false, "expires_at": i64::MAX,
-                         "created_at": 0, "name": "가족"}]
+                         "created_at": 0, "name": "가족", "groups": [10]}]
         }))
         .unwrap()
     }
@@ -1448,10 +1540,10 @@ mod tests {
         let server = main.read_with(cx, |m, _| m.server.clone());
         server.update(cx, |s, cx| s.answer(hosted(), cx));
         cx.run_until_parked();
-        assert!(cx.debug_bounds("remove-3").is_some());
+        assert!(cx.debug_bounds("node-3").is_some());
         click(cx, "Invites");
         assert!(cx.debug_bounds("invite-5").is_some());
-        assert!(cx.debug_bounds("remove-3").is_none());
+        assert!(cx.debug_bounds("node-3").is_none());
         click(cx, "new-invite");
         cx.simulate_input("친구");
         cx.run_until_parked();
@@ -1479,6 +1571,44 @@ mod tests {
     }
 
     #[gpui::test]
+    fn an_invite_is_cleared_of_the_devices_still_ticked(cx: &mut TestAppContext) {
+        let (main, cx) = window(cx);
+        main.update_in(cx, |m, window, cx| m.open(Page::Server, window, cx));
+        let server = main.read_with(cx, |m, _| m.server.clone());
+        cx.run_until_parked();
+        main.update(cx, |m, cx| m.on_status(Ok(devices()), cx));
+        cx.run_until_parked();
+        let mut status = hosted();
+        for n in &mut status.nodes {
+            n.invite_id = Some(5);
+        }
+        status.own = Some(3);
+        server.update(cx, |s, cx| {
+            s.answer(status, cx);
+            s.show_clearing(5, cx);
+        });
+        cx.run_until_parked();
+        let click = |cx: &mut VisualTestContext, what: &'static str| {
+            let at = cx.debug_bounds(what).unwrap_or_else(|| panic!("no {what}"));
+            cx.simulate_click(at.center(), Default::default());
+            cx.run_until_parked();
+        };
+        let kept = |cx: &VisualTestContext| server.read_with(cx, |s, _| s.kept());
+        // This device cannot be ticked
+        click(cx, "clear-3");
+        assert_eq!(kept(cx), Some(vec![]));
+        click(cx, "clear-4");
+        assert_eq!(kept(cx), Some(vec![4]));
+        // Nothing is left to remove, so the button does nothing
+        click(cx, "clear");
+        assert_eq!(kept(cx), Some(vec![4]));
+        click(cx, "clear-4");
+        assert_eq!(kept(cx), Some(vec![]));
+        click(cx, "clear");
+        assert_eq!(kept(cx), None);
+    }
+
+    #[gpui::test]
     fn a_phone_is_named_then_its_settings_shown_once(cx: &mut TestAppContext) {
         let (main, cx) = window(cx);
         main.update_in(cx, |m, window, cx| m.open(Page::Server, window, cx));
@@ -1494,10 +1624,12 @@ mod tests {
             cx.run_until_parked();
         };
         let parts = |cx: &VisualTestContext| server.read_with(cx, |s, _| s.open_parts());
-        // Only a phone gets new settings here, and that takes two clicks
-        assert!(cx.debug_bounds("phone-3").is_none());
-        click(cx, "phone-4");
+        // A phone gets new settings from its menu, and that takes two clicks
+        click(cx, "node-4");
+        cx.simulate_keystrokes("down down enter");
+        cx.run_until_parked();
         assert_eq!(parts(cx), (false, false, true));
+        assert!(cx.debug_bounds("again-4").is_some());
         click(cx, "new-phone");
         cx.simulate_input("새 아이폰");
         cx.run_until_parked();
@@ -1576,6 +1708,42 @@ mod tests {
             }
             assert!(cx.debug_bounds(shows).is_some(), "{part}");
         }
+        // The user's own files switch, which a guest's device has no use for
+        click(cx, "set-Device");
+        assert!(!page.read_with(cx, |s, _| s.takes_own_files()));
+        click(cx, "own-files");
+        assert!(page.read_with(cx, |s, _| s.takes_own_files()));
+        let mut other = joined.clone();
+        other.server = Some("https://someone.example".into());
+        answer(cx, &other);
+        assert!(
+            !page.read_with(cx, |s, _| s.takes_own_files()),
+            "each network has its own choice"
+        );
+        answer(cx, &joined);
+        // Turned off in the tray app meanwhile. The language stays: it is that
+        // of the whole program, other tests with their windows included.
+        cx.update(|window, cx| {
+            main.update(cx, |m, cx| {
+                let config = Config {
+                    language: m.lang,
+                    ..Default::default()
+                };
+                m.follow(config, window, cx)
+            });
+        });
+        assert!(!page.read_with(cx, |s, _| s.takes_own_files()));
+        let mut guest = joined.clone();
+        guest.self_node = Some(
+            serde_json::from_value(serde_json::json!({
+                "hostname": "guest", "ip": "100.64.0.9", "node_key": Key([9; 32]),
+                "endpoints": [], "own": false
+            }))
+            .unwrap(),
+        );
+        answer(cx, &guest);
+        assert!(cx.debug_bounds("offer-exit").is_some());
+        assert!(cx.debug_bounds("own-files").is_none());
         click(cx, "set-Usage");
 
         // In no network: the form, and nothing about this device's offers
@@ -1586,6 +1754,159 @@ mod tests {
         click(cx, "set-Connection");
         assert!(cx.debug_bounds("join-form").is_some());
         assert!(cx.debug_bounds("set-Device").is_none());
+    }
+
+    #[gpui::test]
+    fn terminals_are_on_a_page_of_their_own(cx: &mut TestAppContext) {
+        let (main, cx) = window(cx);
+        let page = |cx: &mut VisualTestContext, ssh: serde_json::Value| {
+            let mut s = devices();
+            s.ssh = serde_json::from_value(ssh).unwrap();
+            main.update(cx, |m, cx| m.on_status(Ok(s), cx));
+            cx.run_until_parked();
+        };
+        let has = |cx: &mut VisualTestContext, what| cx.debug_bounds(what).is_some();
+        page(cx, serde_json::json!({"on": false}));
+        assert!(!has(cx, "terminal"), "no device lets this one ask");
+        let mut s = devices();
+        s.peers[0].takes_ssh = true;
+        main.update(cx, |m, cx| m.on_status(Ok(s), cx));
+        cx.run_until_parked();
+        assert!(has(cx, "terminal"));
+
+        click(cx, "settings");
+        page(cx, serde_json::json!({"on": false}));
+        click(cx, "set-Ssh");
+        page(cx, serde_json::json!({"on": false}));
+        assert!(has(cx, "ssh-on") && !has(cx, "ssh-own"));
+        let key = Key([7; 32]);
+        let status = |account: Option<u32>, request: u64| {
+            serde_json::json!({
+                "on": true, "account": "me", "account_id": account,
+                "devices": [{"node_key": key, "name": "laptop", "state": "allowed", "last_used": 1_797_000_000}],
+                "requests": [{"id": request, "node_key": key, "name": "phone"}],
+                "sessions": [{"id": 9, "node_key": key, "name": "laptop", "secs": 70}]
+            })
+        };
+        let me = local::user_id();
+        page(cx, status(me, 5));
+        for what in [
+            "ssh-own",
+            "ssh-answer-true",
+            "ssh-answer-false",
+            "ssh-block",
+            "ssh-end",
+            "ssh-end-block",
+            "ssh-device-laptop",
+        ] {
+            assert!(has(cx, what), "{what}");
+        }
+
+        // The answers do nothing at first, nor when the list has just moved
+        let settings = main.read_with(cx, |m, _| m.settings.clone());
+        let allowing = |cx: &mut VisualTestContext| settings.read_with(cx, |s, _| s.ssh_parts().0);
+        let still = |cx: &mut VisualTestContext| {
+            settings.update(cx, |s, cx| s.stood_still(cx));
+            cx.run_until_parked();
+        };
+        let press = |cx: &mut VisualTestContext| {
+            let at = cx.debug_bounds("ssh-answer-true").unwrap().center();
+            let failed = |s: &Settings| s.ssh_parts().1.is_some();
+            assert!(!settings.read_with(cx, |s, _| failed(s)));
+            cx.simulate_click(at, Default::default());
+            cx.run_until_parked();
+            allowing(cx) || settings.read_with(cx, |s, _| failed(s))
+        };
+        assert!(!press(cx));
+        still(cx);
+        let mut other = status(me, 6);
+        other["requests"][0]["node_key"] = serde_json::json!(Key([8; 32]));
+        page(cx, other);
+        assert!(!press(cx), "another request has come in its place");
+        page(cx, status(me, 6));
+        still(cx);
+        // The same device asks again, and a script opens more terminals
+        let mut more = status(me, 7);
+        let another = serde_json::json!({"id": 10, "node_key": key, "name": "laptop", "secs": 1});
+        let sessions = more["sessions"].as_array_mut().unwrap();
+        sessions.push(another);
+        page(cx, more.clone());
+        let waits = |cx: &mut VisualTestContext| settings.read_with(cx, |s, _| s.waits());
+        // Only the new one, and the devices below it
+        assert_eq!(waits(cx), (false, vec![false, true], true));
+        still(cx);
+        // The first one closes: the second takes its place, and a page that is
+        // scrolled to its end moves as a whole
+        more["sessions"].as_array_mut().unwrap().remove(0);
+        page(cx, more.clone());
+        assert_eq!(waits(cx), (true, vec![true], true));
+        still(cx);
+        // A command after another: nothing else moves
+        more["sessions"][0]["id"] = 11.into();
+        page(cx, more.clone());
+        assert_eq!(waits(cx), (false, vec![true], false));
+        // Another device in the first row
+        let first =
+            serde_json::json!({"node_key": Key([8; 32]), "name": "lost", "state": "blocked"});
+        more["devices"].as_array_mut().unwrap().insert(0, first);
+        still(cx);
+        page(cx, more.clone());
+        assert_eq!(waits(cx), (false, vec![false], true));
+        let menu = cx.debug_bounds("ssh-device-lost").unwrap().center();
+        cx.simulate_click(menu, Default::default());
+        cx.run_until_parked();
+        cx.simulate_keystrokes("down enter");
+        cx.run_until_parked();
+        let asked = |s: &Settings| s.ssh_parts().0 || s.ssh_parts().1.is_some();
+        assert!(!settings.read_with(cx, |s, _| asked(s)), "no menu yet");
+        still(cx);
+        cx.simulate_click(menu, Default::default());
+        cx.run_until_parked();
+        // An open menu stays while terminals come and go
+        more["sessions"].as_array_mut().unwrap().remove(0);
+        page(cx, more);
+        cx.simulate_keystrokes("down enter");
+        cx.run_until_parked();
+        assert!(settings.read_with(cx, |s, _| asked(s)));
+        click(cx, "set-Ssh");
+        page(cx, status(me, 7));
+        still(cx);
+        assert!(press(cx));
+        click(cx, "set-Ssh");
+        page(cx, status(me, 7));
+        still(cx);
+        // A request is gone: "Always allow" may be where its button was
+        let mut quiet = status(me, 7);
+        quiet["requests"] = serde_json::json!([]);
+        page(cx, quiet);
+        click(cx, "ssh-own");
+        assert!(!settings.read_with(cx, |s, _| asked(s)));
+        still(cx);
+        click(cx, "ssh-own");
+        assert!(settings.read_with(cx, |s, _| asked(s)));
+        click(cx, "set-Ssh");
+
+        // From everywhere there is a way to a request, but only for the
+        // account that can allow it
+        click(cx, "set-back");
+        page(cx, status(me, 7));
+        assert!(has(cx, "asking"));
+        click(cx, "asking");
+        page(cx, status(me, 7));
+        assert!(has(cx, "ssh-answer-true"));
+        page(cx, status(Some(4_000_000_000), 7));
+        assert!(!has(cx, "asking") && !has(cx, "ssh-answer-true"));
+        assert!(has(cx, "ssh-answer-false") && has(cx, "ssh-block"));
+        let mut off = status(me, 7);
+        off["on"] = false.into();
+        page(cx, off);
+        assert!(!has(cx, "ssh-answer-true") && has(cx, "ssh-answer-false"));
+        // Windows opens none, so it has no such page
+        page(
+            cx,
+            serde_json::json!({"on": false, "unavailable": "system"}),
+        );
+        assert!(!has(cx, "set-Ssh") && !has(cx, "ssh-on"));
     }
 
     #[gpui::test]
@@ -1603,14 +1924,222 @@ mod tests {
                 .map(|t| t.0.to_string())
         };
         toast(cx);
+        let menu = cx.debug_bounds("node-3").unwrap().center();
+        cx.simulate_click(menu, Default::default());
+        cx.run_until_parked();
+        cx.simulate_keystrokes("down down enter");
+        cx.run_until_parked();
         for (armed, asked) in [(true, false), (false, true)] {
-            let button = cx.debug_bounds("remove-3").unwrap().center();
-            cx.simulate_click(button, Default::default());
-            cx.run_until_parked();
+            if asked {
+                let button = cx.debug_bounds("again-3").unwrap().center();
+                cx.simulate_click(button, Default::default());
+                cx.run_until_parked();
+            }
             let waits = server.read_with(cx, |s, _| s.open_parts().2);
             assert_eq!(waits, armed);
             // No daemon answers here, which is said once it was asked
             assert_eq!(toast(cx).is_some(), asked);
         }
+    }
+
+    /// The page of the network hosted here, with `status` on it
+    fn hosting(
+        status: retail_proto::api::ServerStatus,
+        cx: &mut TestAppContext,
+    ) -> (Entity<Main>, Entity<Server>, &mut VisualTestContext) {
+        let (main, cx) = window(cx);
+        main.update_in(cx, |m, window, cx| m.open(Page::Server, window, cx));
+        let server = main.read_with(cx, |m, _| m.server.clone());
+        cx.run_until_parked();
+        main.update(cx, |m, cx| m.on_status(Ok(devices()), cx));
+        cx.run_until_parked();
+        server.update(cx, |s, cx| s.answer(status, cx));
+        cx.run_until_parked();
+        (main, server, cx)
+    }
+
+    fn click(cx: &mut VisualTestContext, what: &'static str) {
+        let at = cx.debug_bounds(what).unwrap_or_else(|| panic!("no {what}"));
+        cx.simulate_click(at.center(), Default::default());
+        cx.run_until_parked();
+    }
+
+    /// Whether the daemon was asked for something since the last call: none
+    /// answers here, which is said
+    fn asked(main: &Entity<Main>, cx: &mut VisualTestContext) -> bool {
+        main.update(cx, |m, _| m.toast.take()).is_some()
+    }
+
+    #[gpui::test]
+    fn nothing_lets_devices_in_before_a_group_is_chosen(cx: &mut TestAppContext) {
+        let (main, server, cx) = hosting(hosted(), cx);
+        for (form, create) in [("new-invite", "create"), ("new-phone", "add-phone")] {
+            click(cx, form);
+            cx.simulate_input("friend");
+            cx.run_until_parked();
+            asked(&main, cx);
+            // Neither the button nor Enter does anything yet
+            cx.simulate_keystrokes("enter");
+            click(cx, create);
+            assert!(!asked(&main, cx), "{form}");
+            assert!(server.read_with(cx, |s, _| s.ticked()).is_empty());
+            click(cx, "choose-2");
+            click(cx, "choose-10");
+            assert_eq!(server.read_with(cx, |s, _| s.ticked()), [2, 10]);
+            // One that is deleted meanwhile is not chosen any more
+            let mut status = hosted();
+            status.groups.retain(|g| g.id != 10);
+            server.update(cx, |s, cx| s.answer(status, cx));
+            assert_eq!(server.read_with(cx, |s, _| s.ticked()), [2]);
+            click(cx, create);
+            assert!(asked(&main, cx), "{form}");
+            // Asking failed, and the page with it: back to what it was
+            server.update(cx, |s, cx| s.answer(hosted(), cx));
+            cx.run_until_parked();
+            // Enter does the same after a click on a group
+            click(cx, form);
+            cx.simulate_input("friend");
+            click(cx, "choose-2");
+            let enter = Keystroke::parse("enter").unwrap();
+            cx.simulate_event(KeyDownEvent {
+                keystroke: enter.clone(),
+                is_held: false,
+                prefer_character_input: false,
+            });
+            cx.simulate_event(KeyUpEvent { keystroke: enter });
+            cx.run_until_parked();
+            assert!(asked(&main, cx), "{form}");
+            server.update(cx, |s, cx| s.answer(hosted(), cx));
+            cx.run_until_parked();
+        }
+    }
+
+    #[gpui::test]
+    fn groups_change_from_the_menus(cx: &mut TestAppContext) {
+        let (main, server, cx) = hosting(hosted(), cx);
+        let ticked = |cx: &VisualTestContext| server.read_with(cx, |s, _| s.ticked());
+        let menu = |cx: &mut VisualTestContext, row: &'static str| {
+            click(cx, row);
+            cx.simulate_keystrokes("down enter");
+            cx.run_until_parked();
+        };
+        // A device may end up in none
+        menu(cx, "node-3");
+        assert_eq!(ticked(cx), [1]);
+        click(cx, "choose-1");
+        assert!(ticked(cx).is_empty());
+        asked(&main, cx);
+        click(cx, "regroup");
+        assert!(asked(&main, cx));
+        server.update(cx, |s, cx| s.answer(hosted(), cx));
+        cx.run_until_parked();
+        // An invite may not
+        click(cx, "Invites");
+        menu(cx, "invite-5");
+        assert_eq!(ticked(cx), [10]);
+        click(cx, "choose-10");
+        click(cx, "regroup");
+        assert!(!asked(&main, cx));
+        click(cx, "choose-1");
+        click(cx, "regroup");
+        assert!(asked(&main, cx));
+    }
+
+    #[gpui::test]
+    fn a_form_closes_when_what_it_is_for_is_gone(cx: &mut TestAppContext) {
+        let (main, server, cx) = hosting(hosted(), cx);
+        let menu = |cx: &mut VisualTestContext, part: &'static str, row: &'static str| {
+            click(cx, part);
+            click(cx, row);
+            cx.simulate_keystrokes("down enter");
+            cx.run_until_parked();
+            assert!(server.read_with(cx, |s, _| s.open_parts().1), "{row}");
+        };
+        let mut gone = hosted();
+        gone.nodes.retain(|n| n.id != 3);
+        gone.invites.clear();
+        gone.groups.retain(|g| g.id != 11);
+        for (part, row) in [
+            ("Devices", "node-3"),
+            ("Invites", "invite-5"),
+            ("Groups", "group-11"),
+        ] {
+            menu(cx, part, row);
+            asked(&main, cx);
+            server.update(cx, |s, cx| s.answer(gone.clone(), cx));
+            cx.run_until_parked();
+            assert!(!server.read_with(cx, |s, _| s.open_parts().1), "{row}");
+            assert!(asked(&main, cx), "{row}: said");
+            server.update(cx, |s, cx| s.answer(hosted(), cx));
+            cx.run_until_parked();
+        }
+        // A code, which may be shown only once, is never under a form
+        menu(cx, "Devices", "node-3");
+        server.update(cx, |s, cx| s.show_code("retail1.test", cx));
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("code").is_some());
+    }
+
+    #[gpui::test]
+    fn what_to_mind_about_groups_follows_the_ticks(cx: &mut TestAppContext) {
+        let mut status = hosted();
+        status.nodes[0].approved_routes = vec!["192.168.1.0/24".parse().unwrap()];
+        status.nodes[1].invite_id = Some(5);
+        let (_, _, cx) = hosting(status, cx);
+        // The invite it joined with adds devices to the group it leaves
+        click(cx, "node-4");
+        cx.simulate_keystrokes("down enter");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("way-back").is_none());
+        click(cx, "choose-10");
+        assert!(cx.debug_bounds("way-back").is_some());
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+        // A group that reaches a router reaches the network behind it
+        click(cx, "Groups");
+        click(cx, "group-10");
+        cx.simulate_keystrokes("down enter");
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("networks").is_some());
+        click(cx, "reach-node-3");
+        assert!(cx.debug_bounds("networks").is_none());
+    }
+
+    #[gpui::test]
+    fn groups_are_made_edited_and_deleted(cx: &mut TestAppContext) {
+        let (main, server, cx) = hosting(hosted(), cx);
+        click(cx, "Groups");
+        // The administrator's own cannot be changed
+        assert!(cx.debug_bounds("group-1").is_none());
+        click(cx, "new-group");
+        asked(&main, cx);
+        cx.simulate_keystrokes("enter");
+        click(cx, "save-group");
+        assert!(!asked(&main, cx));
+        click(cx, "reach-group-10");
+        click(cx, "reach-node-4");
+        click(cx, "may-files");
+        click(cx, "may-ssh");
+        let g = server.read_with(cx, |s, _| s.edited_group()).unwrap();
+        assert_eq!((g.reach.groups, g.reach.nodes), (vec![10], vec![4]));
+        assert!(g.files && g.ssh && !g.exit_node);
+        // The list has no use once every device is reached
+        click(cx, "reach-all");
+        assert!(cx.debug_bounds("reach-node-4").is_none());
+        cx.simulate_keystrokes("escape");
+        cx.run_until_parked();
+
+        // An invite adds devices to this one only, which is said
+        click(cx, "group-10");
+        cx.simulate_keystrokes("down down enter");
+        cx.run_until_parked();
+        assert!(asked(&main, cx));
+        assert!(cx.debug_bounds("again-10").is_none());
+        click(cx, "group-11");
+        cx.simulate_keystrokes("down down enter");
+        cx.run_until_parked();
+        assert!(!asked(&main, cx));
+        click(cx, "again-11");
+        assert!(asked(&main, cx));
     }
 }

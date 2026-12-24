@@ -144,7 +144,9 @@ set -e
 case "$1" in
 remove|purge)
     if [ -x /usr/local/bin/retail-tray ]; then
-        /usr/local/bin/retail-tray --uninstall --yes || true
+        # 4: not from a terminal that goes through retail, which would close
+        # halfway. The package then stays, too.
+        /usr/local/bin/retail-tray --uninstall --yes || [ $? -ne 4 ]
     fi
     ;;
 esac

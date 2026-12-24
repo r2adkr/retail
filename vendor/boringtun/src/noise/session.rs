@@ -252,12 +252,12 @@ impl Session {
         dst: &'a mut [u8],
     ) -> Result<&'a mut [u8], WireGuardError> {
         let ct_len = packet.encrypted_encapsulated_packet.len();
-        if dst.len() < ct_len {
-            // This is a very incorrect use of the library, therefore panic and not error
-            panic!("The destination buffer is too small");
-        }
         if packet.receiver_idx != self.receiving_index {
             return Err(WireGuardError::WrongIndex);
+        }
+        // RETAIL: anyone can send such a packet, so an error and no panic
+        if dst.len() < ct_len {
+            return Err(WireGuardError::DestinationBufferTooSmall);
         }
         // Don't reuse counters, in case this is a replay attack we want to quickly check the counter without running expensive decryption
         self.receiving_counter_quick_check(packet.counter)?;

@@ -353,3 +353,34 @@ fn blend_coverage(pix: &mut Pixmap, g: &Glyph, x: i32, y: i32, color: Color) {
         }
     }
 }
+
+/// `text` in lines no wider than `w`
+pub fn wrap(fonts: &Fonts, text: &str, px: f32, w: f32) -> Vec<String> {
+    let fits = |s: &str| fonts.measure(s, px, Weight::Regular) <= w;
+    let mut lines = Vec::new();
+    let mut cur = String::new();
+    for ch in text.chars() {
+        cur.push(ch);
+        if fits(&cur) {
+            continue;
+        }
+        let cut = cur.rfind(' ').filter(|&i| i > 0);
+        let rest = match cut {
+            Some(i) => {
+                let rest = cur[i + 1..].to_string();
+                cur.truncate(i);
+                rest
+            }
+            None => {
+                cur.pop();
+                ch.to_string()
+            }
+        };
+        lines.push(std::mem::take(&mut cur));
+        cur = rest;
+    }
+    if !cur.is_empty() {
+        lines.push(cur);
+    }
+    lines
+}

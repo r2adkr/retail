@@ -2,17 +2,20 @@
 //! instead of the system's notifications: about files (an offer to accept
 //! or decline, a transfer under way, and how it ended; `files.rs` posts
 //! them through the event loop) and about a device's path dropping to the
-//! relay and coming back (`pathwatch.rs`). One window per notice, stacked.
+//! relay and coming back (`pathwatch.rs`), and about terminals other devices
+//! open here (`ssh.rs`). One window per notice, stacked.
 
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use tiny_skia::{Color, Pixmap, Rect};
 
-use crate::draw::{Canvas, Theme, contains, shade};
+use crate::draw::{Canvas, Theme, contains, shade, with_alpha};
 use crate::i18n::{tr, trf};
+use crate::ssh::Answer;
 use crate::text::{Fonts, Weight};
-use retail_client::words::bytes;
+use retail_client::words::{bytes, file_name};
+use retail_proto::Key;
 
 pub const WIDTH: f32 = 360.0;
 const PAD: f32 = 16.0;
@@ -21,10 +24,13 @@ const TEXT_X: f32 = PAD + LOGO + 12.0;
 const TEXT_PX: f32 = 13.0;
 const LINE_H: f32 = 18.0;
 const BUTTON_H: f32 = 32.0;
-/// How long a finished transfer's notice stays
+/// How long the notice of a transfer that worked stays
 const DONE_FOR: Duration = Duration::from_secs(8);
 /// How long a path notice stays
 const PATH_FOR: Duration = Duration::from_secs(12);
+/// How long its buttons do nothing after it came up, moved or changed: a
+/// click under way then was meant for something else
+const SETTLE: Duration = Duration::from_millis(700);
 
 #[derive(Clone, Debug)]
 pub enum Body {
@@ -34,6 +40,8 @@ pub enum Body {
         from: String,
         name: String,
         size: u64,
+        /// It is not one of the administrator's own devices, as this one is
+        guest: bool,
     },
     /// Waiting for an answer, or sending/receiving (`total` once known)
     Busy {
@@ -55,12 +63,32 @@ pub enum Body {
     },
     /// What the user can do about something; stays until it is over
     Advice { title: String, text: String },
+    /// Another device wants to open a terminal here
+    Request {
+        id: u64,
+        device: Key,
+        name: String,
+        /// The name is one that was allowed or blocked, the device is not
+        renamed: bool,
+        /// Not one of the user's own devices
+        guest: bool,
+    },
+    /// Another device opened one
+    Terminal {
+        name: String,
+        /// Those it tells of that are still open
+        ids: Vec<u64>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
-    Accept(u64, String),
+    /// The offer, its file's name, and whether a guest's device sends it
+    Accept(u64, String, bool),
     Decline(u64),
+    Answer(u64, Key, Answer),
+    /// Those the notice told of
+    EndTerminals(Vec<u64>),
     Show(PathBuf),
     Close,
 }
@@ -78,6 +106,9 @@ pub struct Notice {
     /// Bytes per second, smoothed
     pub rate: f64,
     regions: Vec<(Rect, Action)>,
+    /// Where it is, and when its buttons begin to work
+    place: Option<(f64, f64, f64)>,
+    settled: Instant,
 }
 
 impl Notice {
@@ -92,12 +123,39 @@ impl Notice {
             recent: None,
             rate: 0.0,
             regions: Vec::new(),
+            place: None,
+            settled: Instant::now(),
         };
         n.set(body);
+        n.settle();
         n
     }
 
-    pub fn set(&mut self, body: Body) {
+    fn settle(&mut self) {
+        if self.has_buttons() {
+            self.settled = Instant::now() + SETTLE;
+        }
+    }
+
+    /// What its buttons are about
+    fn about(&self) -> (String, String, Option<Key>, Option<u64>) {
+        let (device, file) = match &self.body {
+            Body::Request { device, .. } => (Some(*device), None),
+            Body::Offer { id, .. } => (None, Some(*id)),
+            _ => (None, None),
+        };
+        (self.title(), self.text(), device, file)
+    }
+
+    pub fn set(&mut self, mut body: Body) {
+        // Another terminal of a device whose notice is still there
+        if let (Body::Terminal { ids, .. }, Body::Terminal { ids: before, .. }) =
+            (&mut body, &self.body)
+        {
+            let more = before.iter().filter(|id| !ids.contains(id)).copied();
+            let more: Vec<u64> = more.collect();
+            ids.extend(more);
+        }
         if let Body::Busy {
             done,
             total: Some(_),
@@ -122,11 +180,40 @@ impl Notice {
             }
         }
         self.expires = match body {
-            Body::Done { .. } => Some(Instant::now() + DONE_FOR),
+            // What went wrong stays until it was seen: nobody may be here
+            Body::Done { error: false, .. } | Body::Terminal { .. } => {
+                Some(Instant::now() + DONE_FOR)
+            }
             Body::Path { .. } => Some(Instant::now() + PATH_FOR),
             _ => None,
         };
+        let before = self.about();
         self.body = body;
+        if self.about() != before {
+            self.settle();
+        }
+    }
+
+    /// Shown at this place, with this height
+    pub fn placed(&mut self, x: f64, y: f64, h: f64) {
+        if self.place.replace((x, y, h)) != Some((x, y, h)) {
+            self.settled = Instant::now() + SETTLE;
+        }
+    }
+
+    /// When its buttons begin to work, if they do not yet
+    pub fn settles(&self) -> Option<Instant> {
+        (self.settled > Instant::now()).then_some(self.settled)
+    }
+
+    /// These terminals are open now. Whether that ended all this told of.
+    pub fn still_open(&mut self, open: impl Fn(u64) -> bool) -> bool {
+        let Body::Terminal { ids, .. } = &mut self.body else {
+            return false;
+        };
+        let was = !ids.is_empty();
+        ids.retain(|id| open(*id));
+        was && ids.is_empty()
     }
 
     /// The pointer over it keeps it open
@@ -141,32 +228,78 @@ impl Notice {
             Body::Offer { from, .. } => trf("File from {device}", &[("device", from)]),
             Body::Path { device, .. } => trf("Connection to {device}", &[("device", device)]),
             Body::Advice { title, .. } => title.clone(),
+            Body::Request { .. } => tr("Terminal request (SSH)").into(),
+            Body::Terminal { ids, .. } if !ids.is_empty() => tr("Terminal open (SSH)").into(),
+            Body::Terminal { .. } => tr("Terminal closed (SSH)").into(),
             _ => "retail".into(),
         }
     }
 
     fn text(&self) -> String {
         match &self.body {
-            Body::Offer { name, size, .. } => format!("{name} · {}", bytes(*size)),
+            Body::Offer {
+                name, size, guest, ..
+            } => {
+                let mut text = format!("{} · {}", file_name(name), bytes(*size));
+                if *guest {
+                    text += ". ";
+                    text += tr("It is not one of your own devices.");
+                }
+                text
+            }
             Body::Busy { text, .. }
             | Body::Done { text, .. }
             | Body::Path { text, .. }
             | Body::Advice { text, .. } => text.clone(),
+            Body::Request {
+                name,
+                renamed,
+                guest,
+                ..
+            } => {
+                let mut text = trf(
+                    if *renamed {
+                        "{device} wants to open a terminal here. It has the name of a device you allowed or blocked before, but is a different one. Allow it only if you set it up anew."
+                    } else {
+                        "{device} wants to open a terminal here. Allowed, it can do all that you can on this computer, and is not asked about again."
+                    },
+                    &[("device", name)],
+                );
+                if *guest {
+                    text += " ";
+                    text += tr("It is not one of your own devices.");
+                }
+                text
+            }
+            Body::Terminal { name, ids } => trf(
+                if ids.is_empty() {
+                    "{device} had a terminal open on this computer. It is closed now."
+                } else {
+                    "{device} opened a terminal on this computer."
+                },
+                &[("device", name)],
+            ),
         }
     }
 
     fn lines(&self, fonts: &Fonts) -> Vec<String> {
-        wrap(fonts, &self.text(), WIDTH - TEXT_X - PAD - 20.0)
+        crate::text::wrap(fonts, &self.text(), TEXT_PX, WIDTH - TEXT_X - PAD - 20.0)
             .into_iter()
-            .take(4)
+            .take(8)
             .collect()
     }
 
+    /// Whether it waits for an answer
+    pub fn asks(&self) -> bool {
+        matches!(self.body, Body::Offer { .. } | Body::Request { .. })
+    }
+
     fn has_buttons(&self) -> bool {
-        matches!(
-            self.body,
-            Body::Offer { .. } | Body::Done { file: Some(_), .. }
-        )
+        match &self.body {
+            Body::Done { file, .. } => file.is_some(),
+            Body::Terminal { ids, .. } => !ids.is_empty(),
+            _ => self.asks(),
+        }
     }
 
     pub fn height(&self, fonts: &Fonts) -> f32 {
@@ -185,6 +318,9 @@ impl Notice {
     }
 
     pub fn action_at(&self, x: f32, y: f32) -> Option<Action> {
+        if self.settles().is_some() {
+            return None;
+        }
         self.regions
             .iter()
             .find(|(r, _)| contains(r, x, y))
@@ -270,10 +406,12 @@ impl Notice {
                     _ => c.fill_rrect(TEXT_X, y, w * 0.25, 4.0, 2.0, t.gray),
                 }
             }
-            Body::Offer { id, name, .. } => {
+            Body::Offer {
+                id, name, guest, ..
+            } => {
                 let bw = (WIDTH - TEXT_X - PAD - 8.0) / 2.0;
                 let by = y + 12.0;
-                let (id, name) = (*id, name.clone());
+                let (id, name, guest) = (*id, name.clone(), *guest);
                 self.button(
                     &mut c,
                     &t,
@@ -292,7 +430,7 @@ impl Notice {
                     by,
                     bw,
                     true,
-                    Action::Accept(id, name),
+                    Action::Accept(id, name, guest),
                 );
             }
             Body::Done {
@@ -312,7 +450,28 @@ impl Notice {
                     Action::Show(file),
                 );
             }
-            Body::Done { .. } | Body::Path { .. } | Body::Advice { .. } => {}
+            Body::Request { id, device, .. } => {
+                let (id, device) = (*id, *device);
+                let answers = [
+                    (tr("Block"), Answer::Block),
+                    (tr("Don't allow"), Answer::No),
+                    (tr("Allow"), Answer::Allow),
+                ];
+                let bw = (WIDTH - TEXT_X - PAD - 16.0) / 3.0;
+                for (i, (label, answer)) in answers.into_iter().enumerate() {
+                    let x = TEXT_X + i as f32 * (bw + 8.0);
+                    let (main, what) =
+                        (answer == Answer::Allow, Action::Answer(id, device, answer));
+                    self.button(&mut c, &t, label, x, y + 12.0, bw, main, what);
+                }
+            }
+            Body::Terminal { ids, .. } if !ids.is_empty() => {
+                let (label, what) = (tr("Disconnect"), Action::EndTerminals(ids.clone()));
+                let bw = c.measure(label, 13.0, Weight::Semibold) + 28.0;
+                self.button(&mut c, &t, label, TEXT_X, y + 12.0, bw, false, what);
+            }
+            Body::Done { .. } | Body::Path { .. } | Body::Advice { .. } | Body::Terminal { .. } => {
+            }
         }
     }
 
@@ -329,12 +488,15 @@ impl Notice {
         action: Action,
     ) {
         let r = Rect::from_xywh(x, y, w, BUTTON_H).unwrap();
-        let (bg, fg) = if primary {
-            (t.accent, Color::WHITE)
-        } else {
-            (t.surface, t.text)
+        let ready = self.settles().is_none();
+        let (bg, fg) = match primary {
+            true if ready => (t.accent, Color::WHITE),
+            // Looks like it does nothing while it does nothing
+            true => (with_alpha(t.accent, 0.5), Color::WHITE),
+            false if ready => (t.surface, t.text),
+            false => (t.surface, t.dim),
         };
-        let bg = if self.hovered(&r) {
+        let bg = if ready && self.hovered(&r) {
             shade(bg, if self.dark || primary { 1.12 } else { 0.95 })
         } else {
             bg
@@ -372,37 +534,6 @@ fn gauge(done: u64, total: u64, rate: f64) -> String {
     s
 }
 
-/// `text` in lines no wider than `w` at the notice's text size
-fn wrap(fonts: &Fonts, text: &str, w: f32) -> Vec<String> {
-    let fits = |s: &str| fonts.measure(s, TEXT_PX, Weight::Regular) <= w;
-    let mut lines = Vec::new();
-    let mut cur = String::new();
-    for ch in text.chars() {
-        cur.push(ch);
-        if fits(&cur) {
-            continue;
-        }
-        let cut = cur.rfind(' ').filter(|&i| i > 0);
-        let rest = match cut {
-            Some(i) => {
-                let rest = cur[i + 1..].to_string();
-                cur.truncate(i);
-                rest
-            }
-            None => {
-                cur.pop();
-                ch.to_string()
-            }
-        };
-        lines.push(std::mem::take(&mut cur));
-        cur = rest;
-    }
-    if !cur.is_empty() {
-        lines.push(cur);
-    }
-    lines
-}
-
 /// Opens the folder holding `file`, with it selected where the system can
 pub fn show_in_folder(file: &std::path::Path) {
     #[cfg(windows)]
@@ -437,6 +568,7 @@ mod tests {
                 from: "laptop".into(),
                 name: "photo.jpg".into(),
                 size: 2_000_000,
+                guest: true,
             },
             false,
         );
@@ -444,8 +576,9 @@ mod tests {
         let mut pix = Pixmap::new(WIDTH as u32, h as u32).unwrap();
         n.render(&fonts, &mut pix, 1.0);
         assert!(n.expires.is_none());
+        n.settled = Instant::now();
         let accept = n.action_at(WIDTH - PAD - 10.0, h - PAD - 10.0);
-        assert_eq!(accept, Some(Action::Accept(7, "photo.jpg".into())));
+        assert_eq!(accept, Some(Action::Accept(7, "photo.jpg".into(), true)));
         assert_eq!(
             n.action_at(TEXT_X + 10.0, h - PAD - 10.0),
             Some(Action::Decline(7))
@@ -456,5 +589,110 @@ mod tests {
             file: None,
         });
         assert!(n.expires.is_some());
+    }
+
+    #[test]
+    fn a_request_for_a_terminal_has_three_answers() {
+        let fonts = Fonts::load().unwrap();
+        let device = Key([5; 32]);
+        let mut n = Notice::new(
+            "ssh-request-3".into(),
+            Body::Request {
+                id: 3,
+                device,
+                name: "laptop".into(),
+                renamed: true,
+                guest: false,
+            },
+            false,
+        );
+        assert!(n.asks() && n.expires.is_none());
+        let h = n.height(&fonts);
+        let mut pix = Pixmap::new(WIDTH as u32, h as u32).unwrap();
+        n.render(&fonts, &mut pix, 1.0);
+        n.settled = Instant::now();
+        let at = |x: f32| n.action_at(x, h - PAD - 10.0);
+        let answer = |a| Some(Action::Answer(3, device, a));
+        assert_eq!(at(TEXT_X + 10.0), answer(Answer::Block));
+        assert_eq!(at((TEXT_X + WIDTH - PAD) / 2.0), answer(Answer::No));
+        assert_eq!(at(WIDTH - PAD - 10.0), answer(Answer::Allow));
+        // One that slides under a pointer about to click
+        let allow = |n: &Notice| n.action_at(WIDTH - PAD - 10.0, h - PAD - 10.0);
+        n.placed(1.0, 2.0, 3.0);
+        assert_eq!(allow(&n), None);
+        n.settled = Instant::now();
+        n.placed(1.0, 2.0, 3.0);
+        assert!(allow(&n).is_some(), "it did not move");
+        n.placed(1.0, 9.0, 3.0);
+        assert!(allow(&n).is_none() && n.settles().is_some());
+        // The same device asks again, or another one does
+        let asks = |id, device| Body::Request {
+            id,
+            device,
+            name: "laptop".into(),
+            renamed: true,
+            guest: false,
+        };
+        n.settled = Instant::now();
+        n.set(asks(4, device));
+        assert!(n.settles().is_none(), "nothing has changed");
+        n.set(asks(5, Key([6; 32])));
+        assert!(n.settles().is_some());
+    }
+
+    /// What it says of a guest's device comes last, and is not cut off
+    #[test]
+    fn a_request_says_that_the_device_is_a_guest_s() {
+        let fonts = Fonts::load().unwrap();
+        let last = |renamed, guest| {
+            let body = Body::Request {
+                id: 1,
+                device: Key([5; 32]),
+                name: "a-name-as-long-as-a-name-can-be-in-this-network-63-characters-x".into(),
+                renamed,
+                guest,
+            };
+            let n = Notice::new("ssh-request-1".into(), body, false);
+            let said = tr("It is not one of your own devices.");
+            assert_eq!(n.text().ends_with(said), guest);
+            assert!(
+                n.lines(&fonts)
+                    .last()
+                    .unwrap()
+                    .ends_with(&n.text()[n.text().len() - 6..])
+            );
+        };
+        for (renamed, guest) in [(false, false), (false, true), (true, false), (true, true)] {
+            last(renamed, guest);
+        }
+    }
+
+    #[test]
+    fn a_closed_terminal_has_nothing_to_disconnect() {
+        let fonts = Fonts::load().unwrap();
+        let body = |id| Body::Terminal {
+            name: "laptop".into(),
+            ids: vec![id],
+        };
+        let mut n = Notice::new("ssh-open".into(), body(7), false);
+        assert!(n.settles().is_some());
+        // Another one while it is there: the same button, for both
+        n.settled = Instant::now();
+        n.set(body(8));
+        assert!(n.settles().is_none());
+        let h = n.height(&fonts);
+        let mut pix = Pixmap::new(WIDTH as u32, h as u32).unwrap();
+        let mut find = |n: &mut Notice| {
+            n.render(&fonts, &mut pix, 1.0);
+            (n.regions.iter()).find_map(|(_, a)| match a {
+                Action::EndTerminals(ids) => Some(ids.clone()),
+                _ => None,
+            })
+        };
+        assert_eq!(find(&mut n), Some(vec![8, 7]));
+        assert!(!n.still_open(|id| id == 8));
+        assert_eq!(find(&mut n), Some(vec![8]));
+        assert!(n.still_open(|_| false) && !n.still_open(|_| false));
+        assert!(find(&mut n).is_none() && n.expires.is_some());
     }
 }

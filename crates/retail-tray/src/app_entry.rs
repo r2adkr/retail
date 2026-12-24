@@ -146,15 +146,52 @@ mod imp {
     /// The main app, inside so there is one retail in Applications. An app of
     /// its own, since it has a Dock icon and the menu bar app has none.
     pub const MAIN_APP: &str = "/Applications/retail.app/Contents/Helpers/retail.app";
+    /// `MAIN_APP` in an app at any place
+    const INNER: &str = "Contents/Helpers/retail.app";
+    /// Where it is made: administrators' programs can change what is in
+    /// Applications, while root writes there too
+    const STAGED: &str = "/Library/retail/retail.app";
 
     /// Where the programs of `dir` go
     const PROGRAMS: [(&str, &str); 2] = [("retail-tray", APP), ("retail-app", MAIN_APP)];
 
     pub fn add(dir: &Path, version: &str) -> Result<(), String> {
-        let app = Path::new(APP);
-        let err = |e: std::io::Error| format!("writing {APP}: {e}");
-        // Made anew each time (an update may change it)
-        let _ = std::fs::remove_dir_all(app);
+        let (staged, app) = (Path::new(STAGED), Path::new(APP));
+        (staged
+            .parent()
+            .map_or(Ok(()), retail_proto::programs::make_root_only))
+        .and_then(|()| place(dir, version, staged, app))
+        .map_err(|e| format!("writing {APP}: {e}"))?;
+        // Finder and Launchpad pick up the new app
+        let _ = std::process::Command::new("/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister")
+            .args(["-f", APP])
+            .output();
+        Ok(())
+    }
+
+    /// Removes an app, or a link in its place, if there is one
+    fn clear(app: &Path) -> std::io::Result<()> {
+        match std::fs::remove_dir_all(app) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
+    }
+
+    /// Makes the app at `staged` and moves it to `app` as a whole. It is made
+    /// anew each time, as an update may change it, and what is at `app` is
+    /// never written into.
+    fn place(dir: &Path, version: &str, staged: &Path, app: &Path) -> std::io::Result<()> {
+        clear(staged)?;
+        let made = make(dir, version, staged)
+            .and_then(|()| clear(app))
+            .and_then(|()| std::fs::rename(staged, app));
+        if made.is_err() {
+            let _ = clear(staged);
+        }
+        made
+    }
+
+    fn make(dir: &Path, version: &str, app: &Path) -> std::io::Result<()> {
         // LSUIElement: no Dock icon, as the menu bar app has none
         bundle(
             app,
@@ -162,25 +199,20 @@ mod imp {
             "dev.retail.app",
             version,
             "<key>LSUIElement</key><true/>",
-        )
-        .map_err(err)?;
+        )?;
         // Signed from the inside out: the outer seal covers the inner one
         if dir.join("retail-app").is_file() {
+            let inner = app.join(INNER);
             bundle(
-                Path::new(MAIN_APP),
+                &inner,
                 &dir.join("retail-app"),
                 "dev.retail.window",
                 version,
                 "<key>NSHighResolutionCapable</key><true/>",
-            )
-            .map_err(err)?;
-            sign(MAIN_APP);
+            )?;
+            sign(&inner);
         }
-        sign(APP);
-        // Finder and Launchpad pick up the new app
-        let _ = std::process::Command::new("/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister")
-            .args(["-f", APP])
-            .output();
+        sign(app);
         Ok(())
     }
 
@@ -232,18 +264,17 @@ mod imp {
         Ok(())
     }
 
-    fn sign(app: &str) {
-        match std::process::Command::new("/usr/bin/codesign")
-            .args(["--force", "--sign", "-", app])
+    fn sign(app: &Path) {
+        let why = match std::process::Command::new("/usr/bin/codesign")
+            .args(["--force", "--sign", "-"])
+            .arg(app)
             .output()
         {
-            Ok(o) if o.status.success() => {}
-            Ok(o) => eprintln!(
-                "retail: signing {app}: {}",
-                String::from_utf8_lossy(&o.stderr).trim()
-            ),
-            Err(e) => eprintln!("retail: signing {app}: {e}"),
-        }
+            Ok(o) if o.status.success() => return,
+            Ok(o) => String::from_utf8_lossy(&o.stderr).trim().to_string(),
+            Err(e) => e.to_string(),
+        };
+        eprintln!("retail: signing {}: {why}", app.display());
     }
 
     pub fn remove(_dir: &Path) {
@@ -293,6 +324,65 @@ mod imp {
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .spawn()
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::fs;
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        #[test]
+        fn the_app_is_moved_into_place_whole() {
+            let base = std::env::temp_dir().join(format!("retail-app-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&base);
+            let (dir, staged, app) = (base.join("bin"), base.join("new"), base.join("retail.app"));
+            fs::create_dir_all(&dir).unwrap();
+            for name in ["retail-tray", "retail-app"] {
+                fs::copy("/usr/bin/true", dir.join(name)).unwrap();
+            }
+            let programs = [
+                app.join("Contents/MacOS/retail-tray"),
+                app.join(INNER).join("Contents/MacOS/retail-app"),
+            ];
+            let sealed = || {
+                let mut c = std::process::Command::new("/usr/bin/codesign");
+                c.args(["--verify", "--deep", "--strict"]).arg(&app);
+                c.status().unwrap().success()
+            };
+            // Nothing there, an app that has more in it, and a link elsewhere
+            let other = base.join("other");
+            for round in 0..3 {
+                if round == 1 {
+                    fs::write(app.join("Contents/old"), "").unwrap();
+                    fs::create_dir_all(staged.join("Contents/half")).unwrap();
+                }
+                if round == 2 {
+                    fs::remove_dir_all(&app).unwrap();
+                    fs::create_dir_all(other.join("Contents")).unwrap();
+                    symlink(&other, &app).unwrap();
+                }
+                place(&dir, "1.2.3", &staged, &app).unwrap();
+                assert!(!fs::symlink_metadata(&app).unwrap().is_symlink());
+                assert!(programs.iter().all(|p| p.is_file()) && sealed());
+                assert!(!staged.exists() && !app.join("Contents/old").exists());
+                assert!(!app.join("Contents/half").exists());
+            }
+            let left = fs::read_dir(other.join("Contents")).unwrap().count();
+            assert_eq!(left, 0, "nothing was written through the link");
+
+            // One that cannot be removed gets nothing new in it
+            let locked = app.join("Contents/locked");
+            fs::create_dir(&locked).unwrap();
+            fs::write(locked.join("file"), "").unwrap();
+            let mode = |m| fs::set_permissions(&locked, fs::Permissions::from_mode(m)).unwrap();
+            mode(0o500);
+            fs::remove_file(&programs[0]).unwrap();
+            let failed = place(&dir, "1.2.3", &staged, &app).is_err();
+            mode(0o700);
+            assert!(failed && !programs[0].exists() && !staged.exists());
+            fs::remove_dir_all(&base).unwrap();
+        }
     }
 }
 

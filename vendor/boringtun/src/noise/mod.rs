@@ -553,11 +553,16 @@ impl Tunn {
 
     /// Get a packet from the queue, and try to encapsulate it
     fn send_queued_packet<'a>(&mut self, dst: &'a mut [u8]) -> TunnResult<'a> {
-        if let Some(packet) = self.dequeue_packet() {
+        while let Some(packet) = self.dequeue_packet() {
+            // It would never fit, and encrypting it panics
+            if dst.len() < packet.len() + DATA_OVERHEAD_SZ {
+                continue;
+            }
             match self.encapsulate(&packet, dst) {
                 TunnResult::Err(_) => {
                     // On error, return packet to the queue
                     self.requeue_packet(packet);
+                    break;
                 }
                 r => return r,
             }

@@ -3,13 +3,13 @@
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
 use retail_proto::api::{
     InviteRequest, InviteResponse, PrefsRequest, ServerSelect, ServerStartRequest, ServerStatus,
-    StatusResponse, UpRequest,
+    SshAccess, StatusResponse, UpRequest,
 };
 
 use retail_client::local::call;
@@ -82,8 +82,10 @@ pub enum ApiEvent {
         kind: ActionKind,
         result: Result<StatusResponse, String>,
     },
-    /// Server status after a refresh or a server command (`Err` for a failed command)
+    /// How a server command went, and the server's status after it
     Server(Result<ServerStatus, String>),
+    /// The server's status, looked at while its window is open
+    Looked(Result<ServerStatus, String>),
     Invite(Result<InviteResponse, String>),
     /// A named invite's code, for showing or copying
     Code {
@@ -109,16 +111,33 @@ pub enum ActionKind {
     Switch,
     Forget,
     Update,
+    /// Who may open terminals here
+    Ssh,
+}
+
+/// Changes who may open terminals here. Not a command: turning it off waits
+/// for nothing.
+pub fn ssh_access(addr: SocketAddr, req: &SshAccess) -> ApiEvent {
+    let body = serde_json::to_string(req).unwrap_or_default();
+    // Turned on, the SSH server is tried first
+    let wait = Duration::from_secs(20);
+    ApiEvent::Action {
+        origin: Origin::Settings,
+        kind: ActionKind::Ssh,
+        result: call(addr, "POST", "/ssh/access", Some(&body), wait),
+    }
 }
 
 /// Starts the poller. It refreshes every second while `fast` is set (a window
 /// is open) and every five seconds otherwise, also polling the server status
-/// while `dashboard` is set, and runs commands as they arrive.
+/// while `dashboard` is set, and runs commands as they arrive. Those that may
+/// take long, and that nothing after them waits for, get a thread of their
+/// own: a request for a terminal is seen by polling.
 pub fn spawn(
     addr: SocketAddr,
     fast: Arc<AtomicBool>,
     dashboard: Arc<AtomicBool>,
-    on_event: impl Fn(ApiEvent) + Send + 'static,
+    on_event: impl Fn(ApiEvent) + Send + Clone + 'static,
 ) -> mpsc::Sender<Command> {
     let (tx, rx) = mpsc::channel::<Command>();
     crate::sysproxy::spawn(addr);
@@ -126,13 +145,22 @@ pub fn spawn(
         .name("retail-api".into())
         .stack_size(256 * 1024)
         .spawn(move || {
+            let mut server = None;
+            // Commands about the hosted network that are not done yet. The
+            // server answers nothing else meanwhile.
+            let working = Arc::new(AtomicUsize::new(0));
             loop {
                 let wait = if fast.load(Ordering::Relaxed) {
                     Duration::from_secs(1)
                 } else {
                     Duration::from_secs(5)
                 };
-                let (origin, kind, result) = match rx.recv_timeout(wait) {
+                let command = rx.recv_timeout(wait);
+                let aside = |work: Box<dyn FnOnce() -> ApiEvent + Send>| {
+                    let on_event = on_event.clone();
+                    std::thread::spawn(move || on_event(work()));
+                };
+                let (origin, kind, result) = match command {
                     Ok(Command::Up {
                         server,
                         auth_key,
@@ -203,11 +231,17 @@ pub fn spawn(
                             ),
                         )
                     }
-                    Ok(Command::CheckUpdate) => (
-                        Origin::Settings,
-                        ActionKind::Update,
-                        call(addr, "POST", "/update/check", None, Duration::from_secs(70)),
-                    ),
+                    Ok(Command::CheckUpdate) => {
+                        aside(Box::new(move || {
+                            let wait = Duration::from_secs(70);
+                            ApiEvent::Action {
+                                origin: Origin::Settings,
+                                kind: ActionKind::Update,
+                                result: call(addr, "POST", "/update/check", None, wait),
+                            }
+                        }));
+                        continue;
+                    }
                     Ok(Command::InstallUpdate) => (
                         Origin::Settings,
                         ActionKind::Update,
@@ -245,8 +279,9 @@ pub fn spawn(
                             None,
                             Duration::from_secs(3),
                         )));
-                        if dashboard.load(Ordering::Relaxed) {
-                            on_event(ApiEvent::Server(call(
+                        let idle = working.load(Ordering::Relaxed) == 0;
+                        if idle && dashboard.load(Ordering::Relaxed) {
+                            on_event(ApiEvent::Looked(call(
                                 addr,
                                 "GET",
                                 "/server",
@@ -257,106 +292,12 @@ pub fn spawn(
                         continue;
                     }
                     Ok(Command::Server(cmd)) => {
-                        let t = Duration::from_secs(30);
-                        match cmd {
-                            ServerCommand::Refresh => {
-                                on_event(ApiEvent::Server(call(addr, "GET", "/server", None, t)))
-                            }
-                            ServerCommand::Start => {
-                                let body = serde_json::to_string(&ServerStartRequest {
-                                    join: true,
-                                    ..Default::default()
-                                })
-                                .unwrap_or_default();
-                                on_event(ApiEvent::Server(call(
-                                    addr,
-                                    "POST",
-                                    "/server/start",
-                                    Some(&body),
-                                    t,
-                                )));
-                            }
-                            ServerCommand::Stop => on_event(ApiEvent::Server(call(
-                                addr,
-                                "POST",
-                                "/server/stop",
-                                None,
-                                t,
-                            ))),
-                            ServerCommand::Tunnel(on) => {
-                                let body =
-                                    serde_json::to_string(&retail_proto::api::TunnelRequest { on })
-                                        .unwrap_or_default();
-                                on_event(ApiEvent::Server(call(
-                                    addr,
-                                    "POST",
-                                    "/server/tunnel",
-                                    Some(&body),
-                                    t,
-                                )));
-                            }
-                            ServerCommand::Remove(id) => {
-                                on_event(ApiEvent::Server(call(
-                                    addr,
-                                    "POST",
-                                    &format!("/server/nodes/{id}/delete"),
-                                    None,
-                                    t,
-                                )));
-                            }
-                            ServerCommand::OpenWeb => {
-                                let _ = server::open_web(addr);
-                                continue;
-                            }
-                            ServerCommand::CreateInvite(req) => {
-                                let body = serde_json::to_string(&req).unwrap_or_default();
-                                on_event(ApiEvent::Invite(call(
-                                    addr,
-                                    "POST",
-                                    "/server/invite",
-                                    Some(&body),
-                                    t,
-                                )));
-                                on_event(ApiEvent::Server(call(addr, "GET", "/server", None, t)));
-                            }
-                            ServerCommand::Code { id, copy } => {
-                                let result = call::<InviteResponse>(
-                                    addr,
-                                    "POST",
-                                    &format!("/server/invites/{id}/code"),
-                                    Some("{}"),
-                                    t,
-                                );
-                                on_event(ApiEvent::Code {
-                                    id,
-                                    copy,
-                                    result: result.map(|r| r.code),
-                                });
-                                continue;
-                            }
-                            ServerCommand::Revoke(id) => {
-                                let path = format!("/server/invites/{id}/revoke");
-                                if let Err(e) =
-                                    call::<serde_json::Value>(addr, "POST", &path, Some("{}"), t)
-                                {
-                                    on_event(ApiEvent::Server(Err(e)));
-                                }
-                                on_event(ApiEvent::Server(call(addr, "GET", "/server", None, t)));
-                            }
-                            ServerCommand::Package { id, variant, dir } => {
-                                on_event(ApiEvent::Saved(server::package(
-                                    addr, id, &variant, &dir,
-                                )));
-                                continue;
-                            }
-                        }
-                        on_event(ApiEvent::Status(call(
-                            addr,
-                            "GET",
-                            "/status",
-                            None,
-                            Duration::from_secs(3),
-                        )));
+                        working.fetch_add(1, Ordering::Relaxed);
+                        let _ = server
+                            .get_or_insert_with(|| {
+                                server_commands(addr, on_event.clone(), working.clone())
+                            })
+                            .send(cmd);
                         continue;
                     }
                     Err(mpsc::RecvTimeoutError::Disconnected) => return,
@@ -380,4 +321,118 @@ pub fn spawn(
         })
         .expect("spawning the API thread");
     tx
+}
+
+/// Runs the commands about a hosted network, one after another. Some take
+/// long, and polling goes on meanwhile.
+fn server_commands(
+    addr: SocketAddr,
+    on_event: impl Fn(ApiEvent) + Send + Clone + 'static,
+    working: Arc<AtomicUsize>,
+) -> mpsc::Sender<ServerCommand> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        for cmd in rx {
+            server_command(addr, cmd, on_event.clone());
+            working.fetch_sub(1, Ordering::Relaxed);
+        }
+    });
+    tx
+}
+
+fn server_command(
+    addr: SocketAddr,
+    cmd: ServerCommand,
+    on_event: impl Fn(ApiEvent) + Send + 'static,
+) {
+    let t = Duration::from_secs(30);
+    match cmd {
+        ServerCommand::Refresh => on_event(ApiEvent::Looked(call(addr, "GET", "/server", None, t))),
+        ServerCommand::Start => {
+            let body = serde_json::to_string(&ServerStartRequest {
+                join: true,
+                ..Default::default()
+            })
+            .unwrap_or_default();
+            on_event(ApiEvent::Server(call(
+                addr,
+                "POST",
+                "/server/start",
+                Some(&body),
+                t,
+            )));
+        }
+        ServerCommand::Stop => on_event(ApiEvent::Server(call(
+            addr,
+            "POST",
+            "/server/stop",
+            None,
+            t,
+        ))),
+        ServerCommand::Tunnel(on) => {
+            let body =
+                serde_json::to_string(&retail_proto::api::TunnelRequest { on }).unwrap_or_default();
+            on_event(ApiEvent::Server(call(
+                addr,
+                "POST",
+                "/server/tunnel",
+                Some(&body),
+                t,
+            )));
+        }
+        ServerCommand::Remove(id) => {
+            on_event(ApiEvent::Server(call(
+                addr,
+                "POST",
+                &format!("/server/nodes/{id}/delete"),
+                None,
+                t,
+            )));
+        }
+        ServerCommand::OpenWeb => {
+            let _ = server::open_web(addr);
+            return;
+        }
+        ServerCommand::CreateInvite(req) => {
+            let body = serde_json::to_string(&req).unwrap_or_default();
+            on_event(ApiEvent::Invite(call(
+                addr,
+                "POST",
+                "/server/invite",
+                Some(&body),
+                t,
+            )));
+            on_event(ApiEvent::Looked(call(addr, "GET", "/server", None, t)));
+        }
+        ServerCommand::Code { id, copy } => {
+            let result = call::<InviteResponse>(
+                addr,
+                "POST",
+                &format!("/server/invites/{id}/code"),
+                Some("{}"),
+                t,
+            );
+            on_event(ApiEvent::Code {
+                id,
+                copy,
+                result: result.map(|r| r.code),
+            });
+            return;
+        }
+        ServerCommand::Revoke(id) => {
+            let path = format!("/server/invites/{id}/revoke");
+            let done = call::<serde_json::Value>(addr, "POST", &path, Some("{}"), t);
+            on_event(ApiEvent::Server(
+                done.and_then(|_| call(addr, "GET", "/server", None, t)),
+            ));
+        }
+        ServerCommand::Package { id, variant, dir } => {
+            std::thread::spawn(move || {
+                on_event(ApiEvent::Saved(server::package(addr, id, &variant, &dir)))
+            });
+            return;
+        }
+    }
+    let wait = Duration::from_secs(3);
+    on_event(ApiEvent::Status(call(addr, "GET", "/status", None, wait)));
 }

@@ -720,10 +720,8 @@ pub fn default_gateway() -> Option<Ipv4Addr> {
 
 #[cfg(target_os = "macos")]
 pub fn default_gateway() -> Option<Ipv4Addr> {
-    let out = std::process::Command::new("route")
-        .args(["-n", "get", "default"])
-        .output()
-        .ok()?;
+    let mut route = std::process::Command::new("route");
+    let out = crate::waiting(|| route.args(["-n", "get", "default"]).output()).ok()?;
     String::from_utf8_lossy(&out.stdout)
         .lines()
         .find_map(|l| l.trim().strip_prefix("gateway:"))

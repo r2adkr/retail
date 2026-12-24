@@ -96,6 +96,12 @@ case "$ASSET" in
             say "installing the package"
             cp "$TMP/$ASSET" "$TMP/retail.deb"
             $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "$TMP/retail.deb" >/dev/null
+            # The package said so, but apt keeps that to itself: a terminal
+            # that goes through retail closes soon. Not if that version was
+            # installed already: then nothing waits to start it anew
+            if waits=$(cat /var/run/retail-register 2>/dev/null) && [ -d "/proc/${waits:-none}" ]; then
+                /usr/local/bin/retaild service terminal 2>/dev/null || true
+            fi
         else
             member=$(ar_member "$TMP/$ASSET" data.tar) || die "$ASSET is not a retail package"
             set -- $member

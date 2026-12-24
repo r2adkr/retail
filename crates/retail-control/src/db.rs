@@ -17,6 +17,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use rand::RngCore;
 use retail_proto::Key;
 use retail_proto::api::{RegisterRequest, RegisterResponse};
+use retail_proto::group::{self, Group};
 use retail_proto::mesh::{self, DEFAULT_CIDR};
 use retail_proto::route::Ipv4Net;
 use serde::{Deserialize, Serialize};
@@ -38,7 +39,15 @@ struct Store {
     /// so downtime or an old backup never makes them all look inactive
     started_at: i64,
     audit: AuditLog,
+    /// Today's lines in it of what anyone can bring about again and again:
+    /// refusals (`None`), and each device joining again
+    repeats: std::collections::HashMap<Option<i64>, u32>,
+    repeats_day: i64,
 }
+
+/// More of the same are not written down that day, or they would push the
+/// rest out of the audit log
+const REPEATS_A_DAY: u32 = 20;
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct Data {
@@ -50,7 +59,10 @@ struct Data {
     nodes: Vec<NodeRec>,
     #[serde(default)]
     keys: Vec<KeyRec>,
-    /// `None`: every device reaches every other
+    /// Never empty once read: a file without them is from before groups
+    #[serde(default)]
+    groups: Vec<Group>,
+    /// Narrows what groups allow, `None` for not at all
     #[serde(default, skip_serializing_if = "Option::is_none")]
     acl: Option<retail_proto::acl::AclPolicy>,
     /// The member device that is this server's helper node
@@ -67,6 +79,69 @@ struct Data {
 impl Data {
     fn mesh_cidr(&self) -> Ipv4Net {
         self.mesh_cidr.unwrap_or(DEFAULT_CIDR)
+    }
+
+    /// Data from before groups: every device reached every other, and so did
+    /// whoever joined with an invite. That stays as it was.
+    fn add_groups(&mut self) {
+        if !self.groups.is_empty() {
+            // The administrator's own devices may do everything, also what
+            // this was saved without: a permission for terminals came later
+            for g in self.groups.iter_mut().filter(|g| g.id == group::MINE) {
+                g.ssh = true;
+            }
+            return;
+        }
+        self.groups = Group::defaults();
+        for n in &mut self.nodes {
+            n.groups = vec![group::MINE];
+        }
+        for k in &mut self.keys {
+            k.groups = vec![group::MINE];
+        }
+    }
+
+    /// `groups` in order and without repeats, if all of them exist
+    fn check_groups(&self, groups: &[i64]) -> Result<Vec<i64>> {
+        let mut out = groups.to_vec();
+        out.sort_unstable();
+        out.dedup();
+        if let Some(id) = out
+            .iter()
+            .find(|id| !self.groups.iter().any(|g| g.id == **id))
+        {
+            anyhow::bail!("there is no group {id}");
+        }
+        Ok(out)
+    }
+
+    /// The same for whatever lets devices in: it says which groups they go in
+    fn check_entry(&self, groups: &[i64]) -> Result<Vec<i64>> {
+        if groups.is_empty() {
+            anyhow::bail!("choose the groups for whoever joins first");
+        }
+        self.check_groups(groups)
+    }
+
+    /// For the audit log
+    fn group_names(&self, groups: &[i64]) -> String {
+        let names: Vec<_> = groups
+            .iter()
+            .map(|id| match *id {
+                group::MINE => "my devices".to_string(),
+                group::GUESTS => "guests".to_string(),
+                id => self
+                    .groups
+                    .iter()
+                    .find(|g| g.id == id)
+                    .map_or_else(|| format!("#{id}"), |g| g.name.clone()),
+            })
+            .collect();
+        if names.is_empty() {
+            "none".into()
+        } else {
+            names.join(", ")
+        }
     }
 }
 
@@ -85,6 +160,8 @@ struct NodeRec {
     last_seen: Option<i64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     tags: Vec<String>,
+    #[serde(default)]
+    groups: Vec<i64>,
     /// MagicDNS label, unique, kept once given so a later rename cannot take
     /// another device's name
     #[serde(default)]
@@ -110,6 +187,10 @@ struct NodeRec {
     /// A plain WireGuard app: key of the hosting device it connects to
     #[serde(default, skip_serializing_if = "Option::is_none")]
     via: Option<Key>,
+    /// The last removal of a device this one has not confirmed hearing of.
+    /// Until then it may still talk to the removed device directly.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    untold: Option<i64>,
 }
 
 impl NodeRec {
@@ -139,6 +220,9 @@ struct KeyRec {
     /// The hosting device's own invite: who joins with it never expires
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     host: bool,
+    /// Devices that join with it go in these groups
+    #[serde(default)]
+    groups: Vec<i64>,
 }
 
 #[derive(Debug, Clone)]
@@ -151,6 +235,7 @@ pub struct NodeRow {
     pub endpoints: Vec<SocketAddr>,
     pub last_seen: Option<i64>,
     pub tags: Vec<String>,
+    pub groups: Vec<i64>,
     /// `<label>.retail.internal`
     pub dns_name: String,
     pub expires_at: Option<i64>,
@@ -160,6 +245,8 @@ pub struct NodeRow {
     pub lan: Vec<retail_proto::api::LanPort>,
     /// See [`retail_proto::api::Node::via`]
     pub via: Option<Key>,
+    /// Has not confirmed hearing of the last removal of a device
+    pub untold: bool,
 }
 
 impl NodeRow {
@@ -177,10 +264,23 @@ pub struct PreauthRow {
     pub created_at: i64,
     pub name: Option<String>,
     pub uses: u64,
+    pub groups: Vec<i64>,
 }
 
 /// Expiry of invites that never expire
 pub const NEVER: i64 = i64::MAX;
+
+/// Every device gets a list of the others, which has to stay below what one
+/// takes in a message (`MAX_NETMAP` in server.rs)
+pub const MAX_NODES: usize = 1000;
+
+/// So many devices of a network join with one invite, so that whoever has it
+/// cannot fill the network, or the lines of those in it with longer lists
+pub const MAX_PER_INVITE: usize = 100;
+
+/// Plain WireGuard devices. For each, the hosting device's list says what it
+/// takes from every other device.
+pub const MAX_WIREGUARD: usize = 100;
 
 #[derive(Debug)]
 pub enum RegisterError {
@@ -188,6 +288,10 @@ pub enum RegisterError {
     /// The key belongs to a node and the request lacks its token
     KeyInUse,
     AddressSpaceExhausted,
+    /// `MAX_NODES`
+    NetworkFull,
+    /// `MAX_PER_INVITE`
+    InviteFull,
     ClientUpgradeRequired,
     Internal(anyhow::Error),
 }
@@ -248,6 +352,23 @@ impl Store {
         self.audit.record(&e);
     }
 
+    fn audit_repeat(&mut self, of: Option<i64>, mut e: retail_proto::api::AuditEntry) {
+        let day = e.t / 86_400;
+        if std::mem::replace(&mut self.repeats_day, day) != day {
+            self.repeats.clear();
+        }
+        let n = self.repeats.entry(of).or_default();
+        *n = n.saturating_add(1);
+        if *n > REPEATS_A_DAY {
+            return;
+        }
+        if *n == REPEATS_A_DAY {
+            let more = "more of these today are not listed";
+            e.detail = Some(e.detail.map_or(more.into(), |d| format!("{d}; {more}")));
+        }
+        self.audit(e);
+    }
+
     fn node_name(&self, id: i64) -> Option<String> {
         self.data
             .nodes
@@ -261,12 +382,41 @@ impl Store {
         self.data.next_id
     }
 
+    /// Takes devices out. Every other one is to confirm that it heard, but for
+    /// those that know of none: plain WireGuard apps, which reach only the
+    /// hosting device, and devices that never connected.
+    fn remove_nodes(&mut self, gone: &[i64]) {
+        self.data.nodes.retain(|n| !gone.contains(&n.id));
+        for g in &mut self.data.groups {
+            g.reach.nodes.retain(|n| !gone.contains(n));
+        }
+        if self.data.helper_device.is_some_and(|h| gone.contains(&h)) {
+            self.data.helper_device = None;
+        }
+        let removal = self.next_id();
+        for n in &mut self.data.nodes {
+            if n.via.is_none() && n.last_seen.is_some() {
+                n.untold = Some(removal);
+            }
+        }
+    }
+
     /// Owner-only on Unix. On Windows the daemon restricts the directory instead.
     fn save(&self) -> Result<()> {
         self.save_data(&self.data)
     }
 
+    /// Without holding up what else runs on this thread, which on a hosting
+    /// device may be the tunnel, while the disk takes its time
     fn save_data(&self, data: &Data) -> Result<()> {
+        use tokio::runtime::{Handle, RuntimeFlavor};
+        match Handle::try_current().map(|h| h.runtime_flavor()) {
+            Ok(RuntimeFlavor::MultiThread) => tokio::task::block_in_place(|| self.write(data)),
+            _ => self.write(data),
+        }
+    }
+
+    fn write(&self, data: &Data) -> Result<()> {
         use std::io::Write;
         let tmp = self.path.with_extension("json.tmp");
         let bytes = serde_json::to_vec_pretty(data)?;
@@ -297,6 +447,7 @@ impl Db {
             Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         };
         let mut data: Data = data;
+        data.add_groups();
         mesh::validate(data.mesh_cidr()).map_err(anyhow::Error::msg)?;
         // Labels for nodes from before they were stored, oldest first
         data.nodes.sort_by_key(|n| n.id);
@@ -321,6 +472,8 @@ impl Db {
                 started_at: now_unix(),
                 // retail.json -> retail.audit.log (AUDIT_FILE)
                 audit: AuditLog::new(path.with_extension("audit.log")),
+                repeats: Default::default(),
+                repeats_day: 0,
             })),
         })
     }
@@ -382,19 +535,33 @@ impl Db {
     }
 
     /// Only the hash of the returned key is stored
-    pub async fn create_preauth(&self, reusable: bool, ttl: Duration) -> Result<String> {
-        self.create_key(reusable, ttl, false)
+    /// `groups`: what whoever joins with it goes in, at least one
+    pub async fn create_preauth(
+        &self,
+        reusable: bool,
+        ttl: Duration,
+        groups: &[i64],
+    ) -> Result<String> {
+        self.create_key(reusable, ttl, false, groups)
     }
 
     /// For the hosting device itself, which never expires
     pub async fn create_host_key(&self, ttl: Duration) -> Result<String> {
-        self.create_key(false, ttl, true)
+        self.create_key(false, ttl, true, &[group::MINE])
     }
 
-    fn create_key(&self, reusable: bool, ttl: Duration, host: bool) -> Result<String> {
+    fn create_key(
+        &self,
+        reusable: bool,
+        ttl: Duration,
+        host: bool,
+        groups: &[i64],
+    ) -> Result<String> {
         let key = format!("{AUTH_KEY_PREFIX}{}", random_secret());
         let now = now_unix();
         let mut s = self.inner.lock().unwrap();
+        let groups = s.data.check_entry(groups)?;
+        let into = s.data.group_names(&groups);
         // Prune expired keys, except used single-use ones within a week of expiry
         s.data.keys.retain(|k| {
             k.expires_at > now || (k.used && !k.reusable && k.expires_at > now - 7 * 86400)
@@ -411,6 +578,7 @@ impl Db {
             secret: None,
             uses: 0,
             host,
+            groups,
         });
         s.save()?;
         let kind = match (host, reusable) {
@@ -420,7 +588,10 @@ impl Db {
         };
         s.audit(retail_proto::api::AuditEntry {
             invite: Some(id),
-            detail: Some(format!("{kind}, valid {} h", ttl.as_secs() / 3600)),
+            detail: Some(format!(
+                "{kind}, valid {} h, for {into}",
+                ttl.as_secs() / 3600
+            )),
             ..audit::entry("invite_created")
         });
         Ok(key)
@@ -428,12 +599,36 @@ impl Db {
 
     /// Creates the named invite, or gives it a new code, which voids the old
     /// one in the same write. Devices that already joined are unaffected.
-    pub async fn set_named(&self, name: &str, ttl: Option<Duration>) -> Result<(i64, String)> {
+    /// Without `groups` it keeps those it has.
+    pub async fn set_named(
+        &self,
+        name: &str,
+        ttl: Option<Duration>,
+        groups: &[i64],
+    ) -> Result<(i64, String)> {
         let key = format!("{AUTH_KEY_PREFIX}{}", random_secret());
         let now = now_unix();
         let mut s = self.inner.lock().unwrap();
-        s.data.keys.retain(|k| k.name.as_deref() != Some(name));
+        let (mut old, mut uses, mut had) = (Vec::new(), 0, Vec::new());
+        for k in &s.data.keys {
+            if k.name.as_deref() == Some(name) {
+                old.push(k.id);
+                uses += k.uses;
+                had.clone_from(&k.groups);
+            }
+        }
+        let groups = s
+            .data
+            .check_entry(if groups.is_empty() { &had } else { groups })?;
+        let into = s.data.group_names(&groups);
+        s.data.keys.retain(|k| !old.contains(&k.id));
         let id = s.next_id();
+        // Who joined with an old code still belongs to the invite
+        for n in &mut s.data.nodes {
+            if n.invite_id.is_some_and(|i| old.contains(&i)) {
+                n.invite_id = Some(id);
+            }
+        }
         s.data.keys.push(KeyRec {
             id,
             key_hash: hash_secret(&key),
@@ -443,13 +638,16 @@ impl Db {
             created_at: now,
             name: Some(name.to_string()),
             secret: Some(key.clone()),
-            uses: 0,
+            uses,
             host: false,
+            groups,
         });
         s.save()?;
         s.audit(retail_proto::api::AuditEntry {
             invite: Some(id),
-            detail: Some(format!("named {name:?}, a new code voids the old one")),
+            detail: Some(format!(
+                "named {name:?}, for {into}, a new code voids the old one"
+            )),
             ..audit::entry("invite_created")
         });
         Ok((id, key))
@@ -474,19 +672,18 @@ impl Db {
             return Err(RegisterError::ClientUpgradeRequired);
         }
         let key_hash = hash_secret(req.auth_key.trim());
-        if !s
-            .data
-            .keys
-            .iter()
-            .any(|k| k.key_hash == key_hash && k.expires_at > now && (k.reusable || !k.used))
-        {
-            s.audit(retail_proto::api::AuditEntry {
+        let invite = (s.data.keys.iter())
+            .find(|k| k.key_hash == key_hash && k.expires_at > now && (k.reusable || !k.used))
+            .map(|k| (k.id, k.host));
+        let Some((invite, by_host)) = invite else {
+            let e = retail_proto::api::AuditEntry {
                 name: Some(sanitize_hostname(&req.hostname)),
                 detail: Some("unknown, expired or used invite".into()),
                 ..audit::entry("join_refused")
-            });
+            };
+            s.audit_repeat(None, e);
             return Err(RegisterError::InvalidAuthKey);
-        }
+        };
         // A key everyone can read in their netmap is no proof: re-registering
         // a node needs its current token too, checked before the invite counts
         if let Some(n) = s.data.nodes.iter().find(|n| n.node_key == req.node_key)
@@ -498,13 +695,40 @@ impl Db {
                 detail: Some("its key came without its token".into()),
                 ..audit::entry("join_refused")
             };
-            s.audit(e);
+            s.audit_repeat(None, e);
             return Err(RegisterError::KeyInUse);
         }
         let existing = s.data.nodes.iter().position(|n| n.node_key == req.node_key);
         let ip = match existing {
             Some(i) => s.data.nodes[i].ip,
-            None => allocate_ip(cidr, &s.data.nodes)?,
+            None => {
+                let joined = |n: &&NodeRec| n.invite_id == Some(invite);
+                // The hosting device's own invite always works: it could not
+                // manage its network from outside it
+                let full = if by_host {
+                    None
+                } else if s.data.nodes.len() >= MAX_NODES {
+                    Some((RegisterError::NetworkFull, "the network is full"))
+                } else if s.data.nodes.iter().filter(joined).count() >= MAX_PER_INVITE {
+                    Some((
+                        RegisterError::InviteFull,
+                        "too many devices with this invite",
+                    ))
+                } else {
+                    None
+                };
+                if let Some((error, why)) = full {
+                    let e = retail_proto::api::AuditEntry {
+                        name: Some(sanitize_hostname(&req.hostname)),
+                        invite: Some(invite),
+                        detail: Some(why.into()),
+                        ..audit::entry("join_refused")
+                    };
+                    s.audit_repeat(None, e);
+                    return Err(error);
+                }
+                allocate_ip(cidr, &s.data.nodes)?
+            }
         };
         let key = s
             .data
@@ -515,6 +739,7 @@ impl Db {
         key.used = true;
         key.uses += 1;
         let (key_id, host_key) = (key.id, key.host);
+        let groups = key.groups.clone();
         let policy = s.data.key_expiry_days;
 
         let token = random_secret();
@@ -539,6 +764,8 @@ impl Db {
                 // Joining again with an invite renews the key
                 n.expires_at = expiry(policy, n.exempt(), now);
                 n.invite_id = Some(key_id);
+                // Its groups stay: the administrator decides about a device
+                // that is here already, not whichever invite it still has
                 n.id
             }
             None => {
@@ -556,6 +783,7 @@ impl Db {
                     endpoints: Vec::new(),
                     last_seen: None,
                     tags: Vec::new(),
+                    groups,
                     expires_at: expiry(policy, host_key, now),
                     no_expiry: host_key,
                     helper_exempt: false,
@@ -563,6 +791,7 @@ impl Db {
                     routes: Vec::new(),
                     lan: Vec::new(),
                     via: None,
+                    untold: None,
                 });
                 id
             }
@@ -579,7 +808,10 @@ impl Db {
                 "device_joined"
             })
         };
-        s.audit(e);
+        match existing {
+            Some(_) => s.audit_repeat(Some(node_id), e),
+            None => s.audit(e),
+        }
         Ok(RegisterResponse {
             node_id,
             ip,
@@ -590,13 +822,14 @@ impl Db {
 
     /// Adds a device that runs a plain WireGuard app with this key, or with
     /// `id` gives that one the new key. It never talks to this server: `via`,
-    /// the hosting device, passes its traffic on.
+    /// the hosting device, passes its traffic on. A new one goes in `groups`.
     pub fn set_wireguard(
         &self,
         id: Option<i64>,
         name: &str,
         node_key: Key,
         via: Key,
+        groups: &[i64],
     ) -> Result<NodeRow> {
         let now = now_unix();
         let mut s = self.inner.lock().unwrap();
@@ -623,8 +856,15 @@ impl Db {
                 (id, "device_rejoined")
             }
             None => {
+                let groups = s.data.check_entry(groups)?;
                 if !name.contains(|c: char| c.is_ascii_alphanumeric()) {
                     anyhow::bail!("the name needs English letters or digits, such as my-iphone");
+                }
+                if s.data.nodes.len() >= MAX_NODES {
+                    anyhow::bail!("a network has at most {MAX_NODES} devices; remove one first");
+                }
+                if s.data.nodes.iter().filter(|n| n.via.is_some()).count() >= MAX_WIREGUARD {
+                    anyhow::bail!("a network has at most {MAX_WIREGUARD} WireGuard devices");
                 }
                 let ip = allocate_ip(s.data.mesh_cidr(), &s.data.nodes).map_err(|e| match e {
                     RegisterError::Internal(e) => e,
@@ -646,6 +886,7 @@ impl Db {
                     endpoints: Vec::new(),
                     last_seen: None,
                     tags: Vec::new(),
+                    groups,
                     expires_at: expiry(policy, false, now),
                     no_expiry: false,
                     helper_exempt: false,
@@ -653,6 +894,7 @@ impl Db {
                     routes: Vec::new(),
                     lan: Vec::new(),
                     via: Some(via),
+                    untold: None,
                 });
                 (id, "device_joined")
             }
@@ -686,6 +928,7 @@ impl Db {
                 created_at: k.created_at,
                 name: k.name.clone(),
                 uses: k.uses,
+                groups: k.groups.clone(),
             })
             .collect();
         rows.sort_by_key(|r| std::cmp::Reverse(r.id));
@@ -736,6 +979,7 @@ impl Db {
                 endpoints: n.endpoints.clone(),
                 last_seen: n.last_seen,
                 tags: n.tags.clone(),
+                groups: n.groups.clone(),
                 dns_name: format!("{}.{}", n.label, retail_proto::MAGIC_DNS_DOMAIN),
                 expires_at: n.expires_at,
                 invite_id: n
@@ -744,6 +988,7 @@ impl Db {
                 approved_routes: n.routes.clone(),
                 lan: n.lan.clone(),
                 via: n.via,
+                untold: n.untold.is_some(),
             })
             .collect();
         rows.sort_by_key(|r| r.id);
@@ -851,6 +1096,11 @@ impl Db {
     /// Exempts a device from key expiry, changing nothing else
     /// Only while id still names the device with key: an id kept from an
     /// earlier database may belong to someone else now
+    pub fn is_node(&self, id: i64, key: &Key) -> bool {
+        let s = self.inner.lock().unwrap();
+        (s.data.nodes.iter()).any(|n| n.id == id && n.node_key == *key)
+    }
+
     pub fn keep_forever(&self, id: i64, key: &Key) -> Result<()> {
         let mut s = self.inner.lock().unwrap();
         if let Some(n) = s
@@ -946,10 +1196,7 @@ impl Db {
             .collect();
         if !stale.is_empty() {
             let names: Vec<_> = stale.iter().map(|id| (*id, s.node_name(*id))).collect();
-            s.data.nodes.retain(|n| !stale.contains(&n.id));
-            if s.data.helper_device.is_some_and(|h| stale.contains(&h)) {
-                s.data.helper_device = None;
-            }
+            s.remove_nodes(&stale);
             s.save()?;
             for (id, name) in names {
                 s.audit(retail_proto::api::AuditEntry {
@@ -975,13 +1222,164 @@ impl Db {
         self.inner.lock().unwrap().data.acl.clone()
     }
 
+    /// What decides who reaches whom: groups, and the rules that narrow them
+    pub fn access(&self) -> (Vec<Group>, Option<retail_proto::acl::AclPolicy>) {
+        let s = self.inner.lock().unwrap();
+        (s.data.groups.clone(), s.data.acl.clone())
+    }
+
+    /// Changes a group, or makes one when its id is 0. Returns its id. The
+    /// administrator's own devices always reach everything.
+    pub fn set_group(&self, mut g: Group) -> Result<i64> {
+        let mut s = self.inner.lock().unwrap();
+        if g.id == group::MINE {
+            anyhow::bail!("your own devices can always do everything");
+        }
+        g.name = g.name.trim().to_string();
+        if g.id == group::GUESTS {
+            g.name.clear();
+        } else {
+            group::check_name(&g.name).map_err(anyhow::Error::msg)?;
+            let taken = |o: &Group| o.id != g.id && o.name.to_lowercase() == g.name.to_lowercase();
+            if s.data.groups.iter().any(taken) {
+                anyhow::bail!("there is a group named {:?} already", g.name);
+            }
+        }
+        let new = g.id == 0;
+        if new && s.data.groups.len() >= group::MAX_GROUPS {
+            anyhow::bail!("a network has at most {} groups", group::MAX_GROUPS);
+        }
+        if !new && !s.data.groups.iter().any(|o| o.id == g.id) {
+            anyhow::bail!("there is no group {}", g.id);
+        }
+        // Of its own members too, which a new one can only say once it exists
+        g.reach.groups = s.data.check_groups(&g.reach.groups)?;
+        g.reach.nodes.sort_unstable();
+        g.reach.nodes.dedup();
+        if let Some(id) = (g.reach.nodes.iter()).find(|id| s.node_name(**id).is_none()) {
+            anyhow::bail!("there is no device {id}");
+        }
+        if g.reach.all {
+            g.reach.groups.clear();
+            g.reach.nodes.clear();
+        }
+        while new && Group::defaults().iter().any(|d| d.id >= g.id) {
+            g.id = s.next_id();
+        }
+        let id = g.id;
+        // A program that does not know a permission turns it off, so what
+        // changed is kept in the log
+        let old = s.data.groups.iter().find(|o| o.id == id).cloned();
+        let old = old.unwrap_or_default();
+        let turned: Vec<_> = [
+            ("files", old.files, g.files),
+            ("ssh", old.ssh, g.ssh),
+            ("exit node", old.exit_node, g.exit_node),
+        ]
+        .into_iter()
+        .filter(|(_, was, is)| was != is)
+        .map(|(what, _, is)| format!("{what} {}", if is { "on" } else { "off" }))
+        .collect();
+        match s.data.groups.iter_mut().find(|o| o.id == id) {
+            Some(old) => *old = g,
+            None => s.data.groups.push(g),
+        }
+        s.save()?;
+        let mut detail = s.data.group_names(&[id]);
+        if !turned.is_empty() {
+            detail = format!("{detail}: {}", turned.join(", "));
+        }
+        s.audit(retail_proto::api::AuditEntry {
+            detail: Some(detail),
+            ..audit::entry(if new {
+                "group_created"
+            } else {
+                "group_changed"
+            })
+        });
+        Ok(id)
+    }
+
+    /// Devices in it lose what it allowed. `false` if there is no such group.
+    pub fn delete_group(&self, id: i64) -> Result<bool> {
+        let mut s = self.inner.lock().unwrap();
+        let Some(g) = s.data.groups.iter().find(|g| g.id == id) else {
+            return Ok(false);
+        };
+        if g.built_in() {
+            anyhow::bail!("this group always exists");
+        }
+        let now = now_unix();
+        let left_without =
+            |k: &KeyRec| k.groups == [id] && k.expires_at > now && (k.reusable || !k.used);
+        if s.data.keys.iter().any(left_without) {
+            anyhow::bail!("an invite adds devices to this group only: expire or change it first");
+        }
+        let name = s.data.group_names(&[id]);
+        s.data.groups.retain(|g| g.id != id);
+        for g in &mut s.data.groups {
+            g.reach.groups.retain(|x| *x != id);
+        }
+        for n in &mut s.data.nodes {
+            n.groups.retain(|x| *x != id);
+        }
+        for k in &mut s.data.keys {
+            k.groups.retain(|x| *x != id);
+        }
+        s.save()?;
+        s.audit(retail_proto::api::AuditEntry {
+            detail: Some(name),
+            ..audit::entry("group_removed")
+        });
+        Ok(true)
+    }
+
+    /// The groups a device is in, none to let it do nothing but answer.
+    /// `false` if there is no such device.
+    pub fn set_node_groups(&self, id: i64, groups: &[i64]) -> Result<bool> {
+        let mut s = self.inner.lock().unwrap();
+        let groups = s.data.check_groups(groups)?;
+        let detail = s.data.group_names(&groups);
+        let Some(n) = s.data.nodes.iter_mut().find(|n| n.id == id) else {
+            return Ok(false);
+        };
+        n.groups = groups;
+        s.save()?;
+        s.audit(retail_proto::api::AuditEntry {
+            node: Some(id),
+            name: s.node_name(id),
+            detail: Some(detail),
+            ..audit::entry("groups_changed")
+        });
+        Ok(true)
+    }
+
+    /// The groups an invite adds devices to from now on. `false` if there is
+    /// no such invite.
+    pub fn set_invite_groups(&self, id: i64, groups: &[i64]) -> Result<bool> {
+        let mut s = self.inner.lock().unwrap();
+        let groups = s.data.check_entry(groups)?;
+        let detail = s.data.group_names(&groups);
+        let Some(k) = s.data.keys.iter_mut().find(|k| k.id == id) else {
+            return Ok(false);
+        };
+        k.groups = groups;
+        s.save()?;
+        s.audit(retail_proto::api::AuditEntry {
+            invite: Some(id),
+            detail: Some(detail),
+            ..audit::entry("groups_changed")
+        });
+        Ok(true)
+    }
+
     pub fn set_acl(&self, acl: Option<retail_proto::acl::AclPolicy>) -> Result<()> {
         if let Some(a) = &acl {
             a.check().map_err(anyhow::Error::msg)?;
         }
         let mut s = self.inner.lock().unwrap();
         let detail = match &acl {
-            None => "none: every device reaches every other".to_string(),
+            None => "none: groups alone decide".to_string(),
             Some(a) => format!("{} rules", a.rules.len()),
         };
         s.data.acl = acl;
@@ -1075,13 +1473,9 @@ impl Db {
             s.data.keys.retain(|x| x.id != k);
         }
         let name = s.node_name(id);
-        let before = s.data.nodes.len();
-        s.data.nodes.retain(|n| n.id != id);
-        let deleted = s.data.nodes.len() != before;
-        if s.data.helper_device == Some(id) {
-            s.data.helper_device = None;
-        }
+        let deleted = s.data.nodes.iter().any(|n| n.id == id);
         if deleted {
+            s.remove_nodes(&[id]);
             s.save()?;
             s.audit(retail_proto::api::AuditEntry {
                 node: Some(id),
@@ -1093,6 +1487,63 @@ impl Db {
             });
         }
         Ok(deleted)
+    }
+
+    /// Revokes an invite and removes the devices that joined with it, but for
+    /// those in `keep`, in one write. Returns the ids removed, `None` if there
+    /// is no such invite.
+    pub fn remove_invited(&self, invite: i64, keep: &[i64]) -> Result<Option<Vec<i64>>> {
+        let mut s = self.inner.lock().unwrap();
+        if !s.data.keys.iter().any(|k| k.id == invite) {
+            return Ok(None);
+        }
+        let gone: Vec<i64> = s
+            .data
+            .nodes
+            .iter()
+            .filter(|n| n.invite_id == Some(invite) && !keep.contains(&n.id))
+            .map(|n| n.id)
+            .collect();
+        let names: Vec<_> = gone.iter().map(|id| (*id, s.node_name(*id))).collect();
+        s.data.keys.retain(|k| k.id != invite);
+        if !gone.is_empty() {
+            s.remove_nodes(&gone);
+        }
+        s.save()?;
+        s.audit(retail_proto::api::AuditEntry {
+            invite: Some(invite),
+            detail: Some(format!("with the devices that joined ({})", gone.len())),
+            ..audit::entry("invite_revoked")
+        });
+        for (id, name) in names {
+            s.audit(retail_proto::api::AuditEntry {
+                node: Some(id),
+                name,
+                invite: Some(invite),
+                ..audit::entry("device_removed")
+            });
+        }
+        Ok(Some(gone))
+    }
+
+    /// The removal a device has yet to confirm, if any
+    pub fn untold(&self, id: i64) -> Option<i64> {
+        let s = self.inner.lock().unwrap();
+        s.data.nodes.iter().find(|n| n.id == id)?.untold
+    }
+
+    /// A device confirmed the netmap sent after `removal`
+    pub fn told(&self, id: i64, removal: i64) -> Result<()> {
+        let mut s = self.inner.lock().unwrap();
+        let Some(n) = s.data.nodes.iter_mut().find(|n| n.id == id) else {
+            return Ok(());
+        };
+        // A later removal needs its own answer
+        if n.untold.is_none_or(|r| r > removal) {
+            return Ok(());
+        }
+        n.untold = None;
+        s.save()
     }
 }
 
@@ -1168,7 +1619,7 @@ mod tests {
         let (db, path) = temp_db().await;
         let log = path.with_extension("audit.log");
         let key = db
-            .create_preauth(false, Duration::from_secs(3600))
+            .create_preauth(false, Duration::from_secs(3600), &[group::MINE])
             .await
             .unwrap();
         let joined = db.register(&req(&key, 1)).await.unwrap();
@@ -1215,6 +1666,36 @@ mod tests {
         let _ = std::fs::remove_file(&log);
     }
 
+    /// Neither strangers nor a guest's device can fill the log
+    #[tokio::test]
+    async fn repeats_leave_room_in_the_audit_log() {
+        let (db, path) = temp_db().await;
+        let log = path.with_extension("audit.log");
+        let (_, code) = (db.set_named("friends", None, &[group::GUESTS]).await).unwrap();
+        let mut token = db.register(&req(&code, 1)).await.unwrap().token;
+        for _ in 0..100 {
+            assert!(db.register(&req("no", 2)).await.is_err());
+            let mut again = req(&code, 1);
+            again.token = Some(token);
+            token = db.register(&again).await.unwrap().token;
+        }
+        let all = crate::audit::read(&log, usize::MAX).unwrap();
+        let of = |event: &str| all.iter().filter(|e| e.event == event).count();
+        assert_eq!((of("invite_created"), of("device_joined")), (1, 1));
+        let most = REPEATS_A_DAY as usize;
+        assert_eq!((of("join_refused"), of("device_rejoined")), (most, most));
+        let last = all.last().unwrap().detail.as_deref().unwrap();
+        assert!(last.ends_with("; more of these today are not listed"));
+        // Another device's own are listed still
+        let other = db.register(&req(&code, 3)).await.unwrap();
+        let mut again = req(&code, 3);
+        again.token = Some(other.token);
+        db.register(&again).await.unwrap();
+        let all = crate::audit::read(&log, usize::MAX).unwrap();
+        assert_eq!(all.last().unwrap().node, Some(other.node_id));
+        let _ = (std::fs::remove_file(&path), std::fs::remove_file(&log));
+    }
+
     async fn temp_db() -> (Db, std::path::PathBuf) {
         let path = std::env::temp_dir().join(format!("retail-test-{}.json", random_secret()));
         (Db::open(&path).await.unwrap(), path)
@@ -1235,7 +1716,7 @@ mod tests {
     async fn mesh_change_preserves_members_and_is_atomic() {
         let (db, path) = temp_db().await;
         let key = db
-            .create_preauth(true, Duration::from_secs(60))
+            .create_preauth(true, Duration::from_secs(60), &[group::MINE])
             .await
             .unwrap();
         let a = db.register(&req(&key, 1)).await.unwrap();
@@ -1281,7 +1762,7 @@ mod tests {
     async fn mesh_change_keeps_usable_old_addresses() {
         let (db, path) = temp_db().await;
         let key = db
-            .create_preauth(true, Duration::from_secs(60))
+            .create_preauth(true, Duration::from_secs(60), &[group::MINE])
             .await
             .unwrap();
         db.set_mesh_cidr("10.87.0.0/24".parse().unwrap()).unwrap();
@@ -1310,7 +1791,7 @@ mod tests {
     async fn names_are_unique_and_kept() {
         let (db, path) = temp_db().await;
         let key = db
-            .create_preauth(true, Duration::from_secs(60))
+            .create_preauth(true, Duration::from_secs(60), &[group::MINE])
             .await
             .unwrap();
         let host = |name: &str, byte: u8| RegisterRequest {
@@ -1361,11 +1842,75 @@ mod tests {
         let _ = std::fs::remove_file(path);
     }
 
+    /// A full network takes no new device, but those in it can join again
+    #[tokio::test]
+    async fn a_network_can_be_full() {
+        let (db, path) = temp_db().await;
+        let long = Duration::from_secs(60);
+        let key = db.create_preauth(true, long, &[group::MINE]).await.unwrap();
+        let a = db.register(&req(&key, 1)).await.unwrap();
+        {
+            let mut s = db.inner.lock().unwrap();
+            let first = s.data.nodes[0].clone();
+            for i in 1..MAX_NODES as u32 {
+                let mut n = first.clone();
+                n.id = s.next_id();
+                n.ip = Ipv4Addr::from(u32::from(first.ip) + i);
+                n.node_key.0[..4].copy_from_slice(&i.to_be_bytes());
+                n.label = format!("n{i}");
+                n.invite_id = None;
+                s.data.nodes.push(n);
+            }
+        }
+        let refused = db.register(&req(&key, 2)).await;
+        assert!(matches!(refused, Err(RegisterError::NetworkFull)));
+        let phone = db.set_wireguard(None, "phone", Key([7; 32]), req(&key, 1).node_key, &[1]);
+        assert!(phone.unwrap_err().to_string().contains("at most"));
+        // The hosting device, new after its backup was restored elsewhere
+        let own = db.create_host_key(long).await.unwrap();
+        let host = db.register(&req(&own, 3)).await.unwrap();
+        assert!(db.delete_node(host.node_id, false).await.unwrap());
+        let again = RegisterRequest {
+            token: Some(a.token.clone()),
+            ..req(&key, 1)
+        };
+        assert_eq!(db.register(&again).await.unwrap().ip, a.ip);
+        assert!(db.delete_node(a.node_id, false).await.unwrap());
+        assert_eq!(db.register(&req(&key, 2)).await.unwrap().ip, a.ip);
+        let _ = std::fs::remove_file(path);
+    }
+
+    /// One invite is for so many devices, however long it is valid. Those that
+    /// joined can join again, and one that is removed makes room.
+    #[tokio::test]
+    async fn an_invite_can_be_full() {
+        let (db, path) = temp_db().await;
+        let long = Duration::from_secs(60);
+        let key = db.create_preauth(true, long, &[group::MINE]).await.unwrap();
+        let mut last = None;
+        for i in 0..MAX_PER_INVITE as u8 {
+            last = Some(db.register(&req(&key, i)).await.unwrap());
+        }
+        let last = last.unwrap();
+        let refused = db.register(&req(&key, 200)).await;
+        assert!(matches!(refused, Err(RegisterError::InviteFull)));
+        let again = RegisterRequest {
+            token: Some(last.token.clone()),
+            ..req(&key, MAX_PER_INVITE as u8 - 1)
+        };
+        assert_eq!(db.register(&again).await.unwrap().ip, last.ip);
+        let other = db.create_preauth(true, long, &[group::MINE]).await.unwrap();
+        db.register(&req(&other, 200)).await.unwrap();
+        assert!(db.delete_node(last.node_id, false).await.unwrap());
+        db.register(&req(&key, 201)).await.unwrap();
+        let _ = std::fs::remove_file(path);
+    }
+
     #[tokio::test]
     async fn register_allocates_and_reuses_ips() {
         let (db, path) = temp_db().await;
         let key = db
-            .create_preauth(true, Duration::from_secs(60))
+            .create_preauth(true, Duration::from_secs(60), &[group::MINE])
             .await
             .unwrap();
 
@@ -1432,7 +1977,7 @@ mod tests {
     async fn single_use_and_expired_keys() {
         let (db, path) = temp_db().await;
         let once = db
-            .create_preauth(false, Duration::from_secs(60))
+            .create_preauth(false, Duration::from_secs(60), &[group::MINE])
             .await
             .unwrap();
         assert!(db.register(&req(&once, 1)).await.is_ok());
@@ -1442,7 +1987,7 @@ mod tests {
         ));
 
         let expired = db
-            .create_preauth(true, Duration::from_secs(0))
+            .create_preauth(true, Duration::from_secs(0), &[group::MINE])
             .await
             .unwrap();
         assert!(matches!(
@@ -1460,7 +2005,7 @@ mod tests {
     async fn concurrent_registrations_and_writes() {
         let (db, path) = temp_db().await;
         let key = db
-            .create_preauth(true, Duration::from_secs(60))
+            .create_preauth(true, Duration::from_secs(60), &[group::MINE])
             .await
             .unwrap();
         let first = db.register(&req(&key, 200)).await.unwrap();
@@ -1497,11 +2042,11 @@ mod tests {
     #[tokio::test]
     async fn named_invites_regenerate_and_keep_devices() {
         let (db, _dir) = temp_db().await;
-        let (id1, old) = db.set_named("family", None).await.unwrap();
+        let (id1, old) = db.set_named("family", None, &[group::MINE]).await.unwrap();
         assert!(db.register(&req(&old, 1)).await.is_ok());
         assert!(db.register(&req(&old, 2)).await.is_ok(), "reusable");
         let (id2, new) = db
-            .set_named("family", Some(Duration::from_secs(3600)))
+            .set_named("family", Some(Duration::from_secs(3600)), &[group::MINE])
             .await
             .unwrap();
         assert!(
@@ -1519,7 +2064,7 @@ mod tests {
         );
         assert_eq!(db.named_secret(id1).await.unwrap(), None);
         assert_eq!(db.named_secret(id2).await.unwrap(), Some(new.clone()));
-        let (_, work) = db.set_named("work", None).await.unwrap();
+        let (_, work) = db.set_named("work", None, &[group::MINE]).await.unwrap();
         assert!(
             db.register(&req(&work, 4)).await.is_ok(),
             "several names coexist"
@@ -1541,10 +2086,64 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_invite_goes_with_the_devices_that_joined() {
+        let (db, path) = temp_db().await;
+        let (_, old) = db.set_named("family", None, &[group::MINE]).await.unwrap();
+        let a = db.register(&req(&old, 1)).await.unwrap().node_id;
+        // A new code: the device of the old one still belongs to the invite
+        let (family, new) = db.set_named("family", None, &[group::MINE]).await.unwrap();
+        let b = db.register(&req(&new, 2)).await.unwrap().node_id;
+        let kept = db.register(&req(&new, 3)).await.unwrap().node_id;
+        let (_, work) = db.set_named("work", None, &[group::MINE]).await.unwrap();
+        let other = db.register(&req(&work, 4)).await.unwrap().node_id;
+        db.set_helper_device(Some(b)).unwrap();
+        let rows = db.list_preauth().await.unwrap();
+        assert_eq!(rows.iter().find(|r| r.id == family).unwrap().uses, 3);
+        for id in [a, kept, other] {
+            db.touch(id).await.unwrap();
+        }
+        let never = db.register(&req(&work, 7)).await.unwrap().node_id;
+
+        assert_eq!(db.remove_invited(999, &[]).unwrap(), None);
+        assert_eq!(db.all_nodes().await.unwrap().len(), 5);
+        assert_eq!(
+            db.remove_invited(family, &[kept]).unwrap(),
+            Some(vec![a, b])
+        );
+        assert_eq!(db.helper_device(), None);
+        assert!(matches!(
+            db.register(&req(&new, 5)).await,
+            Err(RegisterError::InvalidAuthKey)
+        ));
+
+        // Who is left has yet to confirm, also after a restart
+        let db = Db::open(&path).await.unwrap();
+        let nodes = db.all_nodes().await.unwrap();
+        assert_eq!(
+            nodes.iter().map(|n| (n.id, n.untold)).collect::<Vec<_>>(),
+            [(kept, true), (other, true), (never, false)]
+        );
+        let first = db.untold(kept).unwrap();
+        db.told(other, first).unwrap();
+        assert_eq!(db.untold(other), None);
+        // An answer to an earlier removal does not count for a later one
+        assert!(db.delete_node(other, false).await.unwrap());
+        let second = db.untold(kept).unwrap();
+        db.told(kept, first).unwrap();
+        assert_eq!(db.untold(kept), Some(second));
+        db.told(kept, second).unwrap();
+        assert_eq!(db.untold(kept), None);
+        // Who joins later has nothing to hear of
+        let late = db.register(&req(&work, 6)).await.unwrap().node_id;
+        assert_eq!(db.untold(late), None);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
     async fn keeping_forever_needs_the_same_device() {
         let (db, _path) = temp_db().await;
         let key = db
-            .create_preauth(true, Duration::from_secs(60))
+            .create_preauth(true, Duration::from_secs(60), &[group::MINE])
             .await
             .unwrap();
         db.set_expiry_settings(Some(30), None).unwrap();
@@ -1574,7 +2173,7 @@ mod tests {
     async fn helper_exemption_ends_with_the_role() {
         let (db, path) = temp_db().await;
         let key = db
-            .create_preauth(true, Duration::from_secs(60))
+            .create_preauth(true, Duration::from_secs(60), &[group::MINE])
             .await
             .unwrap();
         let a = db.register(&req(&key, 2)).await.unwrap();
@@ -1627,7 +2226,7 @@ mod tests {
     async fn key_expiry_and_inactive_devices() {
         let (db, path) = temp_db().await;
         let key = db
-            .create_preauth(true, Duration::from_secs(60))
+            .create_preauth(true, Duration::from_secs(60), &[group::MINE])
             .await
             .unwrap();
         let host = db.create_host_key(Duration::from_secs(60)).await.unwrap();
@@ -1739,5 +2338,192 @@ mod tests {
     fn hostnames() {
         assert_eq!(sanitize_hostname("DESKTOP_ABC.local"), "desktop-abc-local");
         assert_eq!(sanitize_hostname("--"), "node");
+    }
+    #[tokio::test]
+    async fn data_from_before_groups_keeps_working_as_it_did() {
+        let dir = std::env::temp_dir().join(format!("retail-groups-old-{}", random_secret()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("retail.json");
+        let db = Db::open(&path).await.unwrap();
+        let mine = [group::MINE];
+        let (_, code) = db.set_named("family", None, &mine).await.unwrap();
+        db.register(&req(&code, 1)).await.unwrap();
+        drop(db);
+        // As an older version wrote it
+        let mut v: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        v.as_object_mut().unwrap().remove("groups");
+        for list in ["nodes", "keys"] {
+            for x in v[list].as_array_mut().unwrap() {
+                assert!(x.as_object_mut().unwrap().remove("groups").is_some());
+            }
+        }
+        std::fs::write(&path, serde_json::to_vec(&v).unwrap()).unwrap();
+        let db = Db::open(&path).await.unwrap();
+        assert_eq!(db.access().0, Group::defaults());
+        db.register(&req(&code, 2)).await.unwrap();
+        let nodes = db.all_nodes().await.unwrap();
+        assert!(nodes.len() == 2 && nodes.iter().all(|n| n.groups == mine));
+
+        // Only once: a device taken out of every group stays out
+        assert!(db.set_node_groups(nodes[0].id, &[]).unwrap());
+        drop(db);
+        let db = Db::open(&path).await.unwrap();
+        assert!(db.all_nodes().await.unwrap()[0].groups.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn groups_from_before_terminals_are_kept() {
+        let dir = std::env::temp_dir().join(format!("retail-groups-ssh-{}", random_secret()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("retail.json");
+        let db = Db::open(&path).await.unwrap();
+        let games = Group {
+            name: "Games".into(),
+            files: true,
+            ssh: true,
+            ..Default::default()
+        };
+        let games = db.set_group(games).unwrap();
+        let ssh = |db: &Db| -> Vec<_> { db.access().0.iter().map(|g| (g.id, g.ssh)).collect() };
+        let on = [(group::MINE, true), (group::GUESTS, false), (games, true)];
+        assert_eq!(ssh(&db), on);
+        // A backup is what is saved, and so is what it is restored to
+        let backup = db.snapshot().unwrap();
+        check(&backup).unwrap();
+        drop(db);
+        std::fs::write(&path, &backup).unwrap();
+        let db = Db::open(&path).await.unwrap();
+        assert_eq!(ssh(&db), on);
+        let mut groups = db.access().0;
+        drop(db);
+
+        let mut v: serde_json::Value = serde_json::from_slice(&backup).unwrap();
+        for g in v["groups"].as_array_mut().unwrap() {
+            assert!(g.as_object_mut().unwrap().remove("ssh").is_some());
+        }
+        let old = serde_json::to_vec(&v).unwrap();
+        check(&old).unwrap();
+        std::fs::write(&path, old).unwrap();
+        let db = Db::open(&path).await.unwrap();
+        groups[2].ssh = false;
+        assert_eq!(db.access().0, groups);
+
+        // A program that does not know the field turns it off, never on, and
+        // the log says so
+        groups[2].ssh = true;
+        db.set_group(groups[2].clone()).unwrap();
+        let mut v = serde_json::to_value(&groups[2]).unwrap();
+        assert!(v.as_object_mut().unwrap().remove("ssh").is_some());
+        db.set_group(serde_json::from_value(v.clone()).unwrap())
+            .unwrap();
+        assert_eq!(ssh(&db)[2], (games, false));
+        db.set_group(serde_json::from_value(v).unwrap()).unwrap();
+        let log = crate::audit::read(&dir.join("retail.audit.log"), 100).unwrap();
+        let said: Vec<_> = log.iter().filter_map(|e| e.detail.as_deref()).collect();
+        assert_eq!(
+            said,
+            [
+                "Games: files on, ssh on",
+                "Games: ssh on",
+                "Games: ssh off",
+                "Games"
+            ]
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_invite_says_which_groups_its_devices_go_in() {
+        let dir = std::env::temp_dir().join(format!("retail-groups-{}", random_secret()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = Db::open(&dir.join("retail.json")).await.unwrap();
+        let hour = Duration::from_secs(3600);
+        assert!(db.create_preauth(true, hour, &[]).await.is_err());
+        assert!(db.create_preauth(true, hour, &[99]).await.is_err());
+        assert!(db.set_named("friends", None, &[]).await.is_err());
+
+        let named = |name: &str| Group {
+            name: name.into(),
+            ..Default::default()
+        };
+        let games = db.set_group(named(" Games ")).unwrap();
+        assert!(games > group::GUESTS);
+        for bad in ["games", "mine", ""] {
+            assert!(db.set_group(named(bad)).is_err(), "{bad:?}");
+        }
+        let (friends, code) = db
+            .set_named("friends", None, &[games, group::GUESTS, games])
+            .await
+            .unwrap();
+        let first = db.register(&req(&code, 1)).await.unwrap();
+        let groups_of = async |id: i64| {
+            let nodes = db.all_nodes().await.unwrap();
+            nodes.into_iter().find(|n| n.id == id).unwrap().groups
+        };
+        assert_eq!(groups_of(first.node_id).await, [group::GUESTS, games]);
+
+        // A new code keeps the groups; a device keeps its own on rejoining
+        let (friends, code) = {
+            let (id, code) = db.set_named("friends", None, &[]).await.unwrap();
+            assert_ne!(id, friends);
+            (id, code)
+        };
+        let list = db.list_preauth().await.unwrap();
+        assert_eq!(list[0].groups, [group::GUESTS, games]);
+        db.set_node_groups(first.node_id, &[group::GUESTS]).unwrap();
+        let again = RegisterRequest {
+            token: Some(first.token.clone()),
+            ..req(&code, 1)
+        };
+        db.register(&again).await.unwrap();
+        assert_eq!(groups_of(first.node_id).await, [group::GUESTS]);
+
+        // Reaching a device or a group ends with it
+        let mut g = named("Games");
+        g.id = games;
+        g.reach.nodes = vec![first.node_id];
+        g.reach.groups = vec![games];
+        db.set_group(g.clone()).unwrap();
+        g.reach.nodes = vec![first.node_id + 1000];
+        assert!(db.set_group(g).is_err(), "no such device");
+        db.delete_node(first.node_id, false).await.unwrap();
+        let find = |id: i64| db.access().0.into_iter().find(|g| g.id == id);
+        assert!(find(games).unwrap().reach.nodes.is_empty());
+
+        // An invite never ends up without a group
+        assert!(db.set_invite_groups(friends, &[games]).unwrap());
+        assert!(db.set_invite_groups(friends, &[]).is_err());
+        assert!(!db.set_invite_groups(friends + 1000, &[games]).unwrap());
+        assert!(db.delete_group(games).is_err());
+        db.set_invite_groups(friends, &[games, group::GUESTS])
+            .unwrap();
+        let late = db.register(&req(&code, 2)).await.unwrap();
+        assert!(db.delete_group(games).unwrap());
+        assert!(!db.delete_group(games).unwrap());
+        assert_eq!(groups_of(late.node_id).await, [group::GUESTS]);
+        assert_eq!(db.list_preauth().await.unwrap()[0].groups, [group::GUESTS]);
+
+        // The two built-in ones stay, and the administrator's stays as it is
+        for id in [group::MINE, group::GUESTS] {
+            assert!(db.delete_group(id).is_err());
+        }
+        let mut mine = Group::defaults().remove(0);
+        mine.ssh = false;
+        assert!(db.set_group(mine).is_err());
+        assert_eq!(find(group::MINE).unwrap(), Group::defaults()[0]);
+        let guests = Group {
+            id: group::GUESTS,
+            name: "renamed".into(),
+            exit_node: true,
+            ssh: true,
+            ..Default::default()
+        };
+        db.set_group(guests).unwrap();
+        let guests = find(group::GUESTS).unwrap();
+        assert!(guests.name.is_empty() && !guests.files);
+        assert!(guests.exit_node && guests.ssh);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

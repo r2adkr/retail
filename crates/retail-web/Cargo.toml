@@ -14,5 +14,6 @@ rand.workspace = true
 qrcode = { version = "0.14", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
+socket2 = "0.6.5"
 tokio.workspace = true
 tracing.workspace = true

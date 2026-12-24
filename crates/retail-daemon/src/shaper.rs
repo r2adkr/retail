@@ -2,7 +2,10 @@
 //! so the queue is not in the router, where a download fills it and every
 //! packet behind waits (bufferbloat). Over the limit, big packets are dropped
 //! and their TCP senders slow down; small ones (games, calls, ACKs, DNS) still
-//! go, within a bounded debt.
+//! go, within a bounded debt. TCP leaves the last quarter of the allowance
+//! alone: a video over UDP comes in bursts, and what is dropped of it is
+//! missing from the picture. Not beside a download over UDP (QUIC), which
+//! takes the whole line and would leave TCP next to nothing.
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -20,6 +23,8 @@ pub struct Limiter {
 struct Bucket {
     tokens: f64,
     last: Instant,
+    /// Bytes other than TCP in about the last second
+    other: f64,
 }
 
 impl Default for Limiter {
@@ -29,6 +34,7 @@ impl Default for Limiter {
             bucket: Mutex::new(Bucket {
                 tokens: 0.0,
                 last: Instant::now(),
+                other: 0.0,
             }),
         }
     }
@@ -43,6 +49,7 @@ impl Limiter {
         *b = Bucket {
             tokens: burst(rate),
             last: Instant::now(),
+            other: 0.0,
         };
     }
 
@@ -50,12 +57,18 @@ impl Limiter {
         self.rate.load(Ordering::Relaxed) != 0
     }
 
-    /// Whether a packet of `len` bytes may go now
-    pub fn allow(&self, len: usize) -> bool {
-        self.allow_at(len, Instant::now())
+    /// Whether a packet of `len` bytes may go now. `tcp`: its sender slows
+    /// down if not.
+    pub fn allow(&self, len: usize, tcp: bool) -> bool {
+        self.allow_at(len, tcp, Instant::now())
     }
 
-    fn allow_at(&self, len: usize, now: Instant) -> bool {
+    /// The same for an IPv4 packet
+    pub fn allow_packet(&self, p: &[u8]) -> bool {
+        self.allow(p.len(), p.get(9) == Some(&6))
+    }
+
+    fn allow_at(&self, len: usize, tcp: bool, now: Instant) -> bool {
         let rate = self.rate.load(Ordering::Relaxed);
         if rate == 0 {
             return true;
@@ -65,14 +78,20 @@ impl Limiter {
         let dt = now.saturating_duration_since(b.last).as_secs_f64();
         b.last = now;
         b.tokens = (b.tokens + dt * rate as f64).min(burst);
+        b.other *= (-dt).exp();
         let len = len as f64;
         let floor = if len <= SMALL as f64 {
             -burst / 2.0
+        } else if tcp && b.other < 0.85 * rate as f64 {
+            burst / 4.0
         } else {
             0.0
         };
         if b.tokens - len >= floor {
             b.tokens -= len;
+            if !tcp {
+                b.other += len;
+            }
             true
         } else {
             false
@@ -93,13 +112,13 @@ mod tests {
     #[test]
     fn keeps_to_the_rate_and_lets_small_packets_through() {
         let l = Limiter::default();
-        assert!(l.allow(1500));
+        assert!(l.allow(1500, false));
         l.set_mbit(Some(80)); // 10 MB/s
         let t0 = Instant::now();
         // One second of 1500-byte packets offered at twice the rate
         let mut sent = 0usize;
         for i in 0..13_333 {
-            if l.allow_at(1500, t0 + Duration::from_micros(i * 75)) {
+            if l.allow_at(1500, false, t0 + Duration::from_micros(i * 75)) {
                 sent += 1500;
             }
         }
@@ -110,12 +129,77 @@ mod tests {
         );
         // Bulk is refused now, a game's packet is not
         let later = t0 + Duration::from_secs(1);
-        assert!((0..10).filter(|_| l.allow_at(1500, later)).count() <= 1);
-        assert!(l.allow_at(120, later));
+        let bulk = (0..10).filter(|_| l.allow_at(1500, false, later));
+        assert!(bulk.count() <= 1);
+        assert!(l.allow_at(120, false, later));
         // ...but small packets cannot run up an endless debt
-        let flood = (0..100_000).filter(|_| l.allow_at(120, later)).count();
+        let flood = (0..100_000)
+            .filter(|_| l.allow_at(120, false, later))
+            .count();
         assert!(flood * 120 <= burst(10_000_000) as usize, "{flood}");
         l.set_mbit(None);
-        assert!(!l.on() && l.allow(1500));
+        assert!(!l.on() && l.allow(1500, false));
+    }
+
+    /// A download from this device takes what a video over UDP leaves
+    #[test]
+    fn a_video_loses_nothing_to_tcp() {
+        for frames in [60, 0] {
+            let l = Limiter::default();
+            l.set_mbit(Some(50));
+            let (t0, us) = (Instant::now(), Duration::from_micros);
+            let (mut tcp, mut udp, mut lost) = (0u64, 0u64, 0);
+            // For 10 s: TCP at twice the rate, and 20 Mbit/s in 40 packets at once
+            let mut frame = 0;
+            for i in 0..96_000 {
+                let at = us(i * 104);
+                if frames > 0 && at >= us(frame * 1_000_000 / frames) {
+                    frame += 1;
+                    for _ in 0..40 {
+                        match l.allow_at(1050, false, t0 + at) {
+                            true => udp += 1050,
+                            false => lost += 1,
+                        }
+                    }
+                }
+                if l.allow_at(1300, true, t0 + at) {
+                    tcp += 1300;
+                }
+            }
+            assert_eq!(lost, 0, "of {frame} pictures");
+            let all = (tcp + udp) as f64;
+            assert!(all <= 62_500_000.0 + burst(6_250_000), "{all}");
+            assert!(all > 0.9 * 62_500_000.0, "{all}");
+        }
+    }
+
+    /// QUIC slows down as TCP does, once something is dropped
+    #[test]
+    fn a_download_over_udp_leaves_tcp_a_share() {
+        let l = Limiter::default();
+        l.set_mbit(Some(50));
+        let t0 = Instant::now();
+        // TCP and the other: bytes per second, what is due, when it may slow
+        // down again, and what got through
+        let mut flows = [(1e6, 0.0, 0, 0u64), (6e6, 0.0, 0, 0)];
+        for i in 0..600_000 {
+            let at = t0 + Duration::from_micros(i * 100);
+            for (n, (rate, due, again, through)) in flows.iter_mut().enumerate() {
+                *rate += 100.0;
+                *due += *rate / 10_000.0;
+                while *due >= 1300.0 {
+                    *due -= 1300.0;
+                    if l.allow_at(1300, n == 0, at) {
+                        *through += 1300;
+                    } else if i >= *again {
+                        *rate *= 0.7;
+                        *again = i + 200;
+                    }
+                }
+            }
+        }
+        let [tcp, other] = flows.map(|f| f.3 as f64);
+        assert!(tcp + other > 0.8 * 60.0 * 6_250_000.0, "{tcp} {other}");
+        assert!(tcp > 0.1 * other, "{tcp} {other}");
     }
 }

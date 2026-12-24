@@ -13,12 +13,13 @@
 //!
 //! Flags: `--install` (the raised step), `--switch` (it may leave another
 //! network), `--invite CODE` (join with this code), `--yes` (ask nothing),
-//! `--uninstall`, `--package-info`, and for tests `--prefix DIR` (install
+//! `--uninstall`, `--package-info`, `--invite-file` and `--result` (how the
+//! raised step and what started it talk), and for tests `--prefix DIR` (install
 //! under DIR), `--no-service` (start the daemon directly instead of
 //! registering it), `--no-autostart`.
 
 use std::fs::File;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -90,8 +91,11 @@ struct Opts {
     autostart: bool,
     /// The user agreed to leave the network this device is in
     switch: bool,
-    /// Given on the command line, in place of the package's
+    /// Typed, or given on the command line, in place of the package's
     invite: Option<String>,
+    /// Where the raised step finds that code: a command line can be read by
+    /// everyone on the computer while it runs, and may be logged
+    invite_file: Option<PathBuf>,
     yes: bool,
     /// The raised step writes its error here for the window that started it
     result: Option<PathBuf>,
@@ -114,6 +118,7 @@ impl Opts {
             autostart: !args.iter().any(|a| a == "--no-autostart"),
             switch: args.iter().any(|a| a == "--switch"),
             invite: value("--invite").filter(|i| !i.trim().is_empty()),
+            invite_file: value("--invite-file").map(PathBuf::from),
             yes: args.iter().any(|a| a == "--yes")
                 || std::env::var_os("RETAIL_INSTALL_YES").is_some(),
             result: value("--result").map(PathBuf::from),
@@ -121,20 +126,38 @@ impl Opts {
         }
     }
 
+    /// The code to join with: the one given, else the package's. None in the
+    /// official installer.
+    fn code<'a>(&'a self, m: &'a Manifest) -> Option<&'a str> {
+        (self.invite.as_deref()).or(Some(m.invite.as_str()).filter(|i| !i.is_empty()))
+    }
+
+    /// These for a raised step, which answers in `result`. The code goes in a
+    /// file of its own, which lasts as long as what comes with it.
+    fn raised(&self, result: &Path) -> Result<(Opts, Option<Handed>), String> {
+        let code = self.invite.as_deref().map(Handed::new).transpose()?;
+        let opts = Opts {
+            result: Some(result.to_path_buf()),
+            invite: None,
+            invite_file: code.as_ref().map(|c| c.0.clone()),
+            ..self.clone()
+        };
+        Ok((opts, code))
+    }
+
     /// Hands the same flags to the raised step
     fn forward(&self) -> Vec<String> {
         let mut out = Vec::new();
-        if let Some(p) = &self.prefix {
-            out.push("--prefix".into());
-            out.push(p.display().to_string());
-        }
-        if let Some(i) = &self.invite {
-            out.push("--invite".into());
-            out.push(i.clone());
-        }
-        if let Some(r) = &self.result {
-            out.push("--result".into());
-            out.push(r.display().to_string());
+        let paths = [
+            ("--prefix", &self.prefix),
+            ("--invite-file", &self.invite_file),
+            ("--result", &self.result),
+        ];
+        for (flag, path) in paths {
+            if let Some(p) = path {
+                out.push(flag.into());
+                out.push(p.display().to_string());
+            }
         }
         if self.yes {
             out.push("--yes".into());
@@ -146,6 +169,37 @@ impl Opts {
             out.push("--switch".into());
         }
         out
+    }
+}
+
+/// An invite code on its way to the raised step, in a file only this user
+/// (and the administrator) can read. It goes with this.
+struct Handed(PathBuf);
+
+impl Handed {
+    fn new(code: &str) -> Result<Self, String> {
+        let (mut file, path) = private_file("invite")?;
+        let handed = Handed(path);
+        (file.write_all(code.as_bytes())).map_err(|e| format!("{}: {e}", handed.0.display()))?;
+        Ok(handed)
+    }
+
+    fn read(path: &Path) -> Result<String, String> {
+        let mut o = std::fs::OpenOptions::new();
+        o.read(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::custom_flags(&mut o, libc::O_NOFOLLOW);
+        let mut code = String::new();
+        o.open(path)
+            .and_then(|f| f.take(64 << 10).read_to_string(&mut code))
+            .map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(code)
+    }
+}
+
+impl Drop for Handed {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
     }
 }
 
@@ -221,20 +275,36 @@ pub fn run(args: &[String]) -> Option<i32> {
                 }),
             );
         }
-        let r = uninstall(&opts, &me);
-        if r.is_ok() {
-            let done = tr(
-                "retail was removed from this computer. Its settings and keys stay, should you install it again.",
-            );
-            // A window on Windows (Settings → Installed apps starts it); on
-            // Linux and macOS it runs from a terminal or the package manager
-            if cfg!(windows) {
-                tell(done)
-            } else {
-                println!("{done}")
+        // The package's own script knows this code
+        if opts.service && retail_proto::programs::through_retail() {
+            eprintln!("retail: {}", retail_proto::programs::NOT_HERE);
+            // Packages before 1.4 go anyway, and leave the programs behind
+            if std::env::var_os("DPKG_MAINTSCRIPT_NAME").is_some() {
+                eprintln!("If the package is gone by then: sudo retail-tray --uninstall");
             }
+            return Some(4);
         }
-        return Some(report(r));
+        // A window on Windows (Settings → Installed apps starts it); on Linux
+        // and macOS it runs from a terminal or the package manager
+        let r = uninstall(&opts, &me);
+        let done = tr(
+            "retail was removed from this computer. Its settings and keys stay, should you install it again.",
+        );
+        return Some(match r {
+            Ok(()) if cfg!(windows) => {
+                tell(done);
+                0
+            }
+            Ok(()) => {
+                println!("{done}");
+                0
+            }
+            Err(e) if cfg!(windows) => report(Err(e)),
+            Err(e) => {
+                eprintln!("retail: {e}");
+                3
+            }
+        });
     }
     let found = package(&me);
     if args.iter().any(|a| a == "--package-info") {
@@ -254,15 +324,20 @@ pub fn run(args: &[String]) -> Option<i32> {
     }
     crate::i18n::set(crate::config::Config::load().language);
     QUIET.store(opts.yes, std::sync::atomic::Ordering::Relaxed);
-    // The command line's code, the package's, or none (the official installer)
-    if opts.invite.is_none() && !manifest.invite.is_empty() {
-        opts.invite = Some(manifest.invite.clone());
+    if let Some(f) = opts.invite_file.take() {
+        match Handed::read(&f) {
+            Ok(code) => opts.invite = Some(code),
+            Err(e) => {
+                match &opts.result {
+                    Some(f) if !opts.raised_window => write_result(f, &e),
+                    _ => tell(&e),
+                }
+                return Some(2);
+            }
+        }
     }
-    let invite = match opts
-        .invite
-        .as_deref()
-        .map(retail_proto::invite::Invite::decode)
-    {
+    let code = opts.code(&manifest);
+    let invite = match code.map(retail_proto::invite::Invite::decode) {
         None => None,
         Some(Ok(i)) => Some(i),
         Some(Err(_)) => {
@@ -412,10 +487,19 @@ pub fn run(args: &[String]) -> Option<i32> {
     Some(0)
 }
 
-/// The file the raised step answers in, made by the user beforehand under a
-/// name nobody can guess: in a shared temporary folder (Linux `/tmp`) another
-/// user's link of a known name would have root write wherever it points
+/// The file the raised step answers in, made by the user beforehand
 fn result_file(what: &str) -> Result<PathBuf, String> {
+    private_file(what).map(|(_, path)| path)
+}
+
+/// A new file for this user alone, under a name nobody can guess: in a shared
+/// temporary folder (Linux `/tmp`) another user's link of a known name would
+/// have root write wherever it points
+fn private_file(what: &str) -> Result<(File, PathBuf), String> {
+    let mut o = std::fs::OpenOptions::new();
+    o.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
     for _ in 0..8 {
         // Keys from the system's random source, new for each RandomState
         let nonce = std::hash::BuildHasher::hash_one(
@@ -423,12 +507,8 @@ fn result_file(what: &str) -> Result<PathBuf, String> {
             std::process::id(),
         );
         let path = std::env::temp_dir().join(format!("retail-{what}-{nonce:016x}.txt"));
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-        {
-            Ok(_) => return Ok(path),
+        match o.open(&path) {
+            Ok(f) => return Ok((f, path)),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(format!("{}: {e}", path.display())),
         }
@@ -439,7 +519,6 @@ fn result_file(what: &str) -> Result<PathBuf, String> {
 /// Answers in the file `result_file` made: only an existing file, and on
 /// Unix not through a link
 fn write_result(path: &Path, text: &str) {
-    use std::io::Write;
     let mut o = std::fs::OpenOptions::new();
     o.write(true).truncate(true);
     #[cfg(unix)]
@@ -459,18 +538,19 @@ const INSTALLED: &str = "installed";
 #[cfg(windows)]
 fn raised_window(me: &Path, opts: &Opts, installed: bool) -> Option<i32> {
     let result = result_file("window").ok()?;
-    let raised = Opts {
-        result: Some(result.clone()),
-        ..opts.clone()
-    };
     let mut done = false;
-    let code = elevate_with(me, "--raised-window", &raised, || {
-        if !done && std::fs::read_to_string(&result).is_ok_and(|s| s == INSTALLED) {
-            done = true;
-            after_install(opts, installed);
-        }
-    })
-    .ok()?;
+    let ended = opts.raised(&result).and_then(|(raised, _code)| {
+        elevate_with(me, "--raised-window", &raised, || {
+            if !done && std::fs::read_to_string(&result).is_ok_and(|s| s == INSTALLED) {
+                done = true;
+                after_install(opts, installed);
+            }
+        })
+    });
+    let Ok(code) = ended else {
+        let _ = std::fs::remove_file(&result);
+        return None;
+    };
     if !done && std::fs::read_to_string(&result).is_ok_and(|s| s == INSTALLED) {
         done = true;
         after_install(opts, installed);
@@ -493,14 +573,13 @@ fn install_now(me: &Path, source: &Path, m: &Manifest, opts: &Opts) -> Result<()
         return privileged(source, m, opts);
     }
     let result = result_file("install")?;
-    let raised = Opts {
-        result: Some(result.clone()),
-        yes: true,
-        ..opts.clone()
-    };
-    let code = elevate(me, &raised, || read_stage(&result))?;
+    let ended = opts.raised(&result).and_then(|(mut raised, _code)| {
+        raised.yes = true;
+        elevate(me, &raised, || read_stage(&result))
+    });
     let error = std::fs::read_to_string(&result).unwrap_or_default();
     let _ = std::fs::remove_file(&result);
+    let code = ended?;
     // Ended before its answer (killed): its last stage is no message
     let error = if error.starts_with(STAGE_PREFIX) {
         String::new()
@@ -529,6 +608,10 @@ fn after_install(opts: &Opts, installed: bool) -> bool {
     // The macOS installer stops the old tray before replacing its app bundle.
     // On the other platforms a running tray restarts itself into the new one.
     let restarts_tray = cfg!(target_os = "macos") && opts.service && opts.prefix.is_none();
+    #[cfg(target_os = "macos")]
+    if desktop && restarts_tray && retail_proto::programs::through_retail() && start_agent() {
+        return desktop;
+    }
     if desktop && (!installed || restarts_tray) {
         // Not on the installer's output, which a script may be reading to its end
         use std::process::Stdio;
@@ -611,7 +694,10 @@ fn privileged(source: &Path, m: &Manifest, o: &Opts) -> Result<(), String> {
             Path::new(crate::app_entry::APP).join("Contents/MacOS/retail-tray"),
         ])?;
     }
-    if o.service {
+    // Its end would be that of the terminal this runs in, and of this. Linux
+    // needs none: files are replaced by renaming, and registering starts it anew.
+    let through = retail_proto::programs::through_retail();
+    if o.service && !through && !cfg!(target_os = "linux") {
         // A daemon installed before is stopped by its own program
         let _ = daemon_service(&dir.join(exe("retaild")), "stop");
     }
@@ -651,6 +737,9 @@ fn privileged(source: &Path, m: &Manifest, o: &Opts) -> Result<(), String> {
     set_stage(Stage::Service, o);
     if o.service {
         daemon_service(&daemon, "register")?;
+        if through {
+            println!("{}", retail_proto::programs::SOON);
+        }
     } else {
         let state = o.prefix.as_ref().map(|p| p.join("state"));
         let mut cmd = std::process::Command::new(&daemon);
@@ -662,7 +751,7 @@ fn privileged(source: &Path, m: &Manifest, o: &Opts) -> Result<(), String> {
             .stderr(std::process::Stdio::null());
         cmd.spawn().map_err(|e| format!("starting retaild: {e}"))?;
     }
-    match &o.invite {
+    match o.code(m) {
         Some(invite) => {
             set_stage(Stage::Joining, o);
             join(invite, o.switch)
@@ -1139,6 +1228,23 @@ fn autostart(tray: &Path) -> Result<(), String> {
     std::fs::write(&file, plist).map_err(|e| e.to_string())
 }
 
+/// Has launchd start the tray app for whoever is signed in at the screen. What
+/// is started in a terminal another device opened ends with it.
+#[cfg(target_os = "macos")]
+fn start_agent() -> bool {
+    // SAFETY: a plain system call
+    let gui = format!("gui/{}", unsafe { libc::getuid() });
+    let launchctl = |args: &[&str]| {
+        std::process::Command::new("/bin/launchctl")
+            .args(args)
+            .output()
+            .is_ok_and(|o| o.status.success())
+    };
+    // Known since the last sign-in, unless it was installed after that
+    launchctl(&["kickstart", &format!("{gui}/dev.retail.tray")])
+        || agent_file().is_some_and(|f| launchctl(&["bootstrap", &gui, &f.display().to_string()]))
+}
+
 #[cfg(target_os = "macos")]
 fn remove_autostart() {
     if let Some(f) = agent_file() {
@@ -1274,10 +1380,23 @@ fn elevate(me: &Path, o: &Opts, tick: impl FnMut()) -> Result<i32, String> {
     args.extend(o.forward());
     match std::process::Command::new("pkexec").args(&args).spawn() {
         Ok(child) => wait_ticking(child, tick).map_err(|e| format!("pkexec: {e}")),
-        Err(_) => Err(format!(
-            "pkexec was not found. Run as root instead:\n  sudo {}",
-            args.join(" ")
-        )),
+        Err(_) => {
+            // Neither the answer's file nor the code's is there by then
+            let by_hand = Opts {
+                result: None,
+                invite_file: None,
+                ..o.clone()
+            };
+            args.truncate(2);
+            args.extend(by_hand.forward());
+            if o.invite_file.is_some() {
+                args.push("--invite <code>".into());
+            }
+            Err(format!(
+                "pkexec was not found. Run as root instead:\n  sudo {}",
+                args.join(" ")
+            ))
+        }
     }
 }
 
@@ -1438,6 +1557,40 @@ mod tests {
         read_stage(&f);
         assert_eq!(stage(), Stage::Service);
         let _ = std::fs::remove_file(&f);
+    }
+
+    #[test]
+    fn a_code_is_never_on_the_raised_steps_command_line() {
+        let args = |o: &Opts| o.forward().join(" ");
+        let manifest = |invite: &str| -> Manifest {
+            serde_json::from_value(serde_json::json!({
+                "invite": invite, "files": [], "base_len": 0,
+            }))
+            .unwrap()
+        };
+        let given = Opts::parse(&["--invite".into(), "retail1typed".into()]);
+        assert_eq!(given.code(&manifest("retail1packed")), Some("retail1typed"));
+        let (raised, handed) = given.raised(Path::new("answer")).unwrap();
+        let file = handed.as_ref().unwrap().0.clone();
+        assert!(!args(&raised).contains("retail1") && args(&raised).contains("--invite-file"));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        // What the raised step makes of them
+        let there = Opts::parse(&raised.forward());
+        let code = Handed::read(there.invite_file.as_ref().unwrap()).unwrap();
+        assert_eq!(code, "retail1typed");
+        drop(handed);
+        assert!(!file.exists() && Handed::read(&file).is_err());
+        // The package's own code is in the package
+        let none = Opts::parse(&[]);
+        assert_eq!(none.code(&manifest("retail1packed")), Some("retail1packed"));
+        assert_eq!(none.code(&manifest("")), None);
+        let (raised, handed) = none.raised(Path::new("answer")).unwrap();
+        assert!(handed.is_none() && !args(&raised).contains("invite"));
     }
 
     #[test]

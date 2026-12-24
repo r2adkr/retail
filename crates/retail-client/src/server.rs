@@ -7,7 +7,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use retail_proto::api::{
-    RouterState, ServerInvite, ServerNotice, ServerStatus, StatusResponse, WireguardReach,
+    RouterState, ServerInvite, ServerNode, ServerNotice, ServerStatus, StatusResponse,
+    WireguardReach,
 };
 
 use crate::i18n::{tr, trf};
@@ -118,7 +119,7 @@ pub fn invites(s: &ServerStatus) -> Vec<ServerInvite> {
     let mut list: Vec<ServerInvite> = s
         .invites
         .iter()
-        .filter(|i| i.name.is_some() || (i.expires_at > now && (!i.used || i.reusable)))
+        .filter(|i| i.name.is_some() || i.usable(now))
         .cloned()
         .collect();
     list.sort_by(|a, b| {
@@ -128,6 +129,27 @@ pub fn invites(s: &ServerStatus) -> Vec<ServerInvite> {
             .then(b.id.cmp(&a.id))
     });
     list
+}
+
+/// The devices that joined with an invite
+pub fn joined(s: &ServerStatus, invite: i64) -> impl Iterator<Item = &ServerNode> {
+    s.nodes.iter().filter(move |n| n.invite_id == Some(invite))
+}
+
+/// Names the devices that have yet to hear of a removal
+pub fn removal_note(s: &ServerStatus) -> Option<String> {
+    let hosts: Vec<_> = s
+        .nodes
+        .iter()
+        .filter(|n| n.removal_pending)
+        .map(|n| crate::groups::device(s, n))
+        .collect();
+    (!hosts.is_empty()).then(|| {
+        trf(
+            "Not told of the last removal yet: {hosts}. They will be as soon as they reach the server; until then they may still talk to the removed device directly.",
+            &[("hosts", &hosts.join(", "))],
+        )
+    })
 }
 
 pub fn invite_title(i: &ServerInvite) -> String {
@@ -171,9 +193,9 @@ pub fn phone_reach(r: WireguardReach) -> Option<String> {
 }
 
 /// Host of the server this device uses, unless it is the network hosted here
-pub fn other_network(s: &StatusResponse) -> Option<String> {
+pub fn other_network(s: &StatusResponse, hosted: &ServerStatus) -> Option<String> {
     let server = s.server.as_deref()?;
-    (!server.starts_with("https://127.0.0.1:"))
+    (!hosted.own_in_use && !server.starts_with("https://127.0.0.1:"))
         .then(|| server.split("://").nth(1).unwrap_or(server).to_string())
 }
 
@@ -257,7 +279,7 @@ pub fn last_seen(at: Option<i64>) -> String {
     }
 }
 
-fn unix_now() -> i64 {
+pub(crate) fn unix_now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_secs() as i64)
@@ -404,6 +426,7 @@ mod tests {
             created_at: 0,
             name: name.map(Into::into),
             uses: 0,
+            groups: vec![retail_proto::group::GUESTS],
         }
     }
 

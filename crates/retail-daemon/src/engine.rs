@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::io::IoSliceMut;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "android")]
@@ -58,6 +58,11 @@ const RELAY_DELAY: Duration = Duration::from_millis(1000);
 /// While relayed, how often a keepalive is sent to the direct candidates. One
 /// that gets through moves both sides back to the direct path.
 const PROBE_INTERVAL: Duration = Duration::from_secs(3);
+/// Of the handshakes that probe a lost direct path, each one this many goes
+/// by the relay. The peer keeps its last 8 sessions, and each handshake makes
+/// one there even if the answer never arrives: without this, the session that
+/// the relayed traffic uses is gone after 8 (up to 35 s of silence, measured).
+const PROOF_BY_RELAY: u32 = 4;
 /// A peer stays on the relay through idle periods (keepalives every 25 s
 /// through the relay keep it fresh) instead of flapping back to searching.
 const RELAY_STALE: Duration = Duration::from_secs(60);
@@ -250,6 +255,49 @@ fn data_receiver_index(p: &[u8]) -> Option<u32> {
     }
 }
 
+/// What terminals need to know about a device
+#[derive(Debug, Clone, PartialEq)]
+pub struct SshPeer {
+    pub key: Key,
+    pub ip: Ipv4Addr,
+    /// The first part of its name in the network
+    pub name: String,
+    /// What it calls itself, which the apps show
+    pub hostname: String,
+    pub own: bool,
+    /// We are one of the administrator's own, and it is not
+    pub guest: bool,
+    /// It may ask us for a terminal, and we it
+    pub may_ask: bool,
+    pub takes: bool,
+}
+
+impl SshPeer {
+    /// `we_own`: this device is one of the administrator's own
+    fn new(key: Key, info: &PeerInfo, we_own: bool) -> Self {
+        // Only what the server makes names of itself. Remembered names are
+        // compared with it, and it is part of commands the user is shown.
+        let name = info.dns_name.split('.').next().unwrap_or_default();
+        let name: String = (name.chars())
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+            .take(63)
+            .collect();
+        SshPeer {
+            key,
+            ip: info.ip,
+            name: match name.trim_matches('-') {
+                "" => "device".into(),
+                name => name.to_ascii_lowercase(),
+            },
+            hostname: info.hostname.clone(),
+            own: info.own,
+            guest: we_own && !info.own,
+            may_ask: info.ssh,
+            takes: info.takes_ssh,
+        }
+    }
+}
+
 struct PeerInfo {
     hostname: String,
     dns_name: String,
@@ -257,6 +305,14 @@ struct PeerInfo {
     online: bool,
     /// The peer offers to route internet traffic
     exit_node: bool,
+    /// Groups: we take no files from it, and it none from us
+    no_files: bool,
+    refuses_files: bool,
+    /// One of the administrator's own devices, as this one is
+    own: bool,
+    /// Groups: it may ask us for a terminal, and we it
+    ssh: bool,
+    takes_ssh: bool,
     candidates: Vec<SocketAddr>,
     endpoint: Option<SocketAddr>,
     /// Last authenticated packet over UDP (from `endpoint`)
@@ -274,6 +330,11 @@ struct PeerInfo {
     tx_at: Option<Instant>,
     rx_at: Option<Instant>,
     keepalive_at: Option<Instant>,
+    /// When the timer loop last looked at the counters
+    looked: Option<Instant>,
+    /// Since when we have been sending without hearing anything (at most one
+    /// tick too early)
+    unanswered: Option<Instant>,
     direct_since: Option<Instant>,
     /// Last data (not keepalives) from the peer over UDP and over the relay
     udp_data_at: Option<Instant>,
@@ -282,6 +343,8 @@ struct PeerInfo {
     /// then only proves the peer reaches us, so direct is trusted again only
     /// after a handshake answered over UDP.
     needs_proof: bool,
+    /// Handshakes sent for that
+    proofs: u32,
     ping: crate::ping::Log,
     /// Its local networks, for waking it (see `lan`)
     lan: Vec<retail_proto::api::LanPort>,
@@ -296,6 +359,15 @@ struct PeerInfo {
     via_probe: Option<Instant>,
     /// See `Peer::plain`
     plain: bool,
+}
+
+/// What to send to a relayed peer's direct addresses
+enum Probe {
+    Keepalive,
+    /// To prove both directions
+    Handshake,
+    /// One by the relay instead (see `PROOF_BY_RELAY`)
+    Renewal,
 }
 
 #[derive(PartialEq)]
@@ -377,6 +449,15 @@ impl PeerInfo {
             .map(|(k, a, _)| (k, a))
     }
 
+    /// The direct path does not work: it is used again only after a
+    /// handshake answered over UDP
+    fn distrust(&mut self) {
+        self.last_rx = None;
+        self.unanswered = None;
+        self.needs_proof = true;
+        self.proofs = 0;
+    }
+
     /// Online and reached through a relay, or about to be
     fn wants_relay(&self) -> bool {
         self.online
@@ -396,7 +477,7 @@ pub struct Peer {
     /// internet (non-mesh) source address.
     is_exit: AtomicBool,
     /// What we take from it (access rules)
-    filter: crate::filter::Filter,
+    filter: Arc<crate::filter::Filter>,
     /// Networks we reach through it (subnet routes we accepted)
     routes: RwLock<Arc<[Ipv4Net]>>,
     /// What this device passes on from it for others
@@ -409,6 +490,14 @@ pub struct Peer {
     takes: RwLock<HashMap<Ipv4Addr, Arc<crate::filter::Filter>>>,
     /// Addresses of the plain ones that this peer passes on for
     behind: RwLock<Arc<[Ipv4Addr]>>,
+}
+
+impl Peer {
+    /// A panic while it was held must not take the rest of retaild along: at
+    /// worst this tunnel shakes hands again
+    fn tunn(&self) -> MutexGuard<'_, Tunn> {
+        self.tunn.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 /// A plain WireGuard app reached through another device
@@ -466,9 +555,19 @@ impl Peer {
         }
         let mut info = self.info.lock().unwrap();
         let now = Instant::now();
+        let looked = info.looked.replace(now);
         if tx != info.tx_seen {
             info.tx_seen = tx;
             info.tx_at = Some(now);
+            // What was heard since the last look may be the answer already
+            let heard = match info.direct_ok() {
+                Some(_) => info.last_rx,
+                None => info.via.map(|(_, _, at)| at),
+            };
+            let silent = heard.is_none_or(|t| looked.is_some_and(|l| t < l));
+            if silent && info.unanswered.is_none() {
+                info.unanswered = looked;
+            }
         }
         if rx != info.rx_seen {
             info.rx_seen = rx;
@@ -476,25 +575,21 @@ impl Peer {
         }
         let recent =
             |t: Option<Instant>| t.is_some_and(|t| now.duration_since(t) < ACTIVE_KEEPALIVE);
-        let quiet_since =
-            |t: Option<Instant>| t.is_some_and(|t| now.duration_since(t) >= DIRECT_SUSPECT);
-        if info.direct_ok().is_some() && recent(info.tx_at) && quiet_since(info.last_rx) {
-            tracing::info!(peer = %info.hostname, "direct path lost; failing over to the relay");
-            info.last_rx = None;
-            // Go straight to the relay since the peer was reachable a moment ago,
-            // and trust direct again only after a handshake answered over UDP
-            info.needs_proof = true;
-            return Liveness::Lost;
-        }
-        if info.direct_ok().is_none()
-            && let Some((_, _, at)) = info.via
-            && info.tx_at.is_some_and(|t| t > at)
-            && recent(info.tx_at)
-            && quiet_since(Some(at))
-        {
-            tracing::info!(peer = %info.hostname, "relay through another device lost");
-            info.via = None;
-            return Liveness::Lost;
+        let silent = info
+            .unanswered
+            .is_some_and(|t| now.duration_since(t) >= DIRECT_SUSPECT);
+        if silent && recent(info.tx_at) {
+            if info.direct_ok().is_some() {
+                tracing::info!(peer = %info.hostname, "direct path lost; failing over to the relay");
+                // Go straight to the relay since the peer was reachable a moment ago
+                info.distrust();
+                return Liveness::Lost;
+            }
+            if info.via.take().is_some() {
+                tracing::info!(peer = %info.hostname, "relay through another device lost");
+                info.unanswered = None;
+                return Liveness::Lost;
+            }
         }
         if recent(info.rx_at) && !recent(info.tx_at) && !recent(info.keepalive_at) {
             info.keepalive_at = Some(now);
@@ -544,8 +639,12 @@ impl Peer {
                     info.udp_data_at = Some(now);
                 }
                 if info.needs_proof {
-                    return false; // See `confirm_direct`
+                    // See `confirm_direct`. Where it is now, which may be an
+                    // address only its packets tell, is where to ask.
+                    info.endpoint = Some(addr);
+                    return false;
                 }
+                info.unanswered = None;
                 let stale = !info.fresh();
                 if info.endpoint != Some(addr) || stale {
                     tracing::info!(peer = %info.hostname, src = %addr, "direct path up");
@@ -574,6 +673,10 @@ impl Peer {
                 }
                 info.relay_rx = Some(now);
                 info.via = Some((key, addr, now));
+                // Otherwise this would hide a dead direct path
+                if info.direct_ok().is_none() {
+                    info.unanswered = None;
+                }
             }
         }
         info.searching_since = None;
@@ -589,6 +692,7 @@ impl Peer {
             tracing::info!(peer = %info.hostname, src = %addr, "direct path confirmed both ways");
         }
         info.needs_proof = false;
+        info.unanswered = None;
         info.endpoint = Some(addr);
         info.last_rx = Some(now);
         info.direct_since = Some(now);
@@ -596,9 +700,8 @@ impl Peer {
     }
 
     /// While the peer is reached through the relay, says whether a direct
-    /// probe is due (and notes that one is being sent), and whether it must
-    /// be a handshake (to prove both directions) rather than a keepalive.
-    fn probe_due(&self) -> Option<bool> {
+    /// probe is due (and notes that one is being sent), and which.
+    fn probe_due(&self) -> Option<Probe> {
         let mut info = self.info.lock().unwrap();
         if !info.uses_relay()
             || info
@@ -608,7 +711,34 @@ impl Peer {
             return None;
         }
         info.last_probe = Some(Instant::now());
-        Some(info.needs_proof)
+        if !info.needs_proof {
+            return Some(Probe::Keepalive);
+        }
+        info.proofs += 1;
+        Some(if info.proofs.is_multiple_of(PROOF_BY_RELAY) {
+            Probe::Renewal
+        } else {
+            Probe::Handshake
+        })
+    }
+
+    /// The handshake that last probed a lost direct path, to be sent there
+    /// once more while there is data to send. It may have been lost itself,
+    /// and a peer that has seen it ignores the copy.
+    fn proof_again(&self) -> Option<(Vec<u8>, SocketAddr)> {
+        let info = self.info.lock().unwrap();
+        let recent = |t: Option<Instant>, d| t.is_some_and(|t| t.elapsed() < d);
+        if !info.needs_proof || !recent(info.tx_at, ACTIVE_KEEPALIVE) {
+            return None;
+        }
+        let (init, at) = info.last_init.as_ref()?;
+        (at.elapsed() < PROBE_INTERVAL).then_some((init.clone(), info.endpoint?))
+    }
+
+    /// Where the peer was before its direct path was lost
+    fn lost_endpoint(&self) -> Option<SocketAddr> {
+        let info = self.info.lock().unwrap();
+        info.endpoint.filter(|_| info.needs_proof)
     }
 
     fn ip(&self) -> Ipv4Addr {
@@ -623,17 +753,19 @@ impl Peer {
         self.behind.read().unwrap().clone()
     }
 
-    /// The access rules of a plain one, keeping the flows seen so far
-    fn set_takes(&self, takes: &[retail_proto::api::Takes]) {
-        let mut cur = self.takes.write().unwrap();
-        *cur = takes
-            .iter()
-            .map(|t| {
-                let filter = cur.get(&t.ip).cloned().unwrap_or_default();
-                filter.set(&t.accept);
-                (t.ip, filter)
-            })
-            .collect();
+    /// The access rules of a plain one, for each of the others
+    fn set_takes(
+        &self,
+        takes: &[retail_proto::api::Takes],
+        filter: impl Fn(Ipv4Addr) -> Arc<crate::filter::Filter>,
+    ) {
+        let each = (takes.iter()).flat_map(|t| t.ips.iter().map(move |ip| (*ip, &t.accept)));
+        let takes = each.map(|(ip, accept)| {
+            let filter = filter(ip);
+            filter.set(accept);
+            (ip, filter)
+        });
+        *self.takes.write().unwrap() = takes.collect();
     }
 
     fn allowed_src<'a>(
@@ -904,6 +1036,7 @@ pub struct Engine {
     tun: Tun,
     _tun_guard: crate::happy::TunGuard,
     peers: RwLock<PeerTable>,
+    filters: crate::filter::Filters,
     next_index: AtomicU32,
     pub control_connected: AtomicBool,
     stun_servers: Mutex<Vec<String>>,
@@ -966,6 +1099,11 @@ pub struct Engine {
     /// MagicDNS names of this device and its peers
     names: RwLock<crate::magicdns::Names>,
     self_dns_name: Mutex<String>,
+    /// This is one of the administrator's own devices, as the server says.
+    /// `None` until it has said.
+    self_own: Mutex<Option<bool>>,
+    /// Counts the tables of devices, after each is in use
+    pub table_changed: watch::Sender<u64>,
     /// Queries to the MagicDNS address, for `dns_loop`
     dns_queries: mpsc::Sender<Vec<u8>>,
     dns_queries_rx: Mutex<Option<mpsc::Receiver<Vec<u8>>>>,
@@ -976,6 +1114,8 @@ pub struct Engine {
     /// Forwarding for the mesh through our own network stack, where the
     /// system has no NAT (`forward`)
     forward: RwLock<Option<Arc<crate::forward::Forward>>>,
+    /// For the stages that read, until they start
+    reactors: Mutex<Option<Reactors>>,
 }
 
 impl Engine {
@@ -988,8 +1128,16 @@ impl Engine {
             cfg.ip
         );
         Self::validate_mesh_network(mesh)?;
-        let tun = Self::open_tun(&cfg)?;
-        Self::with_tun(cfg, tun)
+        Self::open(cfg)
+    }
+
+    fn open(cfg: EngineConfig) -> Result<Self> {
+        let own = Reactors::new()?;
+        let tun = {
+            let _in = own.as_ref().map(|r| r.tun.enter());
+            Self::open_tun(&cfg)?
+        };
+        Self::with_tun(cfg, tun, own)
     }
 
     #[cfg(target_os = "android")]
@@ -1026,10 +1174,12 @@ impl Engine {
             }
             tracing::info!(tso = tun.tcp_gso(), uso = tun.udp_gso(), "TUN offload");
         }
+        #[cfg(target_os = "macos")]
+        let_packets_wait(&tun);
         Ok(tun)
     }
 
-    fn with_tun(cfg: EngineConfig, tun: Tun) -> Result<Self> {
+    fn with_tun(cfg: EngineConfig, tun: Tun, own: Option<Reactors>) -> Result<Self> {
         let mesh = Ipv4Net::new(cfg.ip, cfg.prefix_len).context("invalid mesh prefix length")?;
         let (std_udp, dual_stack) = match bind_udp(cfg.listen_port) {
             Ok(v) => v,
@@ -1041,7 +1191,10 @@ impl Engine {
                 bind_udp(0)?
             }
         };
-        let udp = UdpSocket::from_std(std_udp)?;
+        let udp = {
+            let _in = own.as_ref().map(|r| r.udp.enter());
+            UdpSocket::from_std(std_udp)?
+        };
         let udp_state = UdpSocketState::new((&udp).into()).context("configuring UDP socket")?;
         set_socket_buffers(&udp);
         #[cfg(target_os = "macos")]
@@ -1098,6 +1251,7 @@ impl Engine {
             tun,
             _tun_guard: tun_guard,
             peers: RwLock::default(),
+            filters: Default::default(),
             next_index: AtomicU32::new(1),
             control_connected: AtomicBool::new(false),
             stun_servers: Mutex::default(),
@@ -1132,11 +1286,14 @@ impl Engine {
             mac1: boringtun::noise::rate_limiter::RateLimiter::new(&public, HANDSHAKE_RATE_LIMIT),
             handshake_sources: Mutex::default(),
             self_dns_name: Mutex::default(),
+            self_own: Mutex::default(),
+            table_changed: watch::Sender::new(0),
             dns_queries,
             dns_queries_rx: Mutex::new(Some(dns_queries_rx)),
             helper_role: watch::channel(false).0,
             helper_code: watch::channel(None).0,
             forward: RwLock::default(),
+            reactors: Mutex::new(own),
         })
     }
 
@@ -1176,7 +1333,7 @@ impl Engine {
     fn send_packet(&self, peer: &Peer, packet: &[u8]) {
         let mut out = vec![0u8; (packet.len() + 32).max(148)];
         let n = {
-            let mut tunn = peer.tunn.lock().unwrap();
+            let mut tunn = peer.tunn();
             let n = tunn.encapsulate(packet, &mut out).len_if_network();
             if n.is_some() {
                 tunn.note_sent(packet.len(), true);
@@ -1227,9 +1384,7 @@ impl Engine {
             let Some(back) = from.takes.read().unwrap().get(&dst).cloned() else {
                 return false;
             };
-            if back.restricted() {
-                back.outbound(packet);
-            }
+            back.outbound(packet);
         }
         if to.plain {
             let rules = to.takes.read().unwrap().get(&src).cloned();
@@ -1237,7 +1392,7 @@ impl Engine {
                 return false;
             }
         }
-        if self.upload.allow(packet.len()) {
+        if self.upload.allow_packet(packet) {
             self.send_packet(&to, packet);
         }
         true
@@ -1313,6 +1468,86 @@ impl Engine {
         let mut peers = self.peers.write().unwrap();
         *self.exit_pref.lock().unwrap() = key;
         peers.select_exit(key);
+    }
+
+    /// Whether the peer at `ip` may offer us files, as the network's groups
+    /// have it
+    pub fn takes_files_from(&self, ip: Ipv4Addr) -> bool {
+        let table = self.peers.read().unwrap();
+        table
+            .by_ip
+            .get(&ip)
+            .is_some_and(|p| !p.info.lock().unwrap().no_files)
+    }
+
+    /// The device with this key, if it is in the network at `ip` now. By key,
+    /// since the server may give an address to another device at any time.
+    #[cfg(unix)]
+    pub fn ssh_peer(&self, key: &Key, ip: Ipv4Addr) -> Option<SshPeer> {
+        let we_own = self.self_own() == Some(true);
+        let table = self.peers.read().unwrap();
+        let p = table.by_key.get(key).filter(|p| !p.plain)?;
+        let info = p.info.lock().unwrap();
+        (info.ip == ip).then(|| SshPeer::new(p.key, &info, we_own))
+    }
+
+    /// One to ask for a terminal, by its key, or by its name in the network
+    /// or address. Those are unique, unless the server is not to be trusted.
+    pub fn find_ssh_peer(&self, name: &str) -> anyhow::Result<SshPeer> {
+        let we_own = self.self_own() == Some(true);
+        let table = self.peers.read().unwrap();
+        let mut found = Vec::new();
+        for p in table.by_key.values().filter(|p| !p.plain) {
+            let info = p.info.lock().unwrap();
+            let peer = SshPeer::new(p.key, &info, we_own);
+            if p.key.to_base64() == name {
+                return Ok(peer);
+            }
+            if peer.name.eq_ignore_ascii_case(name)
+                || info.dns_name.eq_ignore_ascii_case(name)
+                || info.ip.to_string() == name
+            {
+                found.push(peer);
+            }
+        }
+        drop(table);
+        match found.len() {
+            0 => {}
+            1 => return Ok(found.remove(0)),
+            n => anyhow::bail!("{n} devices are named {name}; give its key instead"),
+        }
+        // A host name that is not the name in the network: says so if several have it
+        let (key, ..) = self.find_peer(name)?;
+        let table = self.peers.read().unwrap();
+        let p = table.by_key.get(&key).context("the device just left")?;
+        let info = p.info.lock().unwrap();
+        Ok(SshPeer::new(p.key, &info, we_own))
+    }
+
+    /// A secret only this device and `peer` can compute, for `label`. `None`
+    /// for a key that gives everyone the same.
+    pub fn secret_with(&self, peer: &Key, label: &str) -> Option<[u8; 32]> {
+        let shared = self.private.diffie_hellman(&PublicKey::from(peer.0));
+        if !shared.was_contributory() {
+            return None;
+        }
+        let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, shared.as_bytes());
+        let tag = ring::hmac::sign(&key, label.as_bytes());
+        tag.as_ref().try_into().ok()
+    }
+
+    pub fn self_own(&self) -> Option<bool> {
+        *self.self_own.lock().unwrap()
+    }
+
+    /// Whether the peer at `ip` and this device are both the administrator's
+    /// own, which only the server says
+    pub fn is_own(&self, ip: Ipv4Addr) -> bool {
+        let table = self.peers.read().unwrap();
+        table
+            .by_ip
+            .get(&ip)
+            .is_some_and(|p| p.info.lock().unwrap().own)
     }
 
     /// Finds a peer by mesh IP, node key (base64) or hostname. Hostnames are
@@ -1472,6 +1707,7 @@ impl Engine {
         );
         *self.names.write().unwrap() = names;
         *self.self_dns_name.lock().unwrap() = nm.self_node.dns_name.clone();
+        *self.self_own.lock().unwrap() = Some(nm.self_node.own);
         self.helper_role
             .send_if_modified(|h| std::mem::replace(h, nm.helper) != nm.helper);
         {
@@ -1548,7 +1784,8 @@ impl Engine {
                     .collect();
                 let plain = node.via.is_some();
                 let peer = match old.by_key.get(&node.node_key) {
-                    Some(p) if p.plain == plain => {
+                    // At another address it starts anew: the filter is the address's
+                    Some(p) if p.plain == plain && p.ip() == node.ip => {
                         let mut info = p.info.lock().unwrap();
                         let changed =
                             info.candidates != candidates || (node.online && !info.online);
@@ -1557,15 +1794,19 @@ impl Engine {
                         }
                         info.hostname = display_safe(&node.hostname);
                         info.dns_name = display_safe(&node.dns_name);
-                        info.ip = node.ip;
                         info.online = node.online;
                         info.exit_node = node.exit_node;
+                        info.no_files = node.no_files;
+                        info.refuses_files = node.refuses_files;
+                        info.own = node.own;
+                        info.ssh = node.ssh;
+                        info.takes_ssh = node.takes_ssh;
                         info.candidates = candidates;
                         info.lan = node.lan.clone();
                         info.relay = node.relay;
                         drop(info);
                         p.filter.set(&node.accept);
-                        p.set_takes(&node.takes);
+                        p.filter.set_exit(!node.no_exit);
                         *p.routes.write().unwrap() = routes.clone();
                         if changed && !plain {
                             kick.push(p.clone());
@@ -1583,6 +1824,9 @@ impl Engine {
                         p
                     }
                 };
+                if plain {
+                    peer.set_takes(&node.takes, |from| self.filters.get(from, node.ip));
+                }
                 table.by_ip.insert(node.ip, peer.clone());
                 table.by_index.insert(peer.index, peer.clone());
                 table.by_key.insert(node.node_key, peer);
@@ -1591,11 +1835,9 @@ impl Engine {
                 let Some(hub) = node.via.and_then(|k| table.by_key.get(&k)) else {
                     continue;
                 };
-                let filter = match old.behind.get(&node.ip) {
-                    Some(b) if b.key == node.node_key => b.filter.clone(),
-                    _ => Arc::default(),
-                };
+                let filter = self.filters.get(node.ip, self.self_ip);
                 filter.set(&node.accept);
+                filter.set_exit(!node.no_exit);
                 let behind = Behind {
                     key: node.node_key,
                     hostname: display_safe(&node.hostname),
@@ -1637,6 +1879,8 @@ impl Engine {
             table.select_exit(*self.exit_pref.lock().unwrap());
             *peers = table;
         }
+        // Whoever holds something open for a device looks at it again
+        self.table_changed.send_modify(|n| *n += 1);
         let state = RouteState {
             own: own_routes.to_vec(),
             accepted: accepted.iter().map(|(r, _)| *r).collect(),
@@ -1650,12 +1894,7 @@ impl Engine {
             if p.is_fresh() {
                 continue;
             }
-            let result = p
-                .tunn
-                .lock()
-                .unwrap()
-                .encapsulate(&[], &mut out)
-                .len_if_network();
+            let result = p.tunn().encapsulate(&[], &mut out).len_if_network();
             match result {
                 Some(n) => self.send_to_peer(&p, &out[..n]),
                 // A handshake is already in flight, so re-send it to the new candidates
@@ -1676,9 +1915,10 @@ impl Engine {
             index,
             None,
         );
-        let filter = crate::filter::Filter::default();
+        let filter = self.filters.get(node.ip, self.self_ip);
         filter.set(&node.accept);
-        let peer = Peer {
+        filter.set_exit(!node.no_exit);
+        Peer {
             key: node.node_key,
             index,
             tunn: Mutex::new(tunn),
@@ -1691,6 +1931,11 @@ impl Engine {
                 ip: node.ip,
                 online: node.online,
                 exit_node: node.exit_node,
+                no_files: node.no_files,
+                refuses_files: node.refuses_files,
+                own: node.own,
+                ssh: node.ssh,
+                takes_ssh: node.takes_ssh,
                 candidates,
                 endpoint: None,
                 last_rx: None,
@@ -1703,10 +1948,13 @@ impl Engine {
                 tx_at: None,
                 rx_at: None,
                 keepalive_at: None,
+                looked: None,
+                unanswered: None,
                 direct_since: None,
                 udp_data_at: None,
                 relay_data_at: None,
                 needs_proof: false,
+                proofs: 0,
                 ping: Default::default(),
                 lan: node.lan.clone(),
                 relay: node.relay,
@@ -1723,9 +1971,7 @@ impl Engine {
             plain,
             takes: RwLock::default(),
             behind: RwLock::new(Arc::from(Vec::new())),
-        };
-        peer.set_takes(&node.takes);
-        peer
+        }
     }
 
     /// Non-batched send of a handshake, keepalive or (while no path works)
@@ -1844,9 +2090,10 @@ impl Engine {
             return;
         };
         // Passed on traffic leaves over this device's line too
-        if !src.passed_on.allow(d.len()) || !self.upload.allow(d.len()) {
+        if !src.passed_on.allow(d.len(), false) || !self.upload.allow(d.len(), false) {
             return;
         }
+        retail_control::passed_on::add(d.len());
         self.send_now(
             &Self::via_datagram(VIA_FROM, &src.key, &d[VIA_HEADER..]),
             to_addr,
@@ -1959,7 +2206,7 @@ impl Engine {
     fn answer_direct(&self, peer: &Peer, addr: SocketAddr) {
         let mut out = [0u8; 64];
         let n = {
-            let mut tunn = peer.tunn.lock().unwrap();
+            let mut tunn = peer.tunn();
             if tunn.current_send_session().is_none() {
                 return;
             }
@@ -2081,7 +2328,7 @@ impl Engine {
     /// order without a reorder buffer. Buffers circulate through free lists, so
     /// the hot path does not allocate and a stage waits only when every buffer
     /// is in flight.
-    pub fn data_plane_tasks(self: &Arc<Self>) -> Vec<(&'static str, DataPlaneTask)> {
+    pub fn data_plane_tasks(self: &Arc<Self>) -> Vec<Stage> {
         let gro = self.udp_state.gro_segments().max(1);
         let slot_len = (gro * 1500).clamp(PKT_BUF, MAX_PACKET);
         let base = crate::memory::current().unwrap_or(6 << 20);
@@ -2101,7 +2348,7 @@ impl Engine {
             "data-plane buffers"
         );
         let (k, depth) = (plan.workers, plan.depth);
-        let mut tasks: Vec<(&'static str, DataPlaneTask)> = Vec::new();
+        let mut tasks: Vec<(&'static str, StageTask)> = Vec::new();
 
         let (job_free_tx, job_free_rx) = mpsc::channel::<TxJob>(k * depth);
         for _ in 0..k * depth {
@@ -2160,7 +2407,20 @@ impl Engine {
             "tun-write",
             Box::pin(self.clone().tun_write_loop(from_decrypt)),
         ));
-        tasks
+        let (mut tun, mut udp) = match self.reactors.lock().unwrap().take() {
+            Some(own) => (Some(own.tun), Some(own.udp)),
+            None => (None, None),
+        };
+        let stage = |(name, task): (&'static str, StageTask)| Stage {
+            name,
+            task,
+            reactor: match name {
+                "tun-read" => tun.take(),
+                "udp-recv" => udp.take(),
+                _ => None,
+            },
+        };
+        tasks.into_iter().map(stage).collect()
     }
 
     async fn tun_loop(
@@ -2252,7 +2512,7 @@ impl Engine {
     fn police(&self, job: &mut TxJob, n: usize) -> usize {
         let mut kept = 0;
         for j in 0..n {
-            if self.upload.allow(job.sizes[j]) {
+            if self.upload.allow_packet(&job.bufs[j][..job.sizes[j]]) {
                 job.bufs.swap(j, kept);
                 job.sizes[kept] = job.sizes[j];
                 kept += 1;
@@ -2317,13 +2577,15 @@ impl Engine {
                 continue;
             };
             let filter = behind.as_ref().map_or(&peer.filter, |b| &b.filter);
-            if filter.restricted() {
-                for j in range.clone() {
+            for j in range.clone() {
+                // What others send through this device is no flow of its own
+                let src = Ipv4Addr::from(<[u8; 4]>::try_from(&bufs[j][12..16]).unwrap());
+                if src == self.self_ip || crate::host::is_own(src) {
                     filter.outbound(&bufs[j][..sizes[j]]);
                 }
             }
             let session = {
-                let mut tunn = peer.tunn.lock().unwrap();
+                let mut tunn = peer.tunn();
                 tunn.current_send_session().map(|s| {
                     let first = s.reserve_counters(range.len() as u64);
                     tunn.note_sent(range.clone().map(|j| sizes[j]).sum(), true);
@@ -2364,7 +2626,7 @@ impl Engine {
                     }
                     None => {
                         // Without a session Tunn queues the packets and starts a handshake
-                        let mut tunn = run.peer.tunn.lock().unwrap();
+                        let mut tunn = run.peer.tunn();
                         for j in run.range.clone() {
                             let at = job.out.len();
                             job.out.resize(at + (job.sizes[j] + 32).max(148), 0);
@@ -2392,6 +2654,11 @@ impl Engine {
                 };
                 let dst = match route {
                     Route::Direct(dst) => Some(Dest::Udp(dst)),
+                    // Without the server, the way that was lost is the only
+                    // one there may be, and it may work again already
+                    Route::Relay if !self.control_connected.load(Ordering::Relaxed) => {
+                        Some(run.peer.lost_endpoint().map_or(Dest::Relay, Dest::Udp))
+                    }
                     Route::Relay => Some(Dest::Relay),
                     Route::Via(addr) => Some(Dest::Via(addr)),
                     Route::Search { .. } => None,
@@ -2783,7 +3050,7 @@ impl Engine {
             else {
                 continue;
             };
-            let session = peer.tunn.lock().unwrap().session_for(r_idx);
+            let session = peer.tunn().session_for(r_idx);
             let Some(session) = session else {
                 // Let Tunn reject an unknown or expired session
                 if self.receive(d, src, &mut b.bufs[b.len]) {
@@ -2862,10 +3129,7 @@ impl Engine {
                 }
             }
             if authenticated {
-                peer.tunn
-                    .lock()
-                    .unwrap()
-                    .note_received(r_idx, bytes, bytes > 0);
+                peer.tunn().note_received(r_idx, bytes, bytes > 0);
             }
             if proves
                 && peer.mark_rx(src, bytes > 0)
@@ -2922,12 +3186,7 @@ impl Engine {
     fn send_ping(&self, peer: &Peer, msg: crate::ping::Msg, to: Ipv4Addr) {
         let packet = crate::ping::build(msg, self.self_ip, to);
         let mut out = [0u8; 160];
-        let n = peer
-            .tunn
-            .lock()
-            .unwrap()
-            .encapsulate(&packet, &mut out)
-            .len_if_network();
+        let n = peer.tunn().encapsulate(&packet, &mut out).len_if_network();
         if let Some(n) = n {
             self.send_routed(peer, &out[..n]);
         }
@@ -3001,10 +3260,11 @@ impl Engine {
             return false;
         };
         let response = dgram.len() == 92 && dgram[..4] == [2, 0, 0, 0];
-        if out.len() < PKT_BUF {
-            out.resize(PKT_BUF, 0);
+        let need = (TUN_OFFSET + dgram.len()).max(PKT_BUF);
+        if out.len() < need {
+            out.resize(need, 0);
         }
-        let mut tunn = peer.tunn.lock().unwrap();
+        let mut tunn = peer.tunn();
         let base = out.as_ptr() as usize;
         let src_ip = match src {
             Src::Udp(addr) => Some(addr.ip()),
@@ -3104,7 +3364,7 @@ impl Engine {
                 let dst = Ipv4Addr::new(b[16], b[17], b[18], b[19]);
                 self.mesh.contains(dst)
                     || here.routes.iter().any(|r| r.contains(dst))
-                    || self.upload.allow(b.len())
+                    || self.upload.allow_packet(b)
             }
         };
         // Forwarding without the system's NAT: our stack takes what is not for this device
@@ -3217,13 +3477,7 @@ impl Engine {
             }
             if last_stats.elapsed() >= Duration::from_secs(10) {
                 last_stats = Instant::now();
-                let peers = self.peers.read().unwrap();
-                for p in peers.by_key.values() {
-                    p.filter.expire();
-                    p.takes.read().unwrap().values().for_each(|f| f.expire());
-                }
-                peers.behind.values().for_each(|b| b.filter.expire());
-                drop(peers);
+                self.filters.expire();
                 if let Some(line) = self.stats.take_line() {
                     tracing::debug!("batching: {line}");
                     tracing::debug!(
@@ -3244,7 +3498,7 @@ impl Engine {
                 .collect();
             for p in peers {
                 let (result, established, tx, rx) = {
-                    let mut tunn = p.tunn.lock().unwrap();
+                    let mut tunn = p.tunn();
                     let r = match tunn.update_timers(&mut out) {
                         TunnResult::WriteToNetwork(b) => Some(b.len()),
                         TunnResult::Err(WireGuardError::ConnectionExpired) => None,
@@ -3274,13 +3528,9 @@ impl Engine {
                 }
                 if established && p.check_liveness(tx, rx) != Liveness::Fine {
                     // Proof of life for a sender, or the first relayed packet after
-                    // a direct path was lost
-                    let n = p
-                        .tunn
-                        .lock()
-                        .unwrap()
-                        .encapsulate(&[], &mut out)
-                        .len_if_network();
+                    // a direct path was lost. `out` may hold a handshake.
+                    let mut out = [0u8; 256];
+                    let n = p.tunn().encapsulate(&[], &mut out).len_if_network();
                     if let Some(n) = n {
                         self.send_to_peer(&p, &out[..n]);
                     }
@@ -3289,23 +3539,29 @@ impl Engine {
                     self.send_to_peer(&p, &out[..n]);
                 } else if !established {
                     self.resend_init(&p);
-                } else if let Some(handshake) = p.probe_due() {
-                    // After a lost path only a handshake works as a probe,
-                    // since its UDP answer proves both directions
+                } else if let Some(probe) = p.probe_due() {
                     let n = {
-                        let mut tunn = p.tunn.lock().unwrap();
-                        if handshake {
-                            tunn.format_handshake_initiation(&mut out, true)
-                                .len_if_network()
-                        } else {
-                            tunn.encapsulate(&[], &mut out).len_if_network()
+                        let mut tunn = p.tunn();
+                        match probe {
+                            Probe::Keepalive => tunn.encapsulate(&[], &mut out),
+                            _ => tunn.format_handshake_initiation(&mut out, true),
                         }
+                        .len_if_network()
                     };
-                    if let Some(n) = n {
-                        for dst in p.candidates() {
-                            self.send_now(&out[..n], dst);
-                        }
+                    let Some(n) = n else { continue };
+                    if let Probe::Renewal = probe {
+                        self.send_to_peer(&p, &out[..n]);
+                        continue;
                     }
+                    if let Probe::Handshake = probe {
+                        let init = Some((out[..n].to_vec(), Instant::now()));
+                        p.info.lock().unwrap().last_init = init;
+                    }
+                    for dst in p.candidates() {
+                        self.send_now(&out[..n], dst);
+                    }
+                } else if let Some((init, dst)) = p.proof_again() {
+                    self.send_now(&init, dst);
                 }
             }
             self.keep_relaying_devices(&mut out);
@@ -3357,6 +3613,15 @@ impl Engine {
         }
     }
 
+    /// A connection from `addr` is dead: this device has other addresses now
+    pub fn lost_address(&self, addr: IpAddr) -> bool {
+        let Ok(now) = if_addrs::get_if_addrs() else {
+            return false;
+        };
+        !now.iter().any(|i| i.ip() == addr)
+            && !local_endpoints(0, self.dual_stack, self.mesh).is_empty()
+    }
+
     /// Sends every connected peer not heard since `since` a handshake, by all
     /// ways. Its answer proves the way it took, and gives a new session where
     /// the peer let the old one expire while this device slept.
@@ -3371,18 +3636,23 @@ impl Engine {
             .collect();
         let mut out = [0u8; 256];
         for p in peers {
-            let direct = {
-                let info = p.info.lock().unwrap();
+            let candidates = {
+                let mut info = p.info.lock().unwrap();
                 let direct = info.direct_ok().is_some();
                 let heard = info.last_rx.is_some_and(|t| t >= since)
                     || (!direct && info.relay_rx.is_some_and(|t| t >= since));
                 if heard || !info.online {
                     continue;
                 }
-                direct
+                if direct && relay && !p.plain {
+                    // Greeted there already, without an answer. A plain
+                    // WireGuard app has no other path.
+                    info.distrust();
+                }
+                direct || info.needs_proof
             };
             let n = {
-                let mut tunn = p.tunn.lock().unwrap();
+                let mut tunn = p.tunn();
                 if tunn.time_since_last_handshake().is_none() {
                     continue; // The timers are connecting it already
                 }
@@ -3391,13 +3661,10 @@ impl Engine {
             };
             let Some(n) = n else { continue };
             self.send_to_peer(&p, &out[..n]);
-            if direct {
+            if candidates {
                 // The way that worked may be gone with the old network
                 for dst in p.candidates() {
                     self.send_now(&out[..n], dst);
-                }
-                if relay {
-                    self.relay_send(&p.key, std::iter::once(&out[..n]));
                 }
             }
         }
@@ -3432,7 +3699,7 @@ impl Engine {
                 info.via_probe = Some(Instant::now());
             }
             let n = {
-                let mut tunn = p.tunn.lock().unwrap();
+                let mut tunn = p.tunn();
                 if tunn.current_send_session().is_none() {
                     continue;
                 }
@@ -3456,12 +3723,7 @@ impl Engine {
                 info.via_kept = Some(Instant::now());
             }
             // A keepalive, or a handshake when there is no session
-            let n = p
-                .tunn
-                .lock()
-                .unwrap()
-                .encapsulate(&[], out)
-                .len_if_network();
+            let n = p.tunn().encapsulate(&[], out).len_if_network();
             if let Some(n) = n {
                 self.send_to_peer(p, &out[..n]);
             }
@@ -3642,7 +3904,7 @@ impl Engine {
         let mut out: Vec<PeerStatus> = peers
             .iter()
             .map(|p| {
-                let (handshake, tx, rx, _, _) = p.tunn.lock().unwrap().stats();
+                let (handshake, tx, rx, _, _) = p.tunn().stats();
                 let info = p.info.lock().unwrap();
                 // The server cannot pass anything on to a device that is
                 // offline; only another device still might
@@ -3686,6 +3948,9 @@ impl Engine {
                     rtt_history,
                     can_wake: !info.lan.is_empty(),
                     wireguard: p.plain,
+                    refuses_files: info.refuses_files,
+                    own: info.own,
+                    takes_ssh: info.takes_ssh && !p.plain,
                 }
             })
             .collect();
@@ -3720,6 +3985,9 @@ impl Engine {
             rtt_history: Vec::new(),
             can_wake: false,
             wireguard: true,
+            refuses_files: true,
+            own: false,
+            takes_ssh: false,
         }));
         out.sort_by_key(|p| p.ip);
         out
@@ -3743,12 +4011,123 @@ pub struct RouteState {
     pub accepted: Vec<Ipv4Net>,
 }
 
-pub type DataPlaneTask = std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>>;
+type StageTask = std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>>;
 
-type Stage<T> = (mpsc::Sender<T>, mpsc::Receiver<T>);
+/// A part of the data plane, for a thread of its own
+pub struct Stage {
+    pub name: &'static str,
+    pub task: StageTask,
+    /// What tells it of packets, if that is not the main runtime
+    reactor: Option<Reactor>,
+}
+
+impl Stage {
+    /// To be called on its thread, for what to run the task on
+    pub fn prepare(&mut self) -> std::io::Result<tokio::runtime::Runtime> {
+        #[cfg(target_os = "macos")]
+        come_first();
+        match self.reactor.take().and_then(|mut own| own.0.take()) {
+            Some(own) => Ok(own),
+            None => tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build(),
+        }
+    }
+}
+
+/// Watches the device a stage reads from, on that stage's thread. Otherwise
+/// the main runtime does, and then every burst of packets waits for one of its
+/// two threads, which have ordinary priority and other work to do.
+struct Reactor(Option<tokio::runtime::Runtime>);
+
+impl Reactor {
+    fn new() -> std::io::Result<Self> {
+        let mut own = tokio::runtime::Builder::new_current_thread();
+        own.enable_all().build().map(|own| Reactor(Some(own)))
+    }
+
+    /// What is opened while this is held is watched by it
+    fn enter(&self) -> Option<tokio::runtime::EnterGuard<'_>> {
+        self.0.as_ref().map(|own| own.enter())
+    }
+}
+
+impl Drop for Reactor {
+    fn drop(&mut self) {
+        // One that no stage has taken ends on a thread of the main runtime,
+        // where it may not wait
+        if let Some(own) = self.0.take() {
+            own.shutdown_background();
+        }
+    }
+}
+
+struct Reactors {
+    tun: Reactor,
+    udp: Reactor,
+}
+
+impl Reactors {
+    /// Only where that was measured to help
+    fn new() -> Result<Option<Self>> {
+        if !cfg!(target_os = "macos") {
+            return Ok(None);
+        }
+        let own = || Reactor::new().context("starting the data plane");
+        Ok(Some(Reactors {
+            tun: own()?,
+            udp: own()?,
+        }))
+    }
+}
+
+/// Packets take little time, and wait for none: on a computer that is busy
+/// compiling, a thread of ordinary priority got its turn up to 40 ms late.
+/// This is above the programs of the user and below the system's own.
+#[cfg(target_os = "macos")]
+fn come_first() {
+    const PRIORITY: libc::c_int = 55;
+    // SAFETY: an all-zero value is valid, and it is about this thread
+    let e = unsafe {
+        let mut p: libc::sched_param = std::mem::zeroed();
+        p.sched_priority = PRIORITY;
+        libc::pthread_setschedparam(libc::pthread_self(), libc::SCHED_RR, &p)
+    };
+    if e != 0 {
+        tracing::debug!("raising a stage's priority: error {e}");
+    }
+}
+
+/// A utun device hands over one packet and then waits until it was read before
+/// it fetches the next, so there never is a second one to take along. This
+/// many may wait instead, which is as many as one send takes.
+#[cfg(target_os = "macos")]
+fn let_packets_wait(tun: &Tun) {
+    use std::os::fd::AsRawFd;
+    // net/if_utun.h: "the number of packets that can be waiting to be read
+    // from the control socket at a time"
+    const UTUN_OPT_MAX_PENDING_PACKETS: libc::c_int = 16;
+    let n = crate::apple_udp::BATCH as u32;
+    // SAFETY: a plain option of an open socket, as large as said
+    let e = unsafe {
+        libc::setsockopt(
+            tun.as_raw_fd(),
+            libc::SYSPROTO_CONTROL,
+            UTUN_OPT_MAX_PENDING_PACKETS,
+            (&raw const n).cast(),
+            size_of_val(&n) as libc::socklen_t,
+        )
+    };
+    if e != 0 {
+        let e = std::io::Error::last_os_error();
+        tracing::debug!("letting packets wait in the TUN device: {e}");
+    }
+}
+
+type Ends<T> = (mpsc::Sender<T>, mpsc::Receiver<T>);
 
 /// A bounded "full" channel plus a "free" channel pre-filled with `depth` buffers
-fn pipeline<T>(depth: usize, make: impl Fn() -> T) -> (Stage<T>, Stage<T>) {
+fn pipeline<T>(depth: usize, make: impl Fn() -> T) -> (Ends<T>, Ends<T>) {
     let full = mpsc::channel(depth);
     let free = mpsc::channel(depth);
     for _ in 0..depth {
@@ -4156,7 +4535,7 @@ fn take_token((tokens, at): &mut (f32, Instant), now: Instant) -> bool {
 
 #[cfg(all(test, target_os = "macos"))]
 #[path = "engine_sim.rs"]
-mod sim;
+pub mod sim;
 
 #[cfg(test)]
 mod tests {

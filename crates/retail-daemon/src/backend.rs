@@ -5,9 +5,11 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow};
 use boringtun::x25519::PublicKey;
+use futures_util::FutureExt;
 use retail_proto::api::{
     BackendState, InviteRequest, InviteResponse, Prefs, PrefsRequest, RegisterRequest, SelfStatus,
-    ServerStartRequest, ServerStatus, StatusResponse, UpRequest,
+    ServerStartRequest, ServerStatus, SshAccess, SshAnswer, SshDeviceRequest, SshOpen, SshOpening,
+    StatusResponse, UpRequest,
 };
 use retail_proto::route::Ipv4Net;
 use retail_proto::{Key, MESH_PREFIX_LEN};
@@ -15,9 +17,10 @@ use tokio::sync::{Mutex, mpsc, watch};
 use tokio::task::JoinSet;
 
 use crate::control;
-use crate::engine::{DataPlaneTask, Engine, EngineConfig};
+use crate::engine::{Engine, EngineConfig, Stage};
 use crate::exit::{ClientRoutes, Gateway, SubnetRoutes};
-use crate::state::Persisted;
+use crate::ssh::Caller;
+use crate::state::{Persisted, Profile};
 
 pub struct Options {
     pub state_dir: PathBuf,
@@ -47,6 +50,19 @@ struct Session {
     gateway: Arc<std::sync::Mutex<GatewayState>>,
     /// The system sends MagicDNS names to us while this lives
     _dns: Option<crate::magicdns::SystemDns>,
+}
+
+/// A terminal on another device, to be joined to the `ssh` here
+pub struct SshCarry {
+    ssh: Arc<crate::ssh::Ssh>,
+    conn: tokio::net::TcpStream,
+    stop: watch::Receiver<bool>,
+}
+
+impl SshCarry {
+    pub async fn run(self, local: impl tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin) {
+        self.ssh.carry(local, self.conn, self.stop).await;
+    }
 }
 
 struct GatewayState {
@@ -93,6 +109,9 @@ pub struct Backend {
     pub updater: Arc<crate::update::Updater>,
     usage: crate::usage::Usage,
     files: Arc<crate::files::Files>,
+    ssh: Arc<crate::ssh::Ssh>,
+    #[cfg(target_os = "macos")]
+    steady_wifi: std::sync::Mutex<crate::awdl::Steady<crate::awdl::System>>,
     /// An administrator asked the daemon to exit (`POST /shutdown`)
     pub stop_requested: tokio::sync::Notify,
     /// Held while a stopped session winds down, so the next one waits for
@@ -127,8 +146,14 @@ impl Backend {
         let usage = crate::usage::Usage::load(&opts.state_dir);
         let device_port = crate::device_port::DevicePort::default();
         device_port.set_wanted(persisted.prefs.open_router_port);
+        let ssh = Arc::new(crate::ssh::Ssh::new(&opts.state_dir));
         let (events, events_rx) = mpsc::unbounded_channel();
         Ok(Backend {
+            #[cfg(target_os = "macos")]
+            steady_wifi: std::sync::Mutex::new(crate::awdl::Steady::new(
+                crate::awdl::System,
+                &opts.state_dir,
+            )),
             opts,
             state_path,
             persisted: Arc::new(Mutex::new(persisted)),
@@ -144,6 +169,7 @@ impl Backend {
             updater,
             usage,
             files: Arc::default(),
+            ssh,
             stop_requested: tokio::sync::Notify::new(),
             teardown: Mutex::new(()),
             last_status: std::sync::Mutex::default(),
@@ -238,6 +264,52 @@ impl Backend {
     }
 
     /// Brings the tunnel back up after a restart if the user left it up
+    /// An exit node that could not be used when the session started (the
+    /// computer had no network yet, say) is tried again. Until then the
+    /// internet is reached directly, whatever the setting says.
+    pub fn spawn_exit_retry(self: &Arc<Self>) {
+        const DELAY: Duration = Duration::from_secs(5);
+        let me = self.clone();
+        tokio::spawn(async move {
+            let mut delay = DELAY;
+            loop {
+                tokio::time::sleep(delay).await;
+                delay = match me.retry_exit().await {
+                    Some(Err(_)) => (delay * 2).min(Duration::from_secs(60)),
+                    _ => DELAY,
+                };
+            }
+        });
+    }
+
+    /// `None` if there is nothing to do
+    async fn retry_exit(&self) -> Option<Result<()>> {
+        let p = self.persisted.lock().await;
+        let mut session = self.session.lock().await;
+        let s = session.as_mut()?;
+        if p.prefs.exit_node.is_none() || s.exit_routes.is_some() {
+            return None;
+        }
+        let r = crate::waiting(|| {
+            apply_exit_prefs(&s.engine, &mut s.exit_routes, &s.gateway, &p.prefs)
+        });
+        let mut last = self.last_error.lock().unwrap();
+        match &r {
+            Ok(()) => {
+                tracing::info!("internet traffic goes through the exit node now");
+                last.take_if(|e| e.starts_with(EXIT_FAILED));
+            }
+            Err(e) => {
+                let e = format!("{e:#}");
+                if last.as_ref() != Some(&e) {
+                    tracing::warn!("{e}");
+                    *last = Some(e);
+                }
+            }
+        }
+        Some(r)
+    }
+
     pub async fn start_if_wanted(&self) -> Result<()> {
         let p = self.persisted.lock().await;
         if p.want_running && p.token.is_some() && self.session.lock().await.is_none() {
@@ -446,7 +518,9 @@ impl Backend {
         }
         let _ = std::fs::remove_dir_all(helper_dir(&self.opts.state_dir, &p));
         p.clear_current();
+        self.show(&p, None);
         p.save(&self.state_path)?;
+        self.ssh.keep(&p.public_keys());
         self.set_error(None);
         Ok(())
     }
@@ -491,7 +565,113 @@ impl Backend {
         if p.saved.len() == before {
             anyhow::bail!("{server} is not a saved server");
         }
-        p.save(&self.state_path)
+        p.save(&self.state_path)?;
+        self.ssh.keep(&p.public_keys());
+        Ok(())
+    }
+
+    /// This device's key in the current network, and its session if it is
+    /// connected
+    async fn ssh_session(&self) -> Result<(Key, Option<(Arc<Engine>, watch::Receiver<bool>)>)> {
+        let p = self.persisted.lock().await;
+        let me = p.token.as_ref().and_then(|_| p.public_key());
+        let session = self.session.lock().await;
+        let session = session.as_ref();
+        Ok((
+            me.context("not in a network")?,
+            session.map(|s| (s.engine.clone(), s.stop.subscribe())),
+        ))
+    }
+
+    /// The same for what the user decides here. That does not wait until
+    /// joining or leaving a network is done, which can take a while with
+    /// terminals still open.
+    async fn ssh_deciding(&self) -> Result<(Key, Option<Arc<Engine>>)> {
+        let wait = tokio::time::sleep(Duration::from_millis(200));
+        let session = tokio::select! {
+            s = self.ssh_session() => Some(s?),
+            _ = wait => None,
+        };
+        let session = match (session, self.shown_as()) {
+            // The network the user sees meanwhile, not the one being joined
+            (None, Some(me)) => return Ok((me, None)),
+            (None, None) => self.ssh_session().await?,
+            (Some(s), _) => s,
+        };
+        Ok((session.0, session.1.map(|(engine, _)| engine)))
+    }
+
+    /// This device's key in the network that `status` tells of while the
+    /// settings are locked
+    fn shown_as(&self) -> Option<Key> {
+        let last = self.last_status.lock().unwrap();
+        last.as_ref()?.self_node.as_ref().map(|n| n.node_key)
+    }
+
+    pub async fn ssh_access(&self, caller: Caller, req: SshAccess) -> Result<()> {
+        let (me, _) = self.ssh_deciding().await?;
+        self.ssh.set_access(&me, caller, req).await
+    }
+
+    pub async fn ssh_device(&self, caller: Caller, req: SshDeviceRequest) -> Result<()> {
+        let (me, engine) = self.ssh_deciding().await?;
+        let engine = engine.as_deref();
+        self.ssh
+            .set_device(&me, caller, &req.device, engine, req.action)
+    }
+
+    pub async fn ssh_answer(&self, caller: Caller, id: u64, answer: SshAnswer) -> Result<()> {
+        let (me, _) = self.ssh_deciding().await?;
+        self.ssh.answer(&me, caller, id, answer)
+    }
+
+    pub fn ssh_end(&self, id: u64) {
+        self.ssh.end_session(id);
+    }
+
+    /// Asks a device for a terminal. The steps come out of the receiver, and
+    /// dropping that gives up.
+    pub async fn ssh_open(&self, req: SshOpen) -> Result<mpsc::Receiver<SshOpening>> {
+        let (me, session) = self.ssh_session().await?;
+        let (engine, mut stop) = session.context("not connected")?;
+        let (tell, steps) = mpsc::channel(4);
+        let ssh = self.ssh.clone();
+        tokio::spawn(async move {
+            let opened = tokio::select! {
+                o = ssh.open(&engine, &me, req, &tell) => o,
+                _ = stop.wait_for(|s| *s) => Err(anyhow::anyhow!("disconnected")),
+            };
+            drop(engine);
+            let last = opened.map_or_else(crate::ssh::failed, SshOpening::Ready);
+            let _ = tell.send(last).await;
+        });
+        Ok(steps)
+    }
+
+    /// The connection a ticket is for, and what ends it
+    pub async fn ssh_take(&self, ticket: &str) -> Result<SshCarry> {
+        let (_, session) = self.ssh_session().await?;
+        let (_, stop) = session.context("not connected")?;
+        let conn = self
+            .ssh
+            .take(ticket)
+            .context("this has been used or is too late")?;
+        Ok(SshCarry {
+            ssh: self.ssh.clone(),
+            conn,
+            stop,
+        })
+    }
+
+    /// Whether a terminal is open, from here or on this device
+    pub fn ssh_in_use(&self) -> bool {
+        self.ssh.in_use()
+    }
+
+    /// Whether something would break if the daemon ended now: a terminal, or
+    /// a file on its way here
+    pub fn in_use(&self) -> bool {
+        self.ssh_in_use() || self.files.in_use()
     }
 
     /// Changes user settings, applied at once when the tunnel is up
@@ -536,6 +716,12 @@ impl Backend {
         }
         if let Some(on) = req.relay_for_others {
             prefs.relay_for_others = on;
+        }
+        if let Some(on) = req.steady_wifi {
+            if on && !cfg!(target_os = "macos") {
+                anyhow::bail!("only a Mac needs this: its AirDrop interrupts Wi-Fi");
+            }
+            prefs.steady_wifi = on;
         }
         if let Some(proxy) = req.proxy.as_deref().map(str::trim) {
             prefs.proxy = match proxy {
@@ -615,8 +801,8 @@ impl Backend {
         if req.proxy.is_some() {
             crate::proxy::set_preference(p.prefs.proxy.as_deref(), p.prefs.proxy_sign_in);
         }
-        if start_update && self.updater.status().available {
-            let _ = self.updater.start_install();
+        if start_update {
+            self.updater.look.notify_one();
         }
         self.device_port.set_wanted(p.prefs.open_router_port);
         Ok(())
@@ -632,24 +818,16 @@ impl Backend {
         self.files.decline(id)
     }
 
-    /// The offer's connection, answered `ok`: its bytes are the file
-    pub async fn accept_file(
-        &self,
-        id: u64,
-    ) -> Result<(retail_proto::api::FileOffer, axum::body::Body)> {
-        use tokio::io::AsyncWriteExt;
-        let (offer, mut conn) = self
-            .files
-            .take(id)
-            .context("that file is no longer offered")?;
-        conn.write_all(
-            b"ok
-",
-        )
-        .await
-        .context("the sender is gone")?;
-        let size = offer.size;
-        Ok((offer, crate::files::body(conn, size)))
+    /// The offer, and the file's bytes as they come
+    pub fn accept_file(&self, id: u64) -> Result<(retail_proto::api::FileOffer, axum::body::Body)> {
+        self.files
+            .accept(id)
+            .context("that file is no longer offered")
+    }
+
+    /// The accepted file is where it belongs, whole
+    pub fn file_saved(&self, id: u64) {
+        self.files.saved(id);
     }
 
     pub async fn wake(&self, name: &str) -> Result<Vec<String>> {
@@ -666,7 +844,40 @@ impl Backend {
     }
 
     pub async fn server_status(&self) -> ServerStatus {
-        self.host.status().await
+        let mut s = self.host.status().await;
+        // The settings stay locked for a while when this device joins a network
+        let own = tokio::time::timeout(STATUS_WAIT, self.own_node()).await;
+        if let Ok(Some((id, _, in_use))) = own {
+            (s.own, s.own_in_use) = (Some(id), in_use);
+        } else if !s.running
+            && let Some(pin) = self.host.saved_pin()
+            && let Ok(p) = tokio::time::timeout(STATUS_WAIT, self.persisted.lock()).await
+        {
+            // Turned off: nobody is in it, but it is still the one joined
+            s.own_in_use = p.server_pin == Some(pin);
+        }
+        s
+    }
+
+    /// This device in the network it hosts: its id and key there, and whether
+    /// that is the network it uses now. Known while it is disconnected or in
+    /// another network, too.
+    async fn own_node(&self) -> Option<(i64, Key, bool)> {
+        let hosted = self.host.hosted().await?;
+        let (current, all) = {
+            let p = self.persisted.lock().await;
+            let node = |p: &Profile| {
+                hosted
+                    .is(Some(&p.server), p.server_pin.as_deref())
+                    .then(|| p.node_id.zip(p.public_key()))
+                    .flatten()
+            };
+            let current = p.current().as_ref().and_then(node);
+            let all = current.into_iter().chain(p.saved.iter().filter_map(node));
+            (current, all.collect())
+        };
+        let own = self.host.known(all).await?;
+        Some((own.0, own.1, current == Some(own)))
     }
 
     pub async fn set_mesh_cidr(&self, cidr: &str) -> Result<()> {
@@ -715,17 +926,7 @@ impl Backend {
     /// The device hosting the network never expires from it, even when it
     /// joined before hosting devices were exempt
     pub async fn exempt_own_node(&self) {
-        let Some(own) = self.host.local_url().await else {
-            return;
-        };
-        let id = {
-            let p = self.persisted.lock().await;
-            if p.server.as_deref() != Some(own.as_str()) {
-                return;
-            }
-            p.node_id.zip(p.public_key())
-        };
-        if let Some((id, key)) = id
+        if let Some((id, key, _)) = self.own_node().await
             && let Err(e) = self.host.keep_forever(id, &key).await
         {
             tracing::debug!("exempting this device from key expiry: {e:#}");
@@ -734,18 +935,25 @@ impl Backend {
 
     /// This device's mesh address while it is a member of the network it hosts
     pub async fn own_mesh_ip(&self) -> Option<std::net::Ipv4Addr> {
-        let own = self.host.local_url().await?;
+        let hosted = self.host.hosted().await?;
         let p = self.persisted.lock().await;
         let running = self.session.lock().await.is_some();
-        (running && p.server.as_deref() == Some(own.as_str()))
+        (running && hosted.is(p.server.as_deref(), p.server_pin.as_deref()))
             .then_some(p.ip)
             .flatten()
     }
 
+    /// Revokes an invite and removes the devices that joined with it, but for
+    /// those in `keep` and this one, which hosts the network
+    pub async fn server_remove_invited(&self, invite: i64, mut keep: Vec<i64>) -> Result<bool> {
+        keep.extend(self.own_node().await.map(|(id, ..)| id));
+        self.host.remove_invited(invite, &keep).await
+    }
+
     pub async fn own_mesh_cidr(&self) -> Option<Ipv4Net> {
-        let own = self.host.local_url().await?;
+        let hosted = self.host.hosted().await?;
         let p = self.persisted.lock().await;
-        if p.server.as_deref() != Some(own.as_str()) {
+        if !hosted.is(p.server.as_deref(), p.server_pin.as_deref()) {
             return None;
         }
         self.session
@@ -787,9 +995,16 @@ impl Backend {
         self.host.invite(&req).await
     }
 
-    /// The daemon is exiting: the session ends, and hosting and the helper
-    /// node stop without being turned off, so their router ports and firewall
-    /// rule go now and come back at the next start
+    /// Bytes sent and received so far, with all devices, and passed on
+    /// between others
+    pub async fn traffic(&self) -> u64 {
+        if let Some(s) = self.session.lock().await.as_ref() {
+            self.usage.record(&s.engine.peer_status());
+        }
+        let t = self.usage.total();
+        t.tx_bytes + t.rx_bytes + retail_control::passed_on::total()
+    }
+
     /// Samples traffic for the totals, and saves them now and then
     pub fn spawn_usage(self: &Arc<Self>) {
         let me = self.clone();
@@ -807,7 +1022,40 @@ impl Backend {
         });
     }
 
+    /// Keeps a Mac's Wi-Fi on its channel during streams (`awdl.rs`)
+    #[cfg(target_os = "macos")]
+    pub fn spawn_steady_wifi(self: &Arc<Self>) {
+        let me = self.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_secs(1));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                let received = if me.persisted.lock().await.prefs.steady_wifi {
+                    me.session
+                        .lock()
+                        .await
+                        .as_ref()
+                        .map(|s| s.engine.peer_status().iter().map(|p| p.rx_bytes).sum())
+                } else {
+                    None
+                };
+                let me = me.clone();
+                // It may run a program and waits for the system
+                let _ = tokio::task::spawn_blocking(move || {
+                    me.steady_wifi.lock().unwrap().second(received);
+                })
+                .await;
+            }
+        });
+    }
+
+    /// The daemon is exiting: the session ends, and hosting and the helper
+    /// node stop without being turned off, so their router ports and firewall
+    /// rule go now and come back at the next start
     pub async fn shutdown(&self) {
+        #[cfg(target_os = "macos")]
+        self.steady_wifi.lock().unwrap().close();
         self.stop_session().await;
         self.usage.save();
         self.host.halt().await;
@@ -822,7 +1070,11 @@ impl Backend {
         };
         #[cfg(target_os = "android")]
         crate::android::closing();
-        self.usage.record(&s.engine.peer_status());
+        // A session that broke must still end: nothing starts another one before
+        let count = || self.usage.record(&s.engine.peer_status());
+        if let Err(p) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(count)) {
+            tracing::error!("the session's usage is not counted: {}", panicked(p));
+        }
         self.usage.end_session();
         let _ = s.stop.send(true);
         let graceful = &mut s.graceful;
@@ -833,6 +1085,7 @@ impl Backend {
         s.graceful.shutdown().await;
         // Wait for every task so the TUN device is released before a new session reuses its name
         s.tasks.shutdown().await;
+        self.files.clear();
         let _ = s.route_task.await;
         for t in s.threads {
             let _ = tokio::task::spawn_blocking(move || t.join()).await;
@@ -849,16 +1102,27 @@ impl Backend {
 
     async fn start_locked_with_exit(&self, p: &Persisted, require_exit: bool) -> Result<()> {
         self.set_error(None);
-        match self.start_session(p, require_exit).await {
+        let started = self.start_session(p, require_exit).await;
+        let mut session = self.session.lock().await;
+        let done = match started {
             Ok(s) => {
-                *self.session.lock().await = Some(s);
+                *session = Some(s);
                 Ok(())
             }
             Err(e) => {
                 self.set_error(Some(format!("{e:#}")));
                 Err(e)
             }
-        }
+        };
+        self.show(p, session.as_ref());
+        done
+    }
+
+    /// What `status` tells from now on while the settings are locked
+    fn show(&self, p: &Persisted, session: Option<&Session>) -> StatusResponse {
+        let st = self.status_of(p, session);
+        *self.last_status.lock().unwrap() = Some(st.clone());
+        st
     }
 
     async fn start_session(&self, p: &Persisted, require_exit: bool) -> Result<Session> {
@@ -916,8 +1180,8 @@ impl Backend {
         let stun = control::default_stun_server(&server);
         let (stop, _) = watch::channel(false);
         let mut threads = Vec::new();
-        for (name, task) in engine.data_plane_tasks() {
-            threads.push(self.spawn_thread(name, task, stop.subscribe())?);
+        for stage in engine.data_plane_tasks() {
+            threads.push(self.spawn_thread(stage, stop.subscribe())?);
         }
         self.spawn(
             &mut tasks,
@@ -957,7 +1221,8 @@ impl Backend {
         let (control_engine, events, control_stop) =
             (engine.clone(), self.events.clone(), stop.subscribe());
         tasks.spawn(async move {
-            let event = match control::control_loop(control_engine, target, token, key).await {
+            let run = control::control_loop(control_engine, target, token, key);
+            let event = match caught(run).await {
                 Ok(next) => SessionEvent::Readdress(next, control_stop),
                 Err(e) => {
                     tracing::error!("control stopped: {e:#}");
@@ -972,6 +1237,11 @@ impl Backend {
             crate::files::serve(engine.clone(), self.files.clone(), stop.subscribe()),
             stop.subscribe(),
         );
+        if let Some(me) = p.public_key() {
+            // Terminals are closed with the session
+            let ssh = self.ssh.clone().serve(engine.clone(), me, stop.subscribe());
+            self.spawn(&mut graceful, "ssh", ssh, stop.subscribe());
+        }
         tasks.spawn(
             self.device_port
                 .run(engine.listen_port(), self.host.hosting.subscribe()),
@@ -1128,18 +1398,17 @@ impl Backend {
     /// in `top -H` maps directly to a stage.
     fn spawn_thread(
         &self,
-        name: &'static str,
-        fut: DataPlaneTask,
+        mut stage: Stage,
         mut stop: watch::Receiver<bool>,
     ) -> Result<std::thread::JoinHandle<()>> {
+        let name = stage.name;
         let last_error = self.last_error.clone();
         let events = self.events.clone();
         let handle = std::thread::Builder::new()
             .name(format!("retail-{name}"))
             .stack_size(512 * 1024)
             .spawn(move || {
-                // Time only, since I/O resources stay on the main runtime's reactor
-                let rt = match tokio::runtime::Builder::new_current_thread().enable_time().build() {
+                let rt = match stage.prepare() {
                     Ok(rt) => rt,
                     Err(e) => {
                         *last_error.lock().unwrap() = Some(format!("{name}: {e}"));
@@ -1150,7 +1419,7 @@ impl Backend {
                 let run = std::panic::AssertUnwindSafe(|| {
                     rt.block_on(async {
                         tokio::select! {
-                            r = fut => r.and_then(|()| Err(anyhow::anyhow!("ended without an error"))),
+                            r = stage.task => r.and_then(|()| Err(anyhow::anyhow!("ended without an error"))),
                             r = stop.wait_for(|s| *s) => match r {
                                 Ok(_) => Ok(()),
                                 Err(_) => Err(anyhow::anyhow!("its session went away")),
@@ -1159,10 +1428,7 @@ impl Backend {
                     })
                 });
                 // Stages have died with nothing in the log: say which and how
-                let result = std::panic::catch_unwind(run).unwrap_or_else(|p| {
-                    let what = p.downcast_ref::<&str>().map(|s| s.to_string()).or_else(|| p.downcast_ref::<String>().cloned());
-                    Err(anyhow::anyhow!("panicked: {}", what.unwrap_or_default()))
-                });
+                let result = std::panic::catch_unwind(run).unwrap_or_else(|p| Err(panicked(p)));
                 if let Err(e) = result {
                     // One stage stopping on purpose ends the others' channels
                     if *stop.borrow() {
@@ -1191,7 +1457,7 @@ impl Backend {
         let last_error = self.last_error.clone();
         let events = self.events.clone();
         tasks.spawn(async move {
-            if let Err(e) = fut.await {
+            if let Err(e) = caught(fut).await {
                 if *stop.borrow() {
                     tracing::debug!("{name} stopped with its session: {e:#}");
                     return;
@@ -1214,8 +1480,10 @@ impl Backend {
                 match last {
                     // The last answer, as reconnecting
                     Some(last) => {
+                        let me = last.self_node.as_ref().map(|n| n.node_key);
                         return StatusResponse {
                             control_connected: false,
+                            ssh: me.map(|me| self.ssh.status(&me)),
                             ..last
                         };
                     }
@@ -1223,9 +1491,7 @@ impl Backend {
                 }
             }
         };
-        let st = self.status_of(&p, session.as_ref());
-        *self.last_status.lock().unwrap() = Some(st.clone());
-        st
+        self.show(&p, session.as_ref())
     }
 
     fn status_of(&self, p: &Persisted, session: Option<&Session>) -> StatusResponse {
@@ -1244,6 +1510,7 @@ impl Backend {
                 node_key,
                 endpoints: engine.map(|e| e.current_endpoints()).unwrap_or_default(),
                 dns_name: engine.map(|e| e.self_dns_name()).unwrap_or_default(),
+                own: engine.and_then(|e| e.self_own()),
             }),
             _ => None,
         };
@@ -1283,12 +1550,61 @@ impl Backend {
                 .filter(|_| engine.is_some() && p.prefs.open_router_port),
             usage_total: Some(self.usage.total()),
             connected_secs: session.map(|s| s.started.elapsed().as_secs()),
-            file_offers: if session.is_some() {
-                self.files.offers()
-            } else {
-                Vec::new()
-            },
+            file_offers: engine.map_or_else(Vec::new, |e| {
+                self.files
+                    .offers(e.self_own() == Some(true), |ip| e.is_own(ip))
+            }),
+            ssh: (p.token.as_ref().and_then(|_| p.public_key())).map(|me| self.ssh.status(&me)),
         }
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+impl Backend {
+    /// As while it joins a network, until what this returns is dropped
+    pub async fn joining(&self) -> impl Sized + use<> {
+        self.persisted.clone().lock_owned().await
+    }
+
+    /// In a network over `engine`, with nothing of the system changed
+    pub async fn over(
+        dir: PathBuf,
+        engine: Arc<Engine>,
+        key: [u8; 32],
+        ssh: Arc<crate::ssh::Ssh>,
+    ) -> Self {
+        use base64::Engine as _;
+        let mut b = Backend::new(Options {
+            state_dir: dir,
+            listen_port: 0,
+            tun_name: None,
+            memory_limit_mb: None,
+        })
+        .unwrap();
+        b.ssh = ssh;
+        {
+            let mut p = b.persisted.lock().await;
+            p.private_key = Some(base64::engine::general_purpose::STANDARD.encode(key));
+            p.token = Some("token".into());
+            p.ip = Some(engine.self_ip());
+        }
+        let mesh = Ipv4Net::new(engine.self_ip(), 24).unwrap();
+        *b.session.lock().await = Some(Session {
+            engine,
+            started: Instant::now(),
+            tasks: JoinSet::new(),
+            graceful: JoinSet::new(),
+            route_task: tokio::spawn(async {}),
+            threads: Vec::new(),
+            stop: watch::Sender::new(false),
+            exit_routes: None,
+            gateway: Arc::new(std::sync::Mutex::new(GatewayState {
+                forwarding: Gateway::new("none", 0, mesh, Box::new(|_| Ok(()))),
+                wanted_exit: false,
+            })),
+            _dns: None,
+        });
+        b
     }
 }
 
@@ -1325,6 +1641,8 @@ fn saved_servers(p: &Persisted) -> Vec<retail_proto::api::SavedServer> {
 }
 
 /// Select the exit peer only after the OS routes for it are installed.
+const EXIT_FAILED: &str = "routing traffic through the exit node";
+
 fn apply_exit_prefs(
     engine: &Engine,
     exit_routes: &mut Option<ClientRoutes>,
@@ -1333,10 +1651,7 @@ fn apply_exit_prefs(
 ) -> Result<()> {
     let new_routes = if prefs.exit_node.is_some() && exit_routes.is_none() {
         let (tun, tun_index) = engine.tun_device();
-        Some(
-            ClientRoutes::activate(&tun, tun_index)
-                .context("routing traffic through the exit node")?,
-        )
+        Some(ClientRoutes::activate(&tun, tun_index).context(EXIT_FAILED)?)
     } else {
         None
     };
@@ -1387,9 +1702,34 @@ fn helper_dir(state_dir: &std::path::Path, p: &Persisted) -> PathBuf {
     base.join(id)
 }
 
+fn panicked(p: Box<dyn std::any::Any + Send>) -> anyhow::Error {
+    let what = (p.downcast_ref::<&str>().map(|s| s.to_string()))
+        .or_else(|| p.downcast_ref::<String>().cloned());
+    anyhow!("panicked: {}", what.unwrap_or_default())
+}
+
+/// A task that panics fails like any other, or nobody would start it again
+async fn caught<T>(fut: impl Future<Output = Result<T>>) -> Result<T> {
+    let run = std::panic::AssertUnwindSafe(fut).catch_unwind();
+    run.await.unwrap_or_else(|p| Err(panicked(p)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_panic_is_a_failure() {
+        let broken = async {
+            if std::hint::black_box(true) {
+                panic!("no session");
+            }
+            Ok(())
+        };
+        let e = caught(broken).await.unwrap_err();
+        assert_eq!(e.to_string(), "panicked: no session");
+        assert!(caught(async { Ok(()) }).await.is_ok());
+    }
 
     #[tokio::test]
     async fn failed_prefs_save_keeps_the_previous_exit_node() {
@@ -1466,6 +1806,32 @@ mod tests {
         assert_eq!(live.exit_node, Some(key));
         assert_eq!(saved.exit_node, Some(key));
         assert_eq!(saved.memory_limit_mb, None);
+    }
+
+    /// It may be in the middle of a stream
+    #[tokio::test]
+    async fn turning_automatic_updates_on_installs_nothing_at_once() {
+        let dir = std::env::temp_dir().join(format!("retail-auto-update-{}", std::process::id()));
+        let backend = Backend::new(Options {
+            state_dir: dir.clone(),
+            listen_port: 0,
+            tun_name: None,
+            memory_limit_mb: None,
+        })
+        .unwrap();
+        let on = PrefsRequest {
+            auto_update: Some(true),
+            ..Default::default()
+        };
+        let look = Duration::from_millis(200);
+        backend.set_prefs(on.clone(), false).await.unwrap();
+        assert!(!backend.updater.status().installing);
+        let u = &backend.updater;
+        (tokio::time::timeout(look, u.look.notified()).await).expect("looks for one now");
+        // On already
+        backend.set_prefs(on, false).await.unwrap();
+        assert!(tokio::time::timeout(look, u.look.notified()).await.is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

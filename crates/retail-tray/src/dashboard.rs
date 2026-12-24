@@ -4,14 +4,17 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use retail_client::groups::{self, Note};
 use retail_client::server;
 use retail_client::words::Tone;
 use retail_proto::api::{ServerInvite, ServerStatus};
+use retail_proto::group::Group;
 use tiny_skia::{Color, Pixmap, Rect};
 
 use crate::draw::{Canvas, Theme, contains, shade, with_alpha};
 use crate::i18n::{tr, trf};
 use crate::input::TextInput;
+use crate::page::{HEADER_H, ListWheel, Page, Turn};
 use crate::text::{Fonts, Weight};
 
 pub const WIDTH: f32 = 460.0;
@@ -24,6 +27,9 @@ const MAX_ROWS: usize = 6;
 /// Invites shown at once; more scroll
 const MAX_INVITES: usize = 4;
 const FIELD_H: f32 = 36.0;
+const CHIP_H: f32 = 30.0;
+/// From a chip's left edge to its name, past the box to tick
+const CHIP_NAME: f32 = 32.0;
 const MENU_ITEM_H: f32 = 34.0;
 #[derive(Clone, Debug, PartialEq)]
 pub enum DashAction {
@@ -39,6 +45,8 @@ pub enum DashAction {
     DraftMulti(bool),
     /// In the form: expiry in hours, `None` for never
     DraftTtl(Option<u64>),
+    /// In the form: a group chosen, or no longer
+    DraftGroup(i64),
     FocusName,
     CreateInvite,
     CancelDraft,
@@ -70,6 +78,8 @@ pub struct Shown {
 pub struct Draft {
     pub multi: bool,
     pub ttl: Option<u64>,
+    /// Groups the devices that join go in
+    pub groups: Vec<i64>,
     pub name: TextInput,
     pub focused: bool,
 }
@@ -81,6 +91,13 @@ enum Style {
     Danger,
     /// Like Secondary, with red words: a step that cannot be taken back
     DangerOutline,
+}
+
+/// The lists that scroll
+#[derive(PartialEq)]
+enum List {
+    Nodes,
+    Invites,
 }
 
 pub struct Dashboard {
@@ -106,6 +123,8 @@ pub struct Dashboard {
     /// Title of the invite being made, and whether it is one-time
     pub creating: Option<(String, bool)>,
     pub busy: Option<Instant>,
+    /// What went wrong, and whether only in looking at the server: that goes
+    /// away by itself once it is seen again
     pub message: Option<(String, bool)>,
     pub confirm_stop: Option<Instant>,
     pub confirm_remove: Option<(i64, Instant)>,
@@ -113,7 +132,14 @@ pub struct Dashboard {
     pub node_scroll: usize,
     /// Where the device list was drawn, for the mouse wheel
     nodes_area: Option<Rect>,
+    pub page: Page,
+    wheel: ListWheel,
     height: f32,
+    /// The form or a code was just opened above the invites: the page scrolls
+    /// to it
+    pub bring_into_view: bool,
+    /// Where the invites start, once drawn
+    invites_top: Option<f32>,
     regions: Vec<(Rect, DashAction)>,
 }
 
@@ -139,18 +165,65 @@ impl Dashboard {
             message: None,
             confirm_stop: None,
             confirm_remove: None,
+            page: Page::new(),
+            wheel: ListWheel::default(),
             height: 420.0,
+            bring_into_view: false,
+            invites_top: None,
             regions: Vec::new(),
         }
     }
 
-    pub fn height(&self) -> f32 {
-        self.height
+    pub fn view_height(&self) -> f32 {
+        self.page.view_height(self.height)
     }
 
     pub fn is_busy(&self) -> bool {
         self.busy
             .is_some_and(|t| t.elapsed() < Duration::from_secs(30))
+    }
+
+    /// How a command went
+    pub fn done(&mut self, result: Result<ServerStatus, String>) {
+        self.busy = None;
+        match result {
+            Ok(s) => {
+                self.message = None;
+                self.on_status(s);
+            }
+            // Keeps the last status
+            Err(e) => self.message = Some((e, false)),
+        }
+    }
+
+    /// What was seen meanwhile, which may be from before a command
+    pub fn looked(&mut self, result: Result<ServerStatus, String>) {
+        match result {
+            Ok(s) => {
+                self.message.take_if(|(_, looking)| *looking);
+                self.on_status(s);
+            }
+            Err(e) if matches!(self.status, Some(Ok(_))) => {
+                // Not in place of why a command failed
+                if !matches!(self.message, Some((_, false))) {
+                    self.message = Some((e, true));
+                }
+            }
+            Err(e) => self.status = Some(Err(e)),
+        }
+    }
+
+    fn on_status(&mut self, s: ServerStatus) {
+        if !s.running {
+            self.shown = None;
+            self.draft = None;
+        }
+        self.status = Some(Ok(s));
+        // One chosen may be gone by now
+        let all = self.groups();
+        if let Some(draft) = self.draft.as_mut() {
+            draft.groups.retain(|id| all.iter().any(|g| g.id == *id));
+        }
     }
 
     pub fn stop_armed(&self) -> bool {
@@ -191,17 +264,58 @@ impl Dashboard {
         }
     }
 
+    /// The groups to choose from
+    pub fn groups(&self) -> Vec<Group> {
+        match &self.status {
+            Some(Ok(s)) => groups::all(s),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The groups `ids` for the end of a row, if the server has groups
+    fn in_groups(&self, ids: &[i64]) -> String {
+        match &self.status {
+            Some(Ok(s)) if !s.groups.is_empty() => {
+                let names = groups::names(&s.groups, ids);
+                let none = names.is_empty();
+                format!(" · {}", if none { tr("No group") } else { &names })
+            }
+            _ => String::new(),
+        }
+    }
+
+    /// Whether the form can be sent: a group is chosen, and a named invite
+    /// has its name
+    pub fn draft_ready(&self) -> bool {
+        let Some(d) = &self.draft else { return false };
+        let named = !d.multi || !d.name.trimmed().is_empty();
+        named && !d.groups.is_empty() && !self.is_busy()
+    }
+
     fn hovered(&self, r: &Rect) -> bool {
         self.cursor.is_some_and(|(x, y)| contains(r, x, y))
     }
 
-    /// Returns true if the height changed, in which case it must be drawn again
-    pub fn render(&mut self, fonts: &Fonts, pix: &mut Pixmap, scale: f32) -> bool {
+    /// Draws the page scrolled into `pix` (the window's content). Returns true
+    /// if its height changed, in which case it must be drawn again
+    pub fn render_view(&mut self, fonts: &Fonts, pix: &mut Pixmap, scale: f32) -> bool {
+        let height = self.height;
+        let Some(mut page) = self.page.whole(pix, height, scale) else {
+            return self.render(fonts, pix, scale);
+        };
+        let changed = self.render(fonts, &mut page, scale);
+        let mut c = Canvas { pix, fonts, scale };
+        (self.page).show(&page, height, &mut c, &Theme::new(self.dark));
+        changed
+    }
+
+    fn render(&mut self, fonts: &Fonts, pix: &mut Pixmap, scale: f32) -> bool {
         let t = Theme::new(self.dark);
         let mut c = Canvas { pix, fonts, scale };
         self.regions.clear();
         self.nodes_area = None;
         self.invites_area = None;
+        self.invites_top = None;
         c.fill_rect(0.0, 0.0, WIDTH, self.height.max(2000.0), t.bg);
         let mut y = 44.0;
         let status = self.status.clone();
@@ -240,16 +354,8 @@ impl Dashboard {
             Some(Ok(s)) if !s.running => y = self.idle(&mut c, &t, &s, y),
             Some(Ok(s)) => y = self.running(&mut c, &t, &s, y),
         }
-        if let Some((msg, error)) = self.message.clone() {
-            y = paragraph(
-                &mut c,
-                &msg,
-                PAD,
-                y + 18.0,
-                WIDTH - 2.0 * PAD,
-                12.5,
-                if error { t.red } else { t.accent },
-            );
+        if let Some((msg, _)) = self.message.clone() {
+            y = paragraph(&mut c, &msg, PAD, y + 18.0, WIDTH - 2.0 * PAD, 12.5, t.red);
         }
         // An open invite menu may reach below the rest
         if let Some(bottom) = self.invite_popover(&mut c, &t) {
@@ -258,6 +364,14 @@ impl Dashboard {
         let h = (y + 24.0).ceil();
         let changed = (h - self.height).abs() > 0.5;
         self.height = h;
+        let px = match self.invites_top {
+            Some(top) if self.bring_into_view => {
+                self.bring_into_view = false;
+                top - HEADER_H - self.page.scroll
+            }
+            _ => 0.0,
+        };
+        self.page.scroll_by(px, h, &mut self.cursor);
         changed
     }
 
@@ -457,11 +571,21 @@ impl Dashboard {
                 4.0,
                 if n.online { t.accent } else { t.gray },
             );
-            let name = if n.exit_node {
-                format!("{} · {}", n.hostname, tr("Exit node"))
+            // Without this device there is no network
+            let own = s.own == Some(n.id);
+            let armed = !own && self.remove_armed(n.id);
+            let label = if own {
+                tr("This device")
+            } else if armed {
+                tr("Click again to remove")
             } else {
-                n.hostname.clone()
+                tr("Remove")
             };
+            let lw = c.measure(label, 12.5, Weight::Regular) + 20.0;
+            let mut name = groups::device(s, n);
+            if n.exit_node {
+                name = format!("{name} · {}", tr("Exit node"));
+            }
             c.text(
                 &name,
                 x + 24.0,
@@ -469,7 +593,7 @@ impl Dashboard {
                 13.5,
                 Weight::Regular,
                 t.text,
-                Some(w - 190.0),
+                Some(w - 24.0 - lw - 4.0),
             );
             let seen = if n.online {
                 tr("Connected").to_string()
@@ -477,23 +601,16 @@ impl Dashboard {
                 server::last_seen(n.last_seen)
             };
             c.text(
-                &format!("{} · {} · {seen}", n.ip, n.os),
+                &format!("{} · {} · {seen}{}", n.ip, n.os, self.in_groups(&n.groups)),
                 x + 24.0,
                 y + 37.0,
                 11.5,
                 Weight::Regular,
                 t.dim,
-                Some(w - 190.0),
+                Some(w - 24.0 - lw - 4.0),
             );
-            let armed = self.remove_armed(n.id);
-            let label = if armed {
-                tr("Click again to remove")
-            } else {
-                tr("Remove")
-            };
-            let lw = c.measure(label, 12.5, Weight::Regular) + 20.0;
             let r = Rect::from_xywh(x + w - lw, y + 8.0, lw, 28.0).unwrap();
-            if armed || self.hovered(&r) {
+            if armed || !own && self.hovered(&r) {
                 c.fill_rrect(
                     r.x(),
                     r.y(),
@@ -513,11 +630,16 @@ impl Dashboard {
                 y + 27.0,
                 12.5,
                 Weight::Regular,
-                t.red,
+                if own { t.dim } else { t.red },
                 None,
             );
-            self.regions.push((r, DashAction::Remove(n.id)));
+            if !own {
+                self.regions.push((r, DashAction::Remove(n.id)));
+            }
             y += ROW_H;
+        }
+        if let Some(note) = server::removal_note(s) {
+            y = paragraph(c, &note, x + 4.0, y + 22.0, w - 8.0, 12.0, t.dim);
         }
 
         y += 20.0;
@@ -556,20 +678,49 @@ impl Dashboard {
         y + BUTTON_H
     }
 
-    /// Scrolls the device list by `rows` when (x, y) is over it; true if it moved
-    pub fn scroll_nodes(&mut self, x: f32, y: f32, rows: i32) -> bool {
-        let total = match &self.status {
-            Some(Ok(s)) => s.nodes.len(),
-            _ => 0,
-        };
-        if !self.nodes_area.is_some_and(|r| contains(&r, x, y)) {
-            return false;
+    /// Opens a code, in place of the form
+    pub fn show(&mut self, shown: Shown) {
+        self.shown = Some(shown);
+        self.draft = None;
+        self.bring_into_view = true;
+    }
+
+    /// The pointer is at `at` on the page, or not in the window
+    pub fn point(&mut self, at: Option<(f32, f32)>) {
+        let before = self.list();
+        self.cursor = at;
+        if self.list() != before {
+            self.wheel.reset();
         }
-        let next = (self.node_scroll as i32 + rows).clamp(0, total.saturating_sub(MAX_ROWS) as i32)
-            as usize;
-        let moved = next != self.node_scroll;
-        self.node_scroll = next;
-        moved
+    }
+
+    /// The list under the pointer. An open menu covers them, and the page
+    /// scrolls to the rest of it.
+    fn list(&self) -> Option<List> {
+        let (x, y) = self.cursor.filter(|_| self.invite_menu.is_none())?;
+        let over = |area: Option<Rect>| area.is_some_and(|r| contains(&r, x, y));
+        if over(self.nodes_area) {
+            Some(List::Nodes)
+        } else {
+            over(self.invites_area).then_some(List::Invites)
+        }
+    }
+
+    /// Scrolls the list under the pointer, or else the page, when the window
+    /// is shorter than it; true if anything moved
+    pub fn scroll(&mut self, turn: Turn) -> bool {
+        let moved = match (self.list(), &self.status) {
+            (Some(List::Nodes), Some(Ok(s))) => {
+                let last = s.nodes.len().saturating_sub(MAX_ROWS);
+                self.wheel.turn(turn, &mut self.node_scroll, last)
+            }
+            (Some(List::Invites), Some(Ok(s))) => {
+                let last = server::invites(s).len().saturating_sub(MAX_INVITES);
+                self.wheel.turn(turn, &mut self.invite_scroll, last)
+            }
+            _ => None,
+        };
+        moved.unwrap_or_else(|| (self.page).scroll_by(turn.px, self.height, &mut self.cursor))
     }
 
     /// Invites: the form or the code on screen, then the list
@@ -599,6 +750,7 @@ impl Dashboard {
                 DashAction::NewInvite,
             );
         }
+        self.invites_top = Some(y - 22.0);
         y += 26.0;
 
         if self.draft.is_some() {
@@ -704,7 +856,7 @@ impl Dashboard {
                     t.text,
                     Some(w - 80.0),
                 );
-                let meta = server::invite_state(inv);
+                let meta = server::invite_state(inv) + &self.in_groups(&inv.groups);
                 c.text(
                     &meta,
                     x + 16.0,
@@ -778,13 +930,39 @@ impl Dashboard {
         let (multi, ttl, focused) = (d.multi, d.ttl, d.focused);
         let name = d.name.value.clone();
         let (shown, caret) = d.name.display();
-        let h = if multi {
-            16.0 + 40.0 + 12.0 + 18.0 + FIELD_H + 12.0 + 18.0 + 40.0 + 16.0 + BUTTON_H + 16.0
-        } else {
-            16.0 + 40.0 + 12.0 + 40.0 + 16.0 + BUTTON_H + 16.0
-        };
-        c.fill_rrect(x, y, w, h, 12.0, t.surface);
+        let chosen = d.groups.clone();
         let (ix, iw) = (x + 16.0, w - 32.0);
+        // The groups follow what only one of the two kinds asks for, and set
+        // the height of the rest
+        let asked = if multi {
+            18.0 + FIELD_H + 12.0 + 18.0 + 40.0 + 12.0
+        } else {
+            34.0
+        };
+        let gy = y + 16.0 + 40.0 + 12.0 + asked;
+        let all = self.groups();
+        let chips = chips(c, &all, ix, gy + 18.0, iw);
+        let chips_end = chips.last().map_or(gy, |(r, ..)| r.bottom());
+        let note = groups::note(&all, &chosen).map(|n| match n.warning {
+            true => n,
+            // Groups are managed there, not in this window
+            false => Note {
+                text: tr("Devices in this group can't connect to others yet. Choose which ones they may reach with 'Manage on the web'.").into(),
+                ..n
+            },
+        });
+        let note = note.or_else(|| {
+            chosen.is_empty().then(|| Note {
+                text: tr("Choose at least one group.").into(),
+                warning: false,
+            })
+        });
+        let note_h = note.as_ref().map_or(0.0, |n| {
+            6.0 + wrap(c, &n.text, iw, 12.0).len() as f32 * 12.0 * LINE
+        });
+        let buttons_y = chips_end + note_h + 16.0;
+        let h = buttons_y + BUTTON_H + 16.0 - y;
+        c.fill_rrect(x, y, w, h, 12.0, t.surface);
         let mut fy = y + 16.0;
         self.segmented(
             c,
@@ -870,7 +1048,6 @@ impl Dashboard {
             ]
             .map(|(v, l)| (ttl == v, l, DashAction::DraftTtl(v)));
             self.segmented(c, t, ix, fy, iw, &opts);
-            fy += 40.0 + 16.0;
         } else {
             c.text(
                 tr("One device can join once within 24 hours."),
@@ -881,20 +1058,34 @@ impl Dashboard {
                 t.dim,
                 Some(iw),
             );
-            fy += 40.0 + 16.0;
+        }
+        c.text(
+            tr("Devices that join go in"),
+            ix,
+            gy + 12.0,
+            12.0,
+            Weight::Regular,
+            t.dim,
+            None,
+        );
+        for (r, name, id) in chips {
+            self.chip(c, t, r, &name, chosen.contains(&id), id);
+        }
+        if let Some(n) = note {
+            let color = if n.warning { t.amber } else { t.dim };
+            paragraph(c, &n.text, ix, chips_end + 20.0, iw, 12.0, color);
         }
         let create = tr("Create");
         let cw = c.measure(create, 13.0, Weight::Semibold).max(56.0) + 40.0;
-        let ready = !multi || !name.trim().is_empty();
         self.button(
             c,
             t,
             create,
             ix + iw - cw,
-            fy,
+            buttons_y,
             cw,
             Style::Primary,
-            ready && !self.is_busy(),
+            self.draft_ready(),
             DashAction::CreateInvite,
         );
         let cancel = tr("Cancel");
@@ -904,13 +1095,63 @@ impl Dashboard {
             t,
             cancel,
             ix + iw - cw - 8.0 - kw,
-            fy,
+            buttons_y,
             kw,
             Style::Secondary,
             true,
             DashAction::CancelDraft,
         );
         y + h
+    }
+
+    /// A group in the form: a box to tick and its name
+    fn chip(&mut self, c: &mut Canvas, t: &Theme, r: Rect, name: &str, on: bool, id: i64) {
+        let (x, y, w) = (r.x(), r.y(), r.width());
+        let bg = if self.hovered(&r) {
+            shade(t.bg, if self.dark { 1.1 } else { 0.96 })
+        } else {
+            t.bg
+        };
+        c.fill_rrect(x, y, w, CHIP_H, 8.0, bg);
+        let (bx, by) = (x + 10.0, y + 8.0);
+        if on {
+            c.fill_rrect(x, y, w, CHIP_H, 8.0, with_alpha(t.accent, 0.1));
+            c.stroke_rrect_w(
+                x + 0.75,
+                y + 0.75,
+                w - 1.5,
+                CHIP_H - 1.5,
+                8.0,
+                1.5,
+                t.accent,
+            );
+            c.fill_rrect(bx, by, 14.0, 14.0, 4.0, t.accent);
+            c.line(
+                (bx + 3.4, by + 7.4),
+                (bx + 6.0, by + 10.0),
+                1.6,
+                Color::WHITE,
+            );
+            c.line(
+                (bx + 6.0, by + 10.0),
+                (bx + 10.6, by + 4.4),
+                1.6,
+                Color::WHITE,
+            );
+        } else {
+            c.stroke_rrect(x + 0.5, y + 0.5, w - 1.0, CHIP_H - 1.0, 8.0, t.border);
+            c.stroke_rrect(bx + 0.5, by + 0.5, 13.0, 13.0, 4.0, t.gray);
+        }
+        c.text(
+            name,
+            x + CHIP_NAME,
+            y + CHIP_H / 2.0 + 4.5,
+            13.0,
+            Weight::Regular,
+            t.text,
+            Some(w - CHIP_NAME - 8.0),
+        );
+        self.regions.push((r, DashAction::DraftGroup(id)));
     }
 
     /// A row of choices: (selected, label, action) each
@@ -1037,22 +1278,6 @@ impl Dashboard {
         Some(y + h)
     }
 
-    /// Scrolls the invite list by `rows` when (x, y) is over it; true if it moved
-    pub fn scroll_invites(&mut self, x: f32, y: f32, rows: i32) -> bool {
-        if !self.invites_area.is_some_and(|r| contains(&r, x, y)) {
-            return false;
-        }
-        let total = self.invites().len();
-        let next = (self.invite_scroll as i32 + rows)
-            .clamp(0, total.saturating_sub(MAX_INVITES) as i32) as usize;
-        let moved = next != self.invite_scroll;
-        self.invite_scroll = next;
-        if moved {
-            self.invite_menu = None;
-        }
-        moved
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn button(
         &mut self,
@@ -1111,9 +1336,27 @@ impl Dashboard {
     }
 }
 
-/// Draws word-wrapped text and returns the baseline of the last line. Lines
-/// break at spaces, or between any two characters where a word is too long
-/// or the script has no spaces (Japanese, Chinese).
+/// Where the chips of groups go, with their names and ids: side by side from
+/// (x, y), on as many lines of width `w` as they need
+fn chips(c: &Canvas, all: &[Group], x: f32, y: f32, w: f32) -> Vec<(Rect, String, i64)> {
+    let (mut cx, mut cy) = (x, y);
+    let place = |g: &Group| {
+        let name = groups::name(g);
+        let cw = (CHIP_NAME + c.measure(&name, 13.0, Weight::Regular) + 12.0).min(w);
+        if cx > x && cx + cw > x + w {
+            (cx, cy) = (x, cy + CHIP_H + 8.0);
+        }
+        let r = Rect::from_xywh(cx, cy, cw, CHIP_H).unwrap();
+        cx += cw + 8.0;
+        (r, name, g.id)
+    };
+    all.iter().map(place).collect()
+}
+
+/// From one line of a paragraph to the next, in font sizes
+const LINE: f32 = 1.45;
+
+/// Draws word-wrapped text and returns the baseline of the last line
 pub(crate) fn paragraph(
     c: &mut Canvas,
     text: &str,
@@ -1123,6 +1366,20 @@ pub(crate) fn paragraph(
     px: f32,
     color: Color,
 ) -> f32 {
+    let mut baseline = y;
+    for (i, l) in wrap(c, text, w, px).iter().enumerate() {
+        if i > 0 {
+            baseline += px * LINE;
+        }
+        c.text(l.trim_end(), x, baseline, px, Weight::Regular, color, None);
+    }
+    baseline
+}
+
+/// The lines of a text in width `w`. They break at spaces, or between any two
+/// characters where a word is too long or the script has no spaces
+/// (Japanese, Chinese).
+fn wrap(c: &Canvas, text: &str, w: f32, px: f32) -> Vec<String> {
     let mut lines: Vec<String> = Vec::new();
     let mut line = String::new();
     for ch in text.chars() {
@@ -1139,7 +1396,9 @@ pub(crate) fn paragraph(
             }
             _ => {
                 line.pop();
-                ch.to_string()
+                // No line starts with a full stop: the character before it comes along
+                let before = if ends(ch) { line.pop() } else { None };
+                before.into_iter().chain([ch]).collect()
             }
         };
         lines.push(std::mem::replace(&mut line, rest.trim_start().to_string()));
@@ -1147,19 +1406,20 @@ pub(crate) fn paragraph(
     if !line.trim().is_empty() {
         lines.push(line);
     }
-    let mut baseline = y;
-    for (i, l) in lines.iter().enumerate() {
-        if i > 0 {
-            baseline += px * 1.45;
-        }
-        c.text(l.trim_end(), x, baseline, px, Weight::Regular, color, None);
-    }
-    baseline
+    lines
 }
 
 /// Kana, CJK ideographs and full-width punctuation, which wrap anywhere
 fn is_wide(ch: char) -> bool {
     matches!(ch as u32, 0x3000..=0x30ff | 0x3400..=0x9fff | 0xf900..=0xfaff | 0xff00..=0xffef)
+}
+
+/// Punctuation that belongs to what is before it
+fn ends(ch: char) -> bool {
+    matches!(
+        ch,
+        '。' | '、' | '，' | '：' | '；' | '！' | '？' | '」' | '）' | '”'
+    )
 }
 
 fn draw_qr(c: &mut Canvas, data: &str, x: f32, y: f32, size: f32) {
@@ -1181,6 +1441,310 @@ fn draw_qr(c: &mut Canvas, data: &str, x: f32, y: f32, size: f32) {
                 cell + 0.35,
                 Color::BLACK,
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use retail_proto::group::{GUESTS, MINE};
+
+    fn hosting(names: &[&str]) -> Dashboard {
+        let mut s = ServerStatus {
+            running: true,
+            groups: Group::defaults(),
+            ..Default::default()
+        };
+        s.groups.extend((10..).zip(names).map(|(id, name)| Group {
+            id,
+            name: name.to_string(),
+            ..Default::default()
+        }));
+        let mut d = Dashboard::new(false);
+        d.status = Some(Ok(s));
+        d
+    }
+
+    fn open_form(d: &mut Dashboard, multi: bool) {
+        d.draft = Some(Draft {
+            multi,
+            ttl: None,
+            groups: Vec::new(),
+            name: TextInput::new("", false),
+            focused: true,
+        });
+        d.bring_into_view = true;
+    }
+
+    #[test]
+    fn looking_ends_no_command() {
+        let mut d = hosting(&[]);
+        let seen = |running: bool| ServerStatus {
+            running,
+            ..Default::default()
+        };
+        // Stopping: what is seen until then is from before
+        d.busy = Some(Instant::now());
+        d.looked(Ok(seen(true)));
+        assert!(d.is_busy());
+        d.done(Ok(seen(false)));
+        assert!(!d.is_busy() && matches!(&d.status, Some(Ok(s)) if !s.running));
+        // Why it failed stays, until another works
+        d.done(Err("no".into()));
+        d.looked(Err("gone".into()));
+        d.looked(Ok(seen(false)));
+        assert_eq!(d.message.as_ref().unwrap().0, "no");
+        d.done(Ok(seen(true)));
+        assert!(d.message.is_none());
+        // Not seen for a moment
+        d.looked(Err("slow".into()));
+        d.looked(Err("gone".into()));
+        assert_eq!(d.message.as_ref().unwrap().0, "gone", "the latest");
+        assert!(matches!(d.status, Some(Ok(_))));
+        d.looked(Ok(seen(true)));
+        assert!(d.message.is_none());
+    }
+
+    fn hosting_many() -> Dashboard {
+        let mut d = hosting(&[]);
+        let Some(Ok(s)) = &mut d.status else {
+            unreachable!()
+        };
+        s.nodes = (0..9)
+            .map(|id| {
+                serde_json::from_value(serde_json::json!({
+                    "id": id, "hostname": format!("pc-{id}"), "os": "linux", "ip": "100.64.0.1",
+                    "online": true, "exit_node": false,
+                }))
+                .unwrap()
+            })
+            .collect();
+        s.invites = (0..6)
+            .map(|id| ServerInvite {
+                id,
+                reusable: true,
+                used: false,
+                expires_at: i64::MAX,
+                created_at: 0,
+                name: Some(format!("invite {id}")),
+                uses: 0,
+                groups: vec![GUESTS],
+            })
+            .collect();
+        d
+    }
+
+    /// A trackpad scroll down the page
+    fn swipe(px: f64) -> Turn {
+        let delta = winit::dpi::PhysicalPosition::new(0.0, -px);
+        Turn::new(winit::event::MouseScrollDelta::PixelDelta(delta), 1.0)
+    }
+
+    fn middle(r: Rect) -> Option<(f32, f32)> {
+        Some((r.x() + r.width() / 2.0, r.y() + r.height() / 2.0))
+    }
+
+    /// Lays the window out, as large as it wants to be
+    fn draw(d: &mut Dashboard, fonts: &Fonts) {
+        let mut pix = Pixmap::new(1, 1).unwrap();
+        while d.render_view(fonts, &mut pix, 1.0) {}
+    }
+
+    fn region(d: &Dashboard, action: DashAction) -> Option<Rect> {
+        (d.regions.iter().find(|(_, a)| *a == action)).map(|(r, _)| *r)
+    }
+
+    fn choose(d: &mut Dashboard, id: i64) {
+        groups::toggle(&mut d.draft.as_mut().unwrap().groups, id);
+    }
+
+    #[test]
+    fn an_invite_needs_a_group_chosen() {
+        let fonts = Fonts::load().unwrap();
+        let mut d = hosting(&["Games"]);
+        for multi in [true, false] {
+            open_form(&mut d, multi);
+            d.draft.as_mut().unwrap().name.set("Family");
+            draw(&mut d, &fonts);
+            assert!(!d.draft_ready());
+            assert_eq!(region(&d, DashAction::CreateInvite), None);
+            for id in [MINE, GUESTS, 10] {
+                let r = region(&d, DashAction::DraftGroup(id)).unwrap();
+                let at = d.action_at(r.x() + 4.0, r.y() + 4.0);
+                assert_eq!(at, Some(DashAction::DraftGroup(id)));
+            }
+            choose(&mut d, 10);
+            draw(&mut d, &fonts);
+            assert!(d.draft_ready());
+            assert!(region(&d, DashAction::CreateInvite).is_some());
+            choose(&mut d, 10);
+            assert!(!d.draft_ready());
+        }
+        // A named one still needs its name
+        open_form(&mut d, true);
+        choose(&mut d, GUESTS);
+        assert!(!d.draft_ready());
+    }
+
+    #[test]
+    fn the_form_grows_with_its_groups_and_stays_in_reach() {
+        let fonts = Fonts::load().unwrap();
+        let long = "가".repeat(retail_proto::group::MAX_NAME);
+        let mut d = hosting(&["Games", &long, "Office", &long]);
+        draw(&mut d, &fonts);
+        open_form(&mut d, false);
+        choose(&mut d, MINE);
+        d.page.max_view = 500.0;
+        draw(&mut d, &fonts);
+        let chips: Vec<Rect> = (d.regions.iter())
+            .filter(|(_, a)| matches!(a, DashAction::DraftGroup(_)))
+            .map(|(r, _)| *r)
+            .collect();
+        assert_eq!(chips.len(), 6);
+        for (i, a) in chips.iter().enumerate() {
+            assert!(a.left() >= PAD + 16.0 && a.right() <= WIDTH - PAD - 16.0 + 0.01);
+            assert!(chips[..i].iter().all(|b| a.intersect(b).is_none()));
+        }
+        // Below the last of them and the warning, and inside the page
+        let create = region(&d, DashAction::CreateInvite).unwrap();
+        assert!(create.top() > chips[5].bottom() + 2.0 * 12.0 * LINE);
+        assert!(create.bottom() < d.height);
+        // The window fits its screen. The form came into view by itself, and
+        // the button is where the pointer finds it.
+        assert_eq!(d.view_height(), 500.0);
+        assert!(d.page.scroll > 0.0);
+        d.scroll(swipe((create.bottom() - d.page.scroll - 480.0).into()));
+        let on_screen = (create.x() + 4.0, create.y() + 4.0 - d.page.scroll);
+        assert!((HEADER_H..500.0).contains(&on_screen.1));
+        let (x, y) = d.page.to_page(on_screen);
+        assert_eq!(d.action_at(x, y), Some(DashAction::CreateInvite));
+        // Closed, the page is not left scrolled past its end
+        d.draft = None;
+        draw(&mut d, &fonts);
+        assert!(d.page.scroll <= d.height - d.view_height());
+    }
+
+    #[test]
+    fn the_page_scrolls_once_the_list_under_the_pointer_is_through() {
+        let fonts = Fonts::load().unwrap();
+        let mut d = hosting_many();
+        d.page.max_view = 500.0;
+        draw(&mut d, &fonts);
+        d.point(middle(d.nodes_area.unwrap()));
+        for _ in 0..12 {
+            d.scroll(swipe(10.0));
+        }
+        assert_eq!((d.node_scroll, d.page.scroll), (3, 0.0));
+        assert!(d.scroll(swipe(10.0)));
+        assert_eq!((d.node_scroll, d.page.scroll), (3, 10.0));
+        // A list left halfway to the next row starts anew
+        d.point(middle(d.invites_area.unwrap()));
+        d.scroll(swipe(30.0));
+        d.point(None);
+        d.point(middle(d.invites_area.unwrap()));
+        d.scroll(swipe(30.0));
+        assert_eq!(d.invite_scroll, 0);
+        d.scroll(swipe(30.0));
+        assert_eq!(d.invite_scroll, 1);
+    }
+
+    #[test]
+    fn an_open_menu_scrolls_with_the_page() {
+        let fonts = Fonts::load().unwrap();
+        let mut d = hosting_many();
+        d.page.max_view = 500.0;
+        d.invite_menu = Some(3);
+        draw(&mut d, &fonts);
+        let button = region(&d, DashAction::InviteMenu(3)).unwrap();
+        d.point(middle(button));
+        assert!(d.scroll(swipe(60.0)));
+        assert_eq!((d.invite_scroll, d.page.scroll), (0, 60.0));
+        assert_eq!(d.invite_menu, Some(3));
+    }
+
+    #[test]
+    fn a_code_comes_into_view() {
+        let fonts = Fonts::load().unwrap();
+        let mut d = hosting_many();
+        d.page.max_view = 400.0;
+        draw(&mut d, &fonts);
+        // In place of the form, and again while another is open
+        open_form(&mut d, true);
+        for _ in 0..2 {
+            draw(&mut d, &fonts);
+            d.scroll(swipe(1000.0));
+            d.show(Shown {
+                title: String::new(),
+                code: "code".into(),
+                expires_at: None,
+            });
+            draw(&mut d, &fonts);
+            let close = region(&d, DashAction::CloseShown).unwrap();
+            let y = d.page.to_view((close.x(), close.y())).1;
+            assert!(y > HEADER_H && y + QR_SIZE < d.view_height(), "{y}");
+        }
+        // Once: from there it scrolls as one likes
+        d.scroll(swipe(50.0));
+        let scrolled = d.page.scroll;
+        draw(&mut d, &fonts);
+        assert_eq!(d.page.scroll, scrolled);
+    }
+
+    #[test]
+    fn the_hosting_device_cannot_be_removed() {
+        let fonts = Fonts::load().unwrap();
+        let mut d = hosting_many();
+        let Some(Ok(s)) = &mut d.status else {
+            unreachable!()
+        };
+        s.own = Some(0);
+        draw(&mut d, &fonts);
+        assert!(region(&d, DashAction::Remove(0)).is_none());
+        assert!(region(&d, DashAction::Remove(1)).is_some());
+    }
+
+    #[test]
+    fn devices_not_told_of_a_removal_are_named() {
+        let fonts = Fonts::load().unwrap();
+        let mut d = hosting_many();
+        draw(&mut d, &fonts);
+        let before = region(&d, DashAction::Stop).unwrap().top();
+        let Some(Ok(s)) = &mut d.status else {
+            unreachable!()
+        };
+        s.nodes[8].removal_pending = true;
+        draw(&mut d, &fonts);
+        // Below the rows, with the buttons moved down for it
+        let last = region(&d, DashAction::Remove(5)).unwrap();
+        let after = region(&d, DashAction::Stop).unwrap().top();
+        assert!(after > before + 12.0 && after > last.bottom() + 12.0);
+    }
+
+    #[test]
+    fn a_server_from_before_groups_knows_only_own_devices() {
+        let mut d = hosting(&[]);
+        assert_ne!(d.in_groups(&[]), "");
+        d.status = Some(Ok(ServerStatus::default()));
+        assert_eq!(d.groups(), Group::defaults()[..1]);
+        // but nothing is said of what its devices are in
+        assert_eq!(d.in_groups(&[]), "");
+    }
+
+    #[test]
+    fn no_line_starts_with_a_full_stop() {
+        let fonts = Fonts::load().unwrap();
+        let mut pix = Pixmap::new(1, 1).unwrap();
+        let c = Canvas {
+            pix: &mut pix,
+            fonts: &fonts,
+            scale: 1.0,
+        };
+        let text = "可连接所有设备、发送文件。";
+        for w in 30..200 {
+            let lines = wrap(&c, text, w as f32, 12.0);
+            assert_eq!(lines.concat(), text);
+            assert!(!lines.iter().any(|l| l.starts_with(ends)), "{lines:?}");
         }
     }
 }

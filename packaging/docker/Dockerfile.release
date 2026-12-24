@@ -10,7 +10,10 @@ LABEL org.opencontainers.image.source="https://github.com/r2adkr/retail" \
       org.opencontainers.image.licenses="Apache-2.0"
 COPY image/${TARGETARCH}/retaild /usr/local/bin/retaild
 COPY image/${TARGETARCH}/retail /usr/local/bin/retail
+# A new volume takes its owner from here: the user this image runs as
+COPY --chown=65532:65532 image/data /data
 ENV RETAIL_STATE_DIR=/data \
+    RETAIL_API_TOKEN_FILE=/data/api/token \
     RETAIL_SERVE=1 \
     RETAIL_NO_PORTMAP=1
 VOLUME ["/data"]

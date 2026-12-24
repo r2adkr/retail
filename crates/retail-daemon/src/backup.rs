@@ -18,7 +18,8 @@ use ring::rand::{SecureRandom, SystemRandom};
 use serde::{Deserialize, Serialize};
 
 const FORMAT: &str = "retail-server-backup";
-const VERSION: u32 = 1;
+/// 2: with groups. A server from before them would let guests do everything.
+const VERSION: u32 = 2;
 const ITERATIONS: u32 = 600_000;
 pub const MIN_PASSPHRASE: usize = 8;
 /// Files bigger than this are not server data
@@ -224,6 +225,13 @@ mod tests {
                 .contains("wrong passphrase")
         );
         assert!(open("{}", "correct horse").is_err());
+        // One from before groups still opens, a newer one does not
+        let of = |v: u32| {
+            let mut sealed: serde_json::Value = serde_json::from_str(&text).unwrap();
+            sealed["version"] = v.into();
+            open(&sealed.to_string(), "correct horse")
+        };
+        assert!(of(1).is_ok() && of(VERSION).is_ok() && of(VERSION + 1).is_err());
 
         let dir = std::env::temp_dir().join(format!("retail-backup-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

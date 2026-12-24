@@ -43,8 +43,11 @@ pub enum Cmd {
     /// Boot registration only, for the tray app's installer
     #[command(hide = true)]
     Service {
-        #[arg(value_parser = ["register", "stop", "remove"])]
+        #[arg(value_parser = ["register", "later", "terminal", "stop", "remove"])]
         action: String,
+        /// How much later, in seconds
+        #[arg(default_value_t = SOON_SECS)]
+        secs: u32,
     },
 }
 
@@ -85,15 +88,51 @@ fn remove_system_changes(state_dir: Option<&Path>) {
 
 pub fn run(cmd: Cmd, state_dir: Option<&Path>, api: SocketAddr) -> Result<()> {
     match cmd {
-        Cmd::Service { action } => {
+        Cmd::Service { action, secs } => {
             let me = std::env::current_exe()?;
             match action.as_str() {
+                #[cfg(unix)]
+                "register" if through_retail() => {
+                    require_admin()?;
+                    register_soon(&me, SOON_SECS)?;
+                    println!("{SOON}");
+                    Ok(())
+                }
                 "register" => register(&me),
+                // What `register_soon` starts, outside of the terminal
+                "later" => {
+                    let busy = || locked(Path::new("/var/lib/dpkg/lock-frontend"));
+                    match my_turn(secs, Path::new("/var/run/retail-register"), busy) {
+                        true => register(&me),
+                        false => Ok(()),
+                    }
+                }
+                // For scripts whose installer cannot say so itself
+                "terminal" => {
+                    if through_retail() {
+                        println!("{SOON}");
+                    }
+                    Ok(())
+                }
+                // An installer from before 1.4 asks for this first, and would
+                // end with its terminal before it has copied anything
+                #[cfg(unix)]
+                "stop" if through_retail() => {
+                    require_admin()?;
+                    println!("this terminal goes through retail, so retaild runs on");
+                    // It then has the service registered, on a Mac by a process
+                    // that ends halfway through that
+                    match cfg!(target_os = "macos") {
+                        true => register_soon(&me, SOON_SECS),
+                        false => Ok(()),
+                    }
+                }
                 "stop" => {
                     stop(api);
                     Ok(())
                 }
                 _ => {
+                    not_through_retail()?;
                     stop(api);
                     unregister();
                     remove_system_changes(state_dir);
@@ -103,6 +142,7 @@ pub fn run(cmd: Cmd, state_dir: Option<&Path>, api: SocketAddr) -> Result<()> {
         }
         Cmd::Uninstall { dir } => {
             require_admin()?;
+            not_through_retail()?;
             stop(api);
             unregister();
             remove_system_changes(state_dir);
@@ -149,7 +189,11 @@ pub fn run(cmd: Cmd, state_dir: Option<&Path>, api: SocketAddr) -> Result<()> {
                     .with_context(|| format!("creating {}", dir.display()))?;
             }
             std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
-            if !no_service {
+            // Its end would be this terminal's, and that of the installation.
+            // On Linux nothing needs it: the files are replaced by renaming,
+            // and systemd starts the new one even if this has ended by then.
+            let through = !no_service && through_retail();
+            if !no_service && !through && !cfg!(target_os = "linux") {
                 stop(api);
             }
             let same = here.canonicalize().ok() == dir.canonicalize().ok();
@@ -191,6 +235,11 @@ pub fn run(cmd: Cmd, state_dir: Option<&Path>, api: SocketAddr) -> Result<()> {
                     .stdout(std::process::Stdio::null())
                     .stderr(std::process::Stdio::null());
                 cmd.spawn().context("starting retaild")?;
+            } else if through {
+                // Starting a server takes a moment, and its invite is to be
+                // seen: that is when it is known how much later
+                #[cfg(unix)]
+                register_soon(&daemon, if server { 120 } else { SOON_SECS })?;
             } else {
                 register(&daemon)?;
             }
@@ -199,48 +248,157 @@ pub fn run(cmd: Cmd, state_dir: Option<&Path>, api: SocketAddr) -> Result<()> {
                 "retaild is installed in {} and starts at boot.",
                 dir.display()
             );
-            if !server {
-                println!("Join a network with: retail up --invite <code>");
-                return Ok(());
-            }
-            let req = retail_proto::api::ServerStartRequest {
-                join: false,
-                port,
-                domain,
-                ..Default::default()
+            let hosted = match server {
+                true => host(api, port, domain),
+                false => {
+                    println!("Join a network with: retail up --invite <code>");
+                    Ok(())
+                }
             };
-            let st: retail_proto::api::ServerStatus =
-                call(api, "/server/start", &serde_json::to_string(&req)?)?;
-            let inv: retail_proto::api::InviteResponse = call(api, "/server/invite", "{}")?;
-            println!();
-            println!("The server is running and starts again at boot.");
-            match (&st.public, st.lan.is_empty()) {
-                (Some(p), _) => println!("  address:  {p}"),
-                // A VPS has its public address on its own interface
-                (None, false) => println!("  address:  {}", st.lan.join(", ")),
-                (None, true) => println!("  address:  not known yet (`retail server status`)"),
+            if through {
+                #[cfg(unix)]
+                register_soon(&daemon, SOON_SECS)?;
+                println!("{SOON}");
             }
-            println!(
-                "  firewall: allow TCP {} and UDP 3478 in",
-                st.port.unwrap_or(443)
-            );
-            if let Some(w) = &st.warning {
-                println!("  note:     {w}");
-            }
-            println!();
-            println!("Invite for the first device (one-time, 24 hours):");
-            println!("  {}", inv.code);
-            println!();
-            println!(
-                "Manage it here with `retail server …` (status, invite --name, acl, tag, helper-device),"
-            );
-            println!("or open the web admin page from your computer:");
-            println!(
-                "  ssh -L 41180:127.0.0.1:41180 <this machine>, then `retail server web --print` here"
-            );
-            Ok(())
+            hosted
         }
     }
+}
+
+/// Starts a server that this device does not join, and prints an invite
+fn host(api: SocketAddr, port: Option<u16>, domain: Option<String>) -> Result<()> {
+    let req = retail_proto::api::ServerStartRequest {
+        join: false,
+        port,
+        domain,
+        ..Default::default()
+    };
+    let st: retail_proto::api::ServerStatus =
+        call(api, "/server/start", &serde_json::to_string(&req)?)?;
+    // For the owner's own device, which manages this one from then on
+    let req = retail_proto::api::InviteRequest {
+        groups: vec![retail_proto::group::MINE],
+        ..Default::default()
+    };
+    let inv: retail_proto::api::InviteResponse =
+        call(api, "/server/invite", &serde_json::to_string(&req)?)?;
+    println!();
+    println!("The server is running and starts again at boot.");
+    match (&st.public, st.lan.is_empty()) {
+        (Some(p), _) => println!("  address:  {p}"),
+        // A VPS has its public address on its own interface
+        (None, false) => println!("  address:  {}", st.lan.join(", ")),
+        (None, true) => println!("  address:  not known yet (`retail server status`)"),
+    }
+    println!(
+        "  firewall: allow TCP {} and UDP 3478 in",
+        st.port.unwrap_or(443)
+    );
+    if let Some(w) = &st.warning {
+        println!("  note:     {w}");
+    }
+    println!();
+    println!("Invite for your own first device (one-time, 24 hours, full access):");
+    println!("  {}", inv.code);
+    println!();
+    println!(
+        "Manage it here with `retail server …` (status, invite --group, group, acl, helper-device),"
+    );
+    println!("or open the web admin page from your computer:");
+    println!(
+        "  ssh -L 41180:127.0.0.1:41180 <this machine>, then `retail server web --print` here"
+    );
+    Ok(())
+}
+
+use retail_proto::programs::{NOT_HERE, SOON, through_retail};
+
+/// How long what installs retail in a terminal that goes through it has to
+/// finish, before retaild starts anew
+const SOON_SECS: u32 = 15;
+
+/// `service register` later, by something that is not part of the terminal
+/// this runs in
+#[cfg(unix)]
+fn register_soon(daemon: &Path, secs: u32) -> Result<()> {
+    use std::os::unix::process::CommandExt;
+    let secs = secs.to_string();
+    let mut cmd = if cfg!(target_os = "linux") {
+        let mut c = std::process::Command::new("systemd-run");
+        c.args(["--quiet", "--collect", "--no-ask-password"]);
+        c.arg(daemon).args(["service", "later", &secs]);
+        c
+    } else {
+        // Its parent is gone at once, so nothing leads from the terminal to it
+        let mut c = std::process::Command::new("/bin/sh");
+        c.args(["-c", "\"$0\" service later \"$1\" &"]);
+        c.arg(daemon).arg(&secs);
+        // SAFETY: setsid may be called between fork and exec
+        unsafe {
+            c.pre_exec(|| match libc::setsid() {
+                -1 => Err(std::io::Error::last_os_error()),
+                _ => Ok(()),
+            });
+        }
+        c
+    };
+    let status = (cmd.stdin(std::process::Stdio::null()))
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .context("starting the registration")?;
+    if !status.success() {
+        bail!("the registration did not start");
+    }
+    Ok(())
+}
+
+/// Waits for as long as `register_soon` was told, and for what installs
+/// packages, after which it waits as long again: whatever called that goes on
+/// in the terminal. False if it was asked for again since: `turn` has the
+/// number of the one that waits for that.
+fn my_turn(secs: u32, turn: &Path, busy: impl Fn() -> bool) -> bool {
+    let me = std::process::id().to_string();
+    let _ = std::fs::write(turn, &me);
+    let mine = || std::fs::read_to_string(turn).map_or(true, |t| t == me);
+    // Not forever: it can be another package manager's
+    let mut tries = 300;
+    loop {
+        std::thread::sleep(Duration::from_secs(secs.into()));
+        let before = tries;
+        while tries > 0 && mine() && busy() {
+            tries -= 1;
+            std::thread::sleep(Duration::from_secs(1));
+        }
+        if tries == before || tries == 0 || !mine() {
+            return mine();
+        }
+    }
+}
+
+/// Whether another process has this file locked
+fn locked(file: &Path) -> bool {
+    #[cfg(unix)]
+    if let Ok(f) = std::fs::File::open(file) {
+        use std::os::fd::AsRawFd;
+        // SAFETY: all-zero is a valid value of this plain struct
+        let mut lock: libc::flock = unsafe { std::mem::zeroed() };
+        lock.l_type = libc::F_WRLCK as _;
+        lock.l_whence = libc::SEEK_SET as _;
+        // SAFETY: the file is open and the struct lives through the call
+        let e = unsafe { libc::fcntl(f.as_raw_fd(), libc::F_GETLK, &raw mut lock) };
+        return e == 0 && lock.l_type != libc::F_UNLCK as libc::c_short;
+    }
+    let _ = file;
+    false
+}
+
+/// Removing retail cannot go on without the terminal it was begun in
+fn not_through_retail() -> Result<()> {
+    if through_retail() {
+        bail!(NOT_HERE);
+    }
+    Ok(())
 }
 
 fn exe(name: &str) -> String {
@@ -416,6 +574,24 @@ pub fn register(daemon: &Path) -> Result<()> {
     run_quiet("schtasks", &["/Run", "/TN", TASK])
 }
 
+/// Task Scheduler runs a task below normal priority unless told otherwise, as
+/// those registered by 1.3.2 and before are: a busy computer then holds up the tunnel
+#[cfg(windows)]
+pub fn normal_priority() {
+    use windows_sys::Win32::System::Threading::{
+        BELOW_NORMAL_PRIORITY_CLASS, GetCurrentProcess, GetPriorityClass, IDLE_PRIORITY_CLASS,
+        NORMAL_PRIORITY_CLASS, SetPriorityClass,
+    };
+    // SAFETY: the handle of this process, always valid
+    unsafe {
+        let me = GetCurrentProcess();
+        let low = [BELOW_NORMAL_PRIORITY_CLASS, IDLE_PRIORITY_CLASS];
+        if low.contains(&GetPriorityClass(me)) && SetPriorityClass(me, NORMAL_PRIORITY_CLASS) == 0 {
+            tracing::warn!("raising the priority: {}", std::io::Error::last_os_error());
+        }
+    }
+}
+
 /// What marks the current task definition (the one-minute trigger)
 #[cfg(windows)]
 const TASK_MARK: &str = "retail node daemon (2)";
@@ -444,6 +620,7 @@ fn create_task(daemon: &Path) -> Result<()> {
     <AllowStartOnDemand>true</AllowStartOnDemand>
     <Enabled>true</Enabled>
     <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>5</Priority>
     <RestartOnFailure><Interval>PT1M</Interval><Count>999</Count></RestartOnFailure>
   </Settings>
   <Actions Context="System"><Exec><Command>{}</Command></Exec></Actions>
@@ -583,6 +760,9 @@ pub fn unregister() {
 #[cfg(target_os = "macos")]
 const PLIST: &str = "/Library/LaunchDaemons/dev.retail.retaild.plist";
 
+#[cfg(target_os = "macos")]
+const LABEL: &str = "dev.retail.retaild";
+
 /// The app is the service there
 #[cfg(target_os = "android")]
 pub fn register(_daemon: &Path) -> Result<()> {
@@ -616,9 +796,66 @@ fn plist(daemon: &Path) -> String {
 }
 
 /// An update replaces the programs but not the job: rewrites one from before
-/// 1.2.3, which launchd reads at the next boot
+/// 1.2.3, and has launchd take it now rather than at the next boot, which can
+/// be weeks away. Until then every timer is some 10 ms late.
 #[cfg(target_os = "macos")]
 pub fn update_job() {
+    rewrite_job();
+    let loaded = std::process::Command::new("launchctl")
+        .args(["print", &format!("system/{LABEL}")])
+        .output();
+    let current = std::fs::read_to_string(PLIST).is_ok_and(|p| p.contains("ProcessType"));
+    let throttled = loaded.is_ok_and(|o| {
+        o.status.success()
+            && runs_throttled(&String::from_utf8_lossy(&o.stdout), std::process::id())
+    });
+    if !current || !throttled {
+        return;
+    }
+    // Once per boot (the folder is emptied then), should it not help
+    let once = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open("/var/run/retail-job-reloaded");
+    if once.is_err() {
+        return;
+    }
+    tracing::info!("registering with launchd again, to run without its background throttling");
+    let started = std::env::current_exe()
+        .map_err(anyhow::Error::from)
+        .and_then(|me| register_apart(&me));
+    match started {
+        // launchd ends this process when it takes the new registration
+        Ok(()) => std::thread::sleep(Duration::from_secs(30)),
+        Err(e) => tracing::warn!("could not register again: {e:#}"),
+    }
+}
+
+/// Whether `launchctl print` shows this process as a job launchd throttles
+#[cfg(target_os = "macos")]
+fn runs_throttled(job: &str, pid: u32) -> bool {
+    let has = |line: &str| job.lines().any(|l| l.trim() == line);
+    has(&format!("pid = {pid}")) && has("spawn type = daemon (3)")
+}
+
+/// `retaild service register` in a process group of its own, which the end of
+/// the job leaves running
+#[cfg(target_os = "macos")]
+fn register_apart(daemon: &Path) -> Result<()> {
+    use std::os::unix::process::CommandExt;
+    std::process::Command::new(daemon)
+        .args(["service", "register"])
+        .process_group(0)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .context("starting the registration")?;
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn rewrite_job() {
     let Ok(me) = std::env::current_exe() else {
         return;
     };
@@ -628,7 +865,7 @@ pub fn update_job() {
         _ => return,
     }
     match std::fs::write(PLIST, plist(&me)) {
-        Ok(()) => tracing::info!("launchd job updated, in effect from the next boot"),
+        Ok(()) => tracing::info!("launchd job updated"),
         Err(e) => tracing::warn!("updating the launchd job: {e}"),
     }
 }
@@ -643,7 +880,8 @@ pub fn register(daemon: &Path) -> Result<()> {
     loop {
         match run_quiet("launchctl", &["bootstrap", "system", PLIST]) {
             Ok(()) => return Ok(()),
-            Err(e) if tries >= 20 => return Err(e),
+            // launchd gives the daemon 20 seconds to end
+            Err(e) if tries >= 60 => return Err(e),
             Err(_) => {
                 tries += 1;
                 std::thread::sleep(Duration::from_millis(500));
@@ -678,17 +916,7 @@ pub fn leave_shared_folder() {
                 }
             }
             link(new, old).context("linking the programs")?;
-            use std::os::unix::process::CommandExt;
-            // In a process group of its own, which the job's end leaves running
-            std::process::Command::new(new.join("retaild"))
-                .args(["service", "register"])
-                .process_group(0)
-                .stdin(std::process::Stdio::null())
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .spawn()
-                .context("registering the moved retaild")?;
-            Ok(())
+            register_apart(&new.join("retaild"))
         });
     match moved {
         // launchd ends this process when it takes the new registration
@@ -705,4 +933,64 @@ pub fn stop(_api: SocketAddr) {
 #[cfg(target_os = "macos")]
 pub fn unregister() {
     let _ = std::fs::remove_file(PLIST);
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod job_tests {
+    use super::*;
+
+    /// Run by a test in `ssh`, in a terminal
+    #[test]
+    #[ignore = "only says something in a terminal"]
+    fn says_what_it_runs_in() {
+        println!("through retail: {}", through_retail());
+        let daemon = std::env::var_os("RETAIL_TEST_DAEMON").unwrap();
+        register_soon(Path::new(&daemon), SOON_SECS).unwrap();
+    }
+
+    #[test]
+    fn the_last_registration_asked_for_is_the_one_made() {
+        let turn = std::env::temp_dir().join(format!("retail-turn-{}", std::process::id()));
+        assert!(my_turn(0, &turn, || false));
+        // Another began to wait in the meantime, before or after this one
+        // found the package manager busy
+        std::thread::scope(|s| {
+            let first = s.spawn(|| my_turn(1, &turn, || false));
+            std::thread::sleep(Duration::from_millis(300));
+            std::fs::write(&turn, "1").unwrap();
+            assert!(!first.join().unwrap());
+        });
+        let asked = std::cell::Cell::new(0);
+        let busy = || {
+            asked.set(asked.get() + 1);
+            std::fs::write(&turn, "1").unwrap();
+            true
+        };
+        assert!(!my_turn(0, &turn, busy));
+        assert_eq!(asked.get(), 1);
+        // Once packages are installed there is as much time again
+        let asked = std::cell::Cell::new(0);
+        let start = std::time::Instant::now();
+        let busy = || asked.replace(asked.get() + 1) == 0;
+        assert!(my_turn(1, &turn, busy));
+        assert_eq!(asked.get(), 3);
+        assert!(start.elapsed() >= Duration::from_secs(3));
+        // Rather twice than never
+        let gone = || {
+            let _ = std::fs::remove_file(&turn);
+            false
+        };
+        assert!(my_turn(0, &turn, gone));
+        assert!(!locked(&turn) && !locked(&std::env::current_exe().unwrap()));
+    }
+
+    #[test]
+    fn a_throttled_job_is_told_from_an_interactive_one() {
+        let job = |kind: &str| format!("system/x = {{\n\tpid = 412\n\tspawn type = {kind}\n}}");
+        assert!(runs_throttled(&job("daemon (3)"), 412));
+        assert!(!runs_throttled(&job("interactive (4)"), 412));
+        // Run by hand while the job runs too
+        assert!(!runs_throttled(&job("daemon (3)"), 41));
+        assert!(plist(Path::new("/x/retaild")).contains("ProcessType"));
+    }
 }

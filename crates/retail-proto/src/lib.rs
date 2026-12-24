@@ -4,6 +4,7 @@
 
 pub mod acl;
 pub mod api;
+pub mod group;
 pub mod invite;
 pub mod key;
 pub mod listener;
@@ -39,6 +40,12 @@ pub const RELEASE_KEYS: &[&str] = &["skTd4diBvkrK7kcYfU+W2XVkgOCovJRkZVY7qcjtzuE
 pub const LOCAL_API_ADDR: &str = "127.0.0.1:41112";
 /// TCP port on a device's mesh address that takes files from other devices
 pub const FILE_PORT: u16 = 41618;
+/// How long both ends of a file on its way wait for a broken connection to
+/// come back
+pub const FILE_PATIENCE: std::time::Duration = std::time::Duration::from_secs(300);
+/// Mesh TCP port where a device takes requests for a terminal (SSH), while
+/// its user has that on
+pub const SSH_PORT: u16 = 41619;
 pub const TUN_MTU: u16 = 1280;
 
 /// Names of devices are `<hostname>.MAGIC_DNS_DOMAIN` (`.internal` is

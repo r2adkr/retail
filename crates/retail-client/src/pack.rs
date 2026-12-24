@@ -30,6 +30,8 @@ fn add(zip: &mut Out, path: &Path, name: &str) -> Result<(), String> {
     let meta = std::fs::symlink_metadata(path).map_err(|e| on(&e))?;
     let options = SimpleFileOptions::default()
         .compression_method(zip::CompressionMethod::Deflated)
+        // Better takes longer than sending the few percent it saves
+        .compression_level(Some(3))
         .large_file(meta.len() >= u64::from(u32::MAX));
     #[cfg(unix)]
     let options = {

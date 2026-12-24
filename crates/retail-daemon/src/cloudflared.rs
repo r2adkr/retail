@@ -255,8 +255,11 @@ async fn launch(dir: &Path, origin: u16) -> Result<(u16, String)> {
     };
     let log = dir.join("cloudflared.log");
     let _ = std::fs::remove_file(&log);
+    let config = own_config(dir).context("writing cloudflared's settings")?;
     let args = [
         "tunnel".to_string(),
+        "--config".into(),
+        config.display().to_string(),
         "--no-autoupdate".into(),
         "--loglevel".into(),
         "warn".into(),
@@ -298,6 +301,15 @@ async fn launch(dir: &Path, origin: u16) -> Result<(u16, String)> {
         "Cloudflare gave no tunnel address within a minute (is outgoing TCP/UDP 7844 blocked?): {}",
         last_lines(&log)
     )
+}
+
+/// Named none, cloudflared takes the first `config.yml` it finds: in the home
+/// folder, `/etc/cloudflared` or `/usr/local/etc/cloudflared`, where others may
+/// have put one that sends what comes to their program or has a file written.
+fn own_config(dir: &Path) -> std::io::Result<PathBuf> {
+    let path = dir.join("config.yml");
+    std::fs::write(&path, "no-autoupdate: true\n")?;
+    Ok(path)
 }
 
 fn last_lines(log: &Path) -> String {

@@ -512,7 +512,8 @@ pub unsafe fn wide_to_string(p: *const u16) -> String {
 /// `scutil --proxy` prints the network settings' proxies
 #[cfg(target_os = "macos")]
 fn read_os_proxies() -> Vec<Proxy> {
-    let Ok(out) = std::process::Command::new("scutil").arg("--proxy").output() else {
+    let mut scutil = std::process::Command::new("scutil");
+    let Ok(out) = crate::waiting(|| scutil.arg("--proxy").output()) else {
         return Vec::new();
     };
     let text = String::from_utf8_lossy(&out.stdout);

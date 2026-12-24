@@ -179,6 +179,13 @@ jobs:
             echo "$f"
             RETAIL_BUNDLE_PACKED="$PWD/$f" cargo test --locked -p retail-proto bundle_py_packed -- --nocapture
           done
+      # Terminals on another device, with the daemon in its unit's sandbox
+      - name: Try SSH terminals
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq openssh-server iperf3 jq
+          mkdir bin && cp dist/retaild-linux-x86_64 bin/retaild && cp dist/retail-linux-x86_64 bin/retail && chmod +x bin/*
+          sudo scripts/netns-test.sh bin ssh
       # As a user would: the package through apt (the daemon then runs from
       # systemd), and after removing it, the one-line script without apt
       - name: Try the Linux package and the install script
@@ -466,16 +473,22 @@ jobs:
           $s = (New-Object -ComObject WScript.Shell).CreateShortcut($lnk)
           "$($s.TargetPath) $($s.Arguments) $($s.IconLocation)"
           if ($s.Arguments -ne '--show') { throw "the Start menu entry does not open retail" }
-          # The main app: not in memory until opened, and gone with its window
+          # The main app: not in memory until opened, and gone with its window.
+          # Opened as users do: the Start menu entry starts the tray app,
+          # which opens the main app and not its own popup
           if (Get-Process retail-app -ErrorAction SilentlyContinue) { throw "retail-app runs without being opened" }
-          $app = Start-Process "C:\Program Files\retail\retail-app.exe" -PassThru
+          Start-Process $lnk
           $t = [Diagnostics.Stopwatch]::StartNew()
-          while ($t.Elapsed.TotalSeconds -lt 30 -and -not $app.HasExited -and $app.MainWindowTitle -ne 'retail') { Start-Sleep 1; $app.Refresh() }
-          if ($app.HasExited) { throw "retail-app ended: exit $($app.ExitCode)" }
+          do {
+            Start-Sleep 1
+            $app = Get-Process retail-app -ErrorAction SilentlyContinue
+          } while ($t.Elapsed.TotalSeconds -lt 60 -and $app.MainWindowTitle -ne 'retail')
+          if (-not $app) { throw "the Start menu entry does not open retail-app, or it ended" }
           if ($app.MainWindowTitle -ne 'retail') { throw "retail-app shows no window" }
           "retail-app uses $([int]($app.PrivateMemorySize64 / 1MB)) MB"
           $null = $app.CloseMainWindow()
           if (-not $app.WaitForExit(10000)) { throw "retail-app stays after its window is closed" }
+          Stop-Process -Name retail-tray -Force
           $key = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\retail'
           Get-ItemProperty $key | Format-List DisplayName,DisplayVersion,UninstallString,DisplayIcon,EstimatedSize
           if ((Get-ItemProperty $key).DisplayName -ne 'retail') { throw "not in Installed apps" }
@@ -619,8 +632,23 @@ jobs:
             for b in retaild retail; do cp "dist/$b-linux-$arch" "image/$platform/$b"; done
           done
           chmod 755 image/*/*
+          mkdir image/data
           echo "IMAGE=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
           echo "VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+      - name: The image runs a server the way compose.yml starts it
+        run: |
+          docker build --build-arg TARGETARCH=amd64 -t check -f packaging/docker/Dockerfile.release .
+          docker run -d --name check --read-only --cap-drop ALL --cap-add NET_BIND_SERVICE \
+            --security-opt no-new-privileges:true -v check:/data check
+          for _ in $(seq 30); do
+            if docker exec check /usr/local/bin/retail server invite --group mine --yes >/dev/null 2>&1; then
+              docker rm -f check >/dev/null
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs check
+          exit 1
       - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
       - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         if: github.ref_type == 'tag'

@@ -9,6 +9,7 @@ use tiny_skia::{Color, Pixmap, Rect};
 
 use crate::draw::{Canvas, Theme, contains, mix, shade, with_alpha};
 use crate::i18n::{tr, trf};
+use crate::page::{ListWheel, Turn};
 use crate::text::{Fonts, Weight};
 use retail_client::words::{
     Tone, ago, conflict_text, duration, error_text, path_line, status_line,
@@ -82,6 +83,8 @@ pub enum Action {
     Wake(String),
     /// Choose a file or a folder and send it to this device
     Send(std::net::Ipv4Addr, String),
+    /// Open a terminal on this device
+    Terminal(Key),
 }
 
 /// The daemon going away during an update, and coming back
@@ -198,6 +201,7 @@ pub struct Ui {
     pub cursor: Option<(f32, f32)>,
     /// First visible device row
     pub scroll: usize,
+    wheel: ListWheel,
     pub toast: Option<(String, Instant)>,
     /// Target state of a clicked toggle, shown until the daemon confirms it
     pub pending: Option<(bool, Instant)>,
@@ -222,6 +226,7 @@ impl Ui {
             dark,
             cursor: None,
             scroll: 0,
+            wheel: ListWheel::default(),
             toast: None,
             pending: None,
             transparent_corners: false,
@@ -357,13 +362,11 @@ impl Ui {
         }
     }
 
-    pub fn scroll_by(&mut self, rows: i32) -> bool {
+    /// Scrolls the devices; true if they moved
+    pub fn scroll_by(&mut self, turn: Turn) -> bool {
         let n = self.status().map_or(0, |s| s.peers.len());
-        let max = n.saturating_sub(MAX_ROWS);
-        let next = (self.scroll as i32 + rows).clamp(0, max as i32) as usize;
-        let changed = next != self.scroll;
-        self.scroll = next;
-        changed
+        let last = n.saturating_sub(MAX_ROWS);
+        self.wheel.turn(turn, &mut self.scroll, last) == Some(true)
     }
 
     fn hovered(&self, r: &Rect) -> bool {
@@ -926,10 +929,16 @@ impl Ui {
                 action: Action::Copy(p.dns_name.clone()),
             });
         }
-        if p.online && !p.wireguard {
+        if p.online && p.takes_files() {
             items.push(MenuItem {
                 label: tr("Send a file or folder…").into(),
                 action: Action::Send(p.ip, p.hostname.clone()),
+            });
+        }
+        if p.online && p.takes_ssh {
+            items.push(MenuItem {
+                label: tr("Open terminal").into(),
+                action: Action::Terminal(p.node_key),
             });
         }
         if !p.online && p.can_wake {

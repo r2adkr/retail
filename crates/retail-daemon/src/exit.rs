@@ -96,6 +96,14 @@ pub fn bypass(sock: socket2::SockRef<'_>, prefer_ipv6: bool) -> io::Result<()> {
     }
 }
 
+/// The network card this device reaches the internet with
+#[cfg(target_os = "macos")]
+pub fn uplink_name() -> Option<String> {
+    ["-inet", "-inet6"]
+        .into_iter()
+        .find_map(|family| macos::default_interface_name(family).ok().flatten())
+}
+
 /// While an exit node is in use: pins the bypass to the interface the default
 /// route uses now (Wi-Fi instead of the cable, say). Returns whether it moved.
 #[cfg(target_os = "macos")]
@@ -1157,7 +1165,8 @@ mod macos {
         Ok(())
     }
 
-    pub(super) fn default_interface(family: &str) -> io::Result<Option<u32>> {
+    /// The name of the network card the default route uses
+    pub(super) fn default_interface_name(family: &str) -> io::Result<Option<String>> {
         let out = std::process::Command::new("/sbin/route")
             .args(["-n", "get", family, "default"])
             .output()?;
@@ -1175,6 +1184,13 @@ mod macos {
                 "reading macOS default route: {}",
                 errors.trim()
             )));
+        };
+        Ok(Some(name.to_string()))
+    }
+
+    pub(super) fn default_interface(family: &str) -> io::Result<Option<u32>> {
+        let Some(name) = default_interface_name(family)? else {
+            return Ok(None);
         };
         let c = std::ffi::CString::new(name).map_err(io::Error::other)?;
         // SAFETY: valid NUL-terminated string

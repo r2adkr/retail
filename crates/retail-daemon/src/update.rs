@@ -19,6 +19,17 @@ use crate::releases;
 /// The first check waits for the network to settle after boot
 const FIRST_CHECK: Duration = Duration::from_secs(60);
 const CHECK_EVERY: Duration = Duration::from_secs(6 * 3600);
+/// The first time the main app could not be added, it is tried again after this
+const ADD_AGAIN: Duration = Duration::from_secs(600);
+/// Installing cuts every connection for some seconds, so an update nobody
+/// asked for waits until this many minutes in a row were quiet, but not for
+/// ever: it may fix something that matters
+const QUIET_MINUTES: u32 = 5;
+const WAIT_AT_MOST: Duration = Duration::from_secs(3 * 24 * 3600);
+/// Less than this in a minute is quiet. The sound of a remote desktop alone,
+/// with a still picture, is several times as much; checks of the links and
+/// keepalives are far below.
+const QUIET_BYTES: u64 = 1 << 20;
 
 /// Systems with official builds
 const OFFICIAL: [&str; 6] = [
@@ -36,6 +47,8 @@ pub struct Updater {
     /// Set once new programs are in place; the daemon then restarts
     restarting: AtomicBool,
     pub restart: Notify,
+    /// Looks for a release now, rather than hours later
+    pub look: Notify,
 }
 
 fn variant() -> String {
@@ -83,6 +96,7 @@ impl Updater {
             state_dir: state_dir.to_path_buf(),
             restarting: AtomicBool::new(false),
             restart: Notify::new(),
+            look: Notify::new(),
         }
     }
 
@@ -119,10 +133,11 @@ impl Updater {
     }
 
     /// Downloads the newest release for this system and puts it in place of
-    /// the running programs, then asks the daemon to restart
-    pub async fn install(&self) -> Result<()> {
+    /// the running programs, then asks the daemon to restart. `busy` is asked
+    /// once more in between; the error is `Busy` then, and nothing has changed.
+    async fn install_unless(&self, busy: &(dyn Fn() -> bool + Sync)) -> Result<()> {
         let latest = self.begin()?;
-        self.finish(latest).await
+        self.finish(latest, busy).await
     }
 
     /// `install` in the background, so the caller sees `installing` at once
@@ -130,7 +145,7 @@ impl Updater {
         let latest = self.begin()?;
         let me = self.clone();
         tokio::spawn(async move {
-            if let Err(e) = me.finish(latest).await {
+            if let Err(e) = me.finish(latest, &|| false).await {
                 tracing::warn!("update failed: {e:#}");
             }
         });
@@ -151,8 +166,8 @@ impl Updater {
         Ok(latest)
     }
 
-    async fn finish(&self, latest: String) -> Result<()> {
-        let result = self.install_version(&latest).await;
+    async fn finish(&self, latest: String, busy: &(dyn Fn() -> bool + Sync)) -> Result<()> {
+        let result = self.install_version(&latest, busy).await;
         let mut s = self.status.lock().unwrap();
         match result {
             // Still installing to whoever asks until the restart
@@ -166,13 +181,15 @@ impl Updater {
             Err(e) => {
                 s.installing = false;
                 s.stage = None;
-                s.error = Some(format!("{e:#}"));
+                if !e.is::<Busy>() {
+                    s.error = Some(format!("{e:#}"));
+                }
                 Err(e)
             }
         }
     }
 
-    async fn install_version(&self, version: &str) -> Result<()> {
+    async fn install_version(&self, version: &str, busy: &(dyn Fn() -> bool + Sync)) -> Result<()> {
         let bin = std::env::current_exe()?
             .parent()
             .context("the daemon has no folder")?
@@ -182,7 +199,7 @@ impl Updater {
             .into_iter()
             .filter(|f| bin.join(f).is_file() || (*f == exe(APP) && lacks_app(&bin)))
             .collect();
-        self.fetch(version, &bin, &files).await
+        self.fetch(version, &bin, &files, busy).await
     }
 
     /// Puts the main app of the running version in place where an older
@@ -204,7 +221,7 @@ impl Updater {
             s.installing = true;
         }
         let result = self
-            .fetch(env!("CARGO_PKG_VERSION"), &bin, &[exe(APP)])
+            .fetch(env!("CARGO_PKG_VERSION"), &bin, &[exe(APP)], &|| false)
             .await;
         {
             let mut s = self.status.lock().unwrap();
@@ -218,7 +235,13 @@ impl Updater {
     }
 
     /// Takes `files` out of the release `version` and puts them into `bin`
-    async fn fetch(&self, version: &str, bin: &Path, files: &[String]) -> Result<()> {
+    async fn fetch(
+        &self,
+        version: &str,
+        bin: &Path,
+        files: &[String],
+        busy: &(dyn Fn() -> bool + Sync),
+    ) -> Result<()> {
         // What lands there runs as root: not in a folder someone else can change
         #[cfg(target_os = "macos")]
         if unsafe { libc::geteuid() } == 0 && !retail_proto::programs::root_only(bin) {
@@ -246,6 +269,10 @@ impl Updater {
             || stage(UpdateStage::Checking, 0, None),
         )
         .await?;
+        if busy() {
+            let _ = std::fs::remove_dir_all(&dir);
+            bail!(Busy);
+        }
         stage(UpdateStage::Replacing, 0, None);
         for f in files {
             replace(&dir.join(f), &bin.join(f))
@@ -306,9 +333,70 @@ fn refresh_mac_app(bin: &Path) {
         && bin.join("retail-tray").is_file()
         && Path::new("/Applications/retail.app").is_dir()
     {
-        let _ = std::process::Command::new(bin.join("retail-tray"))
+        let out = std::process::Command::new(bin.join("retail-tray"))
             .arg("--refresh-app")
             .output();
+        let said = out.map(|o| String::from_utf8_lossy(&o.stderr).trim().to_string());
+        match said {
+            Ok(s) if s.is_empty() => {}
+            Ok(s) => tracing::warn!("retail.app: {s}"),
+            Err(e) => tracing::warn!("retail.app: {e}"),
+        }
+    }
+}
+
+/// Tells from the traffic so far, taken once a minute, when nobody is using
+/// the network
+#[derive(Default)]
+struct Quiet {
+    last: Option<u64>,
+    minutes: u32,
+}
+
+/// How long until the next round, after the main app could not be added
+/// `failures` times in a row: opening retail shows only the popup until then.
+/// Each try may download an installer, so they get rarer.
+fn next_round(failures: u32) -> Duration {
+    match failures {
+        0 => CHECK_EVERY,
+        n => ADD_AGAIN
+            .saturating_mul(2u32.saturating_pow(n - 1))
+            .min(CHECK_EVERY),
+    }
+}
+
+impl Quiet {
+    fn minute(&mut self, total: u64) -> bool {
+        let before = self.last.replace(total);
+        // Counters that went back were reset, which says nothing
+        let moved = before.and_then(|b| total.checked_sub(b));
+        self.minutes = match moved {
+            Some(n) if n < QUIET_BYTES => self.minutes + 1,
+            _ => 0,
+        };
+        self.minutes >= QUIET_MINUTES
+    }
+}
+
+/// A terminal was opened while the update was on its way
+#[derive(Debug)]
+struct Busy;
+
+impl std::fmt::Display for Busy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("a terminal is open or a file is on its way")
+    }
+}
+
+impl std::error::Error for Busy {}
+
+async fn wait_until_quiet(backend: &crate::backend::Backend, start: tokio::time::Instant) {
+    let mut quiet = Quiet::default();
+    // An open terminal would close with the daemon, however little it sends
+    while (!quiet.minute(backend.traffic().await) || backend.in_use())
+        && start.elapsed() < WAIT_AT_MOST
+    {
+        tokio::time::sleep(Duration::from_secs(60)).await;
     }
 }
 
@@ -316,27 +404,54 @@ fn refresh_mac_app(bin: &Path) {
 pub fn spawn(backend: std::sync::Arc<crate::backend::Backend>) {
     tokio::spawn(async move {
         tokio::time::sleep(FIRST_CHECK).await;
+        let mut failures = 0u32;
         loop {
             // Each round in its own task: a panic in one ends that round, not updating for good
-            let backend = backend.clone();
+            let b = backend.clone();
             let round = tokio::spawn(async move {
+                let backend = b;
                 let u = &backend.updater;
-                if let Err(e) = u.add_app().await {
+                let added = u.add_app().await;
+                if let Err(e) = &added {
                     tracing::warn!("could not add the main app: {e:#}");
                 }
                 if u.status().supported
                     && u.check().await.is_ok()
                     && u.status().available
                     && backend.auto_update().await
-                    && let Err(e) = u.install().await
                 {
-                    tracing::warn!("automatic update failed: {e:#}");
+                    let start = tokio::time::Instant::now();
+                    loop {
+                        wait_until_quiet(&backend, start).await;
+                        // Meanwhile a newer one may be out, the user may have
+                        // installed it or turned this off
+                        if u.check().await.is_err()
+                            || !u.status().available
+                            || u.status().installing
+                            || !backend.auto_update().await
+                        {
+                            break;
+                        }
+                        let busy = || backend.in_use() && start.elapsed() < WAIT_AT_MOST;
+                        match u.install_unless(&busy).await {
+                            Err(e) if e.is::<Busy>() => continue,
+                            Err(e) => tracing::warn!("automatic update failed: {e:#}"),
+                            Ok(()) => {}
+                        }
+                        break;
+                    }
                 }
+                added.is_ok()
             });
-            if let Err(e) = round.await {
-                tracing::error!("automatic update check stopped: {e}");
+            match round.await {
+                Ok(true) => failures = 0,
+                Ok(false) => failures = failures.saturating_add(1),
+                Err(e) => tracing::error!("automatic update check stopped: {e}"),
             }
-            tokio::time::sleep(CHECK_EVERY).await;
+            tokio::select! {
+                _ = tokio::time::sleep(next_round(failures)) => {}
+                _ = backend.updater.look.notified() => {}
+            }
         }
     });
 }
@@ -375,4 +490,36 @@ pub fn restart_after_exit() -> ! {
         }
     }
     std::process::exit(75)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_main_app_that_could_not_be_added_is_tried_again_soon() {
+        let minutes = |failures| next_round(failures).as_secs() / 60;
+        assert_eq!(minutes(0), 6 * 60, "nothing to add");
+        assert_eq!([1, 2, 3].map(minutes), [10, 20, 40]);
+        assert_eq!([7, 40, u32::MAX].map(minutes), [6 * 60; 3], "never later");
+    }
+
+    #[test]
+    fn an_update_waits_for_five_quiet_minutes_in_a_row() {
+        // What a still remote desktop with sound moves in a minute
+        const STREAM: u64 = 4 << 20;
+        let (mut q, mut total) = (Quiet::default(), 1 << 30);
+        assert!(!q.minute(total), "nothing to compare with yet");
+        let mut after = |bytes: u64| {
+            total += bytes;
+            q.minute(total)
+        };
+        assert!((0..60).all(|_| !after(STREAM)));
+        assert!((0..4).all(|_| !after(1000)));
+        assert!(!after(STREAM), "used again: it starts over");
+        assert!((0..4).all(|_| !after(1000)));
+        assert!(after(1000));
+        // Reset counters are no quiet minute
+        assert!(!q.minute(0));
+    }
 }

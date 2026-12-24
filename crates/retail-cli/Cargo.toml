@@ -10,6 +10,7 @@ name = "retail"
 path = "src/main.rs"
 
 [dependencies]
+retail-client.workspace = true
 retail-proto.workspace = true
 anyhow.workspace = true
 clap.workspace = true
@@ -19,3 +20,9 @@ tokio.workspace = true
 serde = { workspace = true, features = ["derive"] }
 ratatui = { version = "0.30.2", default-features = false, features = ["crossterm"] }
 qrcode = { version = "0.14", default-features = false }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console"] }

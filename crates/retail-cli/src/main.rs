@@ -1,4 +1,6 @@
 mod doctor;
+mod groups;
+mod ssh;
 mod tui;
 
 use anyhow::{Context, Result, bail};
@@ -9,8 +11,8 @@ use retail_proto::api::{
     AclRequest, ApiError, BackendState, BackupRequest, BackupResponse, ExpiryRequest,
     HelperDeviceRequest, HelperStartRequest, HelperStatus, InviteRequest, InviteResponse,
     PortState, PrefsRequest, RemoveRequest, RenewRequest, RestoreRequest, RoutesRequest,
-    ServerSelect, ServerStartRequest, ServerStatus, StatusResponse, TagsRequest, UpRequest,
-    WireguardReach, WireguardRequest, WireguardResponse,
+    ServerNode, ServerSelect, ServerStartRequest, ServerStatus, StatusResponse, TagsRequest,
+    UpRequest, WireguardReach, WireguardRequest, WireguardResponse,
 };
 
 #[derive(Parser)]
@@ -103,6 +105,10 @@ enum Cmd {
         /// but not each other (faster than the server's relay)
         #[arg(long, value_name = "true|false", num_args = 0..=1, default_missing_value = "true")]
         relay_for_others: Option<bool>,
+        /// On a Mac: turn AirDrop and AirPlay off while a remote desktop or
+        /// another stream comes in over Wi-Fi, which they make stutter
+        #[arg(long, value_name = "true|false", num_args = 0..=1, default_missing_value = "true")]
+        steady_wifi: Option<bool>,
         /// Keep what this device sends under this many Mbit/s (about 90% of
         /// the line's upload speed), so a download through it does not slow
         /// everything else; `off` removes the limit
@@ -115,6 +121,35 @@ enum Cmd {
         /// Hostname or mesh IP
         device: String,
     },
+    /// Open a terminal on another device, or run a command there
+    ///
+    /// That device must receive terminals (`retail ssh-access on`), and its
+    /// user is asked the first time. There is no password or key to set up.
+    Ssh {
+        /// Its name, mesh IP or key
+        device: String,
+        /// Give the command a terminal (for full-screen programs)
+        #[arg(short)]
+        t: bool,
+        /// The name now belongs to another device, or to one set up anew
+        #[arg(long)]
+        new_device: bool,
+        /// In a window the app opened for this: in the app's language, and
+        /// open until what went wrong was read
+        #[arg(long, hide = true)]
+        window: bool,
+        /// Run this instead of a shell
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
+    /// Decide which devices may open a terminal on this one
+    SshAccess {
+        #[command(subcommand)]
+        cmd: Option<ssh::AccessCmd>,
+    },
+    /// Joins the `ssh` that `retail ssh` starts to its connection
+    #[command(hide = true)]
+    SshProxy,
     /// Check for a new release and install it
     Update {
         /// Only check, do not install
@@ -191,14 +226,22 @@ enum ServerCmd {
     },
     /// Stop the server. Devices stay registered for when it starts again.
     Stop,
-    /// Show the server's addresses, devices and invites
+    /// Show the server's addresses, devices and invites, with their groups
     Status {
         #[arg(long)]
         json: bool,
     },
     /// Create an invite code (single-use, valid 24 h)
     Invite {
-        /// Let any number of devices join with it
+        /// Groups the devices that join go in: names or ids, `mine` for your
+        /// own devices (full access), `guests` (repeatable, or a,b). Needed,
+        /// but for a new code of a named invite, which keeps its groups.
+        #[arg(long, short, value_name = "NAME")]
+        group: Vec<String>,
+        /// Choose My devices without asking
+        #[arg(long)]
+        yes: bool,
+        /// Let up to 100 devices join with it
         #[arg(long)]
         reusable: bool,
         /// Validity in hours (a named invite never expires without it)
@@ -214,7 +257,15 @@ enum ServerCmd {
     Phone {
         /// A name for the phone
         name: String,
-        /// A new QR code for a phone already added; its old settings stop working
+        /// Groups it goes in: names or ids, `mine` for your own devices (full
+        /// access), `guests` (repeatable, or a,b). Needed for a new phone.
+        #[arg(long, short, value_name = "NAME", conflicts_with = "renew")]
+        group: Vec<String>,
+        /// Choose My devices without asking
+        #[arg(long)]
+        yes: bool,
+        /// A new QR code for a phone already added; its old settings stop
+        /// working, its groups stay
         #[arg(long)]
         renew: bool,
         /// Write the settings to this file instead of printing a QR code
@@ -267,7 +318,7 @@ enum ServerCmd {
         #[arg(long)]
         never: bool,
     },
-    /// Save the server's data (devices, invites, rules, keys) to a
+    /// Save the server's data (devices, invites, groups, rules, keys) to a
     /// passphrase-encrypted file, to move or restore the server
     Backup { file: String },
     /// Replace this device's server data with a backup's (the server must be
@@ -275,8 +326,19 @@ enum ServerCmd {
     Restore { file: String },
     /// Revoke an invite (a named one stops working at once)
     Revoke { id: i64 },
-    /// Show the audit log: devices joining and removed, invites, access
-    /// rules, tags, routes and key lifetimes, newest last
+    /// Expire an invite and remove every device that joined with it. This
+    /// device stays.
+    RemoveInvited {
+        id: i64,
+        /// A device that stays: name, mesh IP or id (may be repeated)
+        #[arg(long, value_name = "DEVICE")]
+        keep: Vec<String>,
+        /// Do it; otherwise only list the devices
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Show the audit log: devices joining and removed, invites, groups,
+    /// access rules, tags, routes and key lifetimes, newest last
     Audit {
         /// How many of the newest entries
         #[arg(long, short = 'n', default_value_t = 50)]
@@ -285,7 +347,18 @@ enum ServerCmd {
         #[arg(long)]
         json: bool,
     },
-    /// Access between devices: show the rules, or change them
+    /// Groups of devices, which say who may connect to whom: show them, or
+    /// change them
+    ///
+    /// A device may be in several groups, and may do what any of them allows.
+    /// In none it can only answer others. `mine` (My devices) always has every
+    /// permission; `guests` reach nothing until you say what.
+    #[command(visible_alias = "group")]
+    Groups {
+        #[command(subcommand)]
+        cmd: Option<groups::GroupsCmd>,
+    },
+    /// Access rules, which narrow what groups allow: show them, or change them
     Acl {
         #[command(subcommand)]
         cmd: Option<AclCmd>,
@@ -316,8 +389,9 @@ enum ServerCmd {
 
 #[derive(Subcommand)]
 enum AclCmd {
-    /// Allow FROM to reach TO (selectors: `*`, `tag:NAME`, a device name, IP or id).
-    /// The first rule turns access control on: devices then reach only what a rule allows.
+    /// Let FROM reach TO (selectors: `*`, `tag:NAME`, a device name, IP or id),
+    /// if a group allows it too: rules never add to what groups allow. The
+    /// first one turns them on; from then on every connection needs a rule.
     Allow {
         #[arg(long, required = true, num_args = 1..)]
         from: Vec<String>,
@@ -331,7 +405,7 @@ enum AclCmd {
     Remove { n: usize },
     /// Replace the policy with a JSON file (`-` reads standard input)
     Set { file: String },
-    /// Turn access control off: every device reaches every other
+    /// Remove all rules: groups alone decide who reaches whom
     Off,
 }
 
@@ -346,13 +420,17 @@ impl Client {
         &self,
         req: reqwest::RequestBuilder,
     ) -> Result<T> {
+        Ok(self.answer(req).await?.json().await?)
+    }
+
+    async fn answer(&self, req: reqwest::RequestBuilder) -> Result<reqwest::Response> {
         let req = req.header("X-Retail-Local", "1");
         let resp = req
             .send()
             .await
             .with_context(|| format!("cannot reach retaild at {} (is it running?)", self.base))?;
-        if !resp.status().is_success() {
-            let status = resp.status();
+        let status = resp.status();
+        if !status.is_success() && status != reqwest::StatusCode::SWITCHING_PROTOCOLS {
             let msg = resp
                 .json::<ApiError>()
                 .await
@@ -360,7 +438,7 @@ impl Client {
                 .unwrap_or_default();
             bail!("{msg} ({status})");
         }
-        Ok(resp.json().await?)
+        Ok(resp)
     }
 
     async fn get<T: serde::de::DeserializeOwned>(&self, path: &str) -> Result<T> {
@@ -376,6 +454,32 @@ impl Client {
         path: &str,
         body: Option<&T>,
     ) -> Result<R> {
+        self.call(self.change(path, body)?).await
+    }
+
+    /// The answer as it comes
+    async fn send<T: serde::Serialize>(
+        &self,
+        path: &str,
+        body: Option<&T>,
+    ) -> Result<reqwest::Response> {
+        self.answer(self.change(path, body)?).await
+    }
+
+    /// A connection of its own through the daemon
+    async fn upgrade(&self, path: &str) -> Result<reqwest::Upgraded> {
+        let req = self
+            .change::<()>(path, None)?
+            .header("Connection", "upgrade")
+            .header("Upgrade", "retail-ssh");
+        Ok(self.answer(req).await?.upgrade().await?)
+    }
+
+    fn change<T: serde::Serialize>(
+        &self,
+        path: &str,
+        body: Option<&T>,
+    ) -> Result<reqwest::RequestBuilder> {
         if !self.unix
             && let Ok(addr) = self
                 .base
@@ -394,14 +498,15 @@ impl Client {
         if let Some(b) = body {
             req = req.json(b);
         }
-        self.call(req).await
+        Ok(req)
     }
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
     let cli = Cli::parse();
-    let http = reqwest::Client::builder();
+    // This computer only: a proxy would get the token, and could not reach it
+    let http = reqwest::Client::builder().no_proxy();
     #[cfg(target_os = "macos")]
     let (http, unix) = match cli.api.parse() {
         Ok(addr) => match retail_proto::local::connect_macos(addr)? {
@@ -507,6 +612,29 @@ async fn main() -> Result<()> {
                 r.sent_by.join(", ")
             );
         }
+        Cmd::Ssh {
+            device,
+            t,
+            new_device,
+            window,
+            command,
+        } => {
+            if window {
+                retail_client::i18n::set(retail_client::config::Config::load().language);
+            }
+            let req = retail_proto::api::SshOpen { device, new_device };
+            let ended = ssh::run(&client, &cli.api, req, t, window, command).await;
+            std::process::exit(if window {
+                ssh::read_first(ended)
+            } else {
+                ended.unwrap_or_else(|e| {
+                    eprintln!("Error: {e:#}");
+                    ssh::NO_CONNECTION
+                })
+            });
+        }
+        Cmd::SshAccess { cmd } => ssh::access(&client, cmd).await?,
+        Cmd::SshProxy => ssh::proxy(&client).await?,
         Cmd::Update { check } => {
             let st: StatusResponse = client.post::<(), _>("/update/check", None).await?;
             let u = &st.update;
@@ -533,6 +661,7 @@ async fn main() -> Result<()> {
             advertise_routes,
             open_router_port,
             relay_for_others,
+            steady_wifi,
             upload_limit,
         } => {
             let advertise_routes = advertise_routes.map(|r| {
@@ -571,6 +700,7 @@ async fn main() -> Result<()> {
                 open_router_port,
                 upload_limit_mbit,
                 relay_for_others,
+                steady_wifi,
             };
             let st = client
                 .post::<_, StatusResponse>("/prefs", Some(&req))
@@ -675,17 +805,36 @@ async fn server(client: &Client, cmd: ServerCmd) -> Result<()> {
             st
         }
         ServerCmd::Invite {
+            group,
+            yes,
             reusable,
             hours,
             name,
         } => {
+            let st = groups::status(client).await?;
+            let name = name.map(|n| n.trim().to_string());
+            // A new code for a named invite keeps its groups, if there are any
+            let kept = (st.invites.iter())
+                .find(|i| name.is_some() && i.name == name)
+                .filter(|i| group.is_empty() && !i.groups.is_empty());
             let req = InviteRequest {
                 reusable,
                 ttl_hours: hours,
                 name,
+                groups: match kept {
+                    Some(i) => {
+                        if let Some((text, true)) = groups::note(&st.groups, &i.groups) {
+                            eprintln!("{text}");
+                        }
+                        Vec::new()
+                    }
+                    None => groups::choose(&st, &group, yes)?,
+                },
             };
             let inv: InviteResponse = client.post("/server/invite", Some(&req)).await?;
             println!("{}", inv.code);
+            let into = kept.map_or(&req.groups, |i| &i.groups);
+            eprintln!("{}", groups::joining(&st, into));
             eprintln!("On the other device: retail up --invite <code>  (or paste it in Settings)");
             return Ok(());
         }
@@ -712,20 +861,30 @@ async fn server(client: &Client, cmd: ServerCmd) -> Result<()> {
             }
             return Ok(());
         }
-        ServerCmd::Phone { name, renew, file } => {
+        ServerCmd::Phone {
+            name,
+            group,
+            yes,
+            renew,
+            file,
+        } => {
             if let Some(f) = &file
                 && std::path::Path::new(f).exists()
             {
                 bail!("{f} exists already; choose another name");
             }
-            let id = if renew {
+            let (id, groups) = if renew {
                 let current: ServerStatus = client.get("/server").await?;
-                Some(find_device(&current, &name)?)
+                (Some(find_device(&current, &name)?), Vec::new())
             } else {
-                None
+                let st = groups::status(client).await?;
+                (None, groups::choose(&st, &group, yes)?)
             };
             let r: WireguardResponse = client
-                .post("/server/wireguard", Some(&WireguardRequest { name, id }))
+                .post(
+                    "/server/wireguard",
+                    Some(&WireguardRequest { name, id, groups }),
+                )
                 .await?;
             match &file {
                 Some(f) => {
@@ -792,7 +951,7 @@ async fn server(client: &Client, cmd: ServerCmd) -> Result<()> {
                 if node.advertised_routes.is_empty() {
                     bail!(
                         "{} offers no networks (on it: retail set --advertise-routes 192.168.1.0/24)",
-                        node.hostname
+                        groups::device(node)
                     );
                 }
                 let mut all = node.approved_routes.clone();
@@ -899,6 +1058,42 @@ async fn server(client: &Client, cmd: ServerCmd) -> Result<()> {
                 .post::<(), _>(&format!("/server/invites/{id}/revoke"), None)
                 .await?
         }
+        ServerCmd::RemoveInvited { id, keep, yes } => {
+            let current: ServerStatus = client.get("/server").await?;
+            if !current.invites.iter().any(|i| i.id == id) {
+                bail!("no invite {id} (see `retail server status`)");
+            }
+            let keep = keep
+                .iter()
+                .map(|d| find_device(&current, d))
+                .collect::<Result<Vec<_>>>()?;
+            let stays = |n: &ServerNode| keep.contains(&n.id) || current.own == Some(n.id);
+            let joined = (current.nodes.iter()).filter(|n| n.invite_id == Some(id) && !stays(n));
+            if !yes {
+                println!("Devices that joined with invite {id}:");
+                for n in joined {
+                    println!("  #{:<4} {:<20} {}", n.id, groups::device(n), n.ip);
+                }
+                println!("Nothing was changed. Add --yes to expire the invite and remove them.");
+                return Ok(());
+            }
+            let before: Vec<_> = joined.cloned().collect();
+            let st: ServerStatus = client
+                .post(
+                    &format!("/server/invites/{id}/remove"),
+                    Some(&retail_proto::api::RemoveInvitedRequest { keep }),
+                )
+                .await?;
+            let gone = before
+                .iter()
+                .filter(|b| !st.nodes.iter().any(|n| n.id == b.id));
+            println!("The invite expired. Removed:");
+            for n in gone {
+                println!("  {} {}", groups::device(n), n.ip);
+            }
+            print_pending(&st);
+            return Ok(());
+        }
         ServerCmd::Tag { device, tags } => {
             let current: ServerStatus = client.get("/server").await?;
             let id = find_device(&current, &device)?;
@@ -928,6 +1123,7 @@ async fn server(client: &Client, cmd: ServerCmd) -> Result<()> {
                 .post("/server/helper-device", Some(&HelperDeviceRequest { id }))
                 .await?
         }
+        ServerCmd::Groups { cmd } => return groups::run(client, cmd).await,
         ServerCmd::Acl { cmd } => {
             let current: ServerStatus = client.get("/server").await?;
             let acl = match cmd {
@@ -960,10 +1156,7 @@ async fn server(client: &Client, cmd: ServerCmd) -> Result<()> {
                     Some(acl)
                 }
                 Some(AclCmd::Remove { n }) => {
-                    let mut acl = current
-                        .acl
-                        .clone()
-                        .context("access control is off: there are no rules")?;
+                    let mut acl = current.acl.clone().context("there are no access rules")?;
                     if n == 0 || n > acl.rules.len() {
                         anyhow::bail!("there is no rule {n}");
                     }
@@ -1074,18 +1267,34 @@ fn print_expiry(st: &ServerStatus) {
 
 /// A device by name (`laptop` or `laptop.retail.internal`), mesh IP or id
 fn find_device(st: &ServerStatus, device: &str) -> Result<i64> {
-    let d = device.trim().to_ascii_lowercase();
-    st.nodes
-        .iter()
-        .find(|n| {
-            n.hostname == d
-                || n.dns_name == d
-                || n.dns_name.split('.').next() == Some(d.as_str())
-                || n.ip.to_string() == d
-                || n.id.to_string() == d
-        })
-        .map(|n| n.id)
+    lookup_device(st, device)?
         .with_context(|| format!("no device {device} (see `retail server status`)"))
+}
+
+/// The same, `None` for no such device. What only one device can have goes
+/// first: they name themselves, so a hostname may be another's, or a number.
+fn lookup_device(st: &ServerStatus, device: &str) -> Result<Option<i64>> {
+    let d = device.trim().to_ascii_lowercase();
+    let unique: [&dyn Fn(&ServerNode) -> bool; 3] = [
+        &|n| n.id.to_string() == d,
+        &|n| n.ip.to_string() == d,
+        &|n| !n.dns_name.is_empty() && (n.dns_name == d || groups::device(n) == d),
+    ];
+    if let Some(n) = (unique.iter()).find_map(|is| st.nodes.iter().find(|n| is(n))) {
+        return Ok(Some(n.id));
+    }
+    let called: Vec<_> = st.nodes.iter().filter(|n| n.hostname == d).collect();
+    match called[..] {
+        [] => Ok(None),
+        [n] => Ok(Some(n.id)),
+        _ => {
+            let each = |n: &&ServerNode| format!("{} ({}, {})", n.id, groups::device(n), n.ip);
+            bail!(
+                "several devices are called {device}; give the id of one: {}",
+                called.iter().map(each).collect::<Vec<_>>().join(", ")
+            )
+        }
+    }
 }
 
 /// `*` and `tag:` as they are, devices to `id:N`
@@ -1101,7 +1310,7 @@ fn selector(st: &ServerStatus, s: &str) -> Result<String> {
 fn print_acl(st: &ServerStatus) {
     let Some(acl) = &st.acl else {
         println!(
-            "access:  open, every device reaches every other (`retail server acl allow` adds a rule)"
+            "access:  no rules, groups alone decide who reaches whom (`retail server groups`)"
         );
         return;
     };
@@ -1113,10 +1322,12 @@ fn print_acl(st: &ServerStatus) {
             .nodes
             .iter()
             .find(|n| n.id == id)
-            .map_or(sel.clone(), |n| n.hostname.clone()),
+            .map_or(sel.clone(), |n| groups::device(n).to_string()),
         None => sel.clone(),
     };
-    println!("access:  only what these rules allow (replies always return)");
+    println!(
+        "access:  what groups allow (`retail server groups`), but only where one of these rules allows it too (replies always return)"
+    );
     if acl.rules.is_empty() {
         println!("         no rules: devices reach nothing");
     }
@@ -1137,7 +1348,7 @@ fn print_acl(st: &ServerStatus) {
         .nodes
         .iter()
         .filter(|n| !n.tags.is_empty())
-        .map(|n| format!("{}: {}", n.hostname, n.tags.join(", ")))
+        .map(|n| format!("{}: {}", groups::device(n), n.tags.join(", ")))
         .collect();
     if !tagged.is_empty() {
         println!("tags:    {}", tagged.join("; "));
@@ -1184,7 +1395,7 @@ fn print_server(st: &ServerStatus) {
             .nodes
             .iter()
             .find(|n| n.id == id)
-            .map_or_else(|| format!("#{id}"), |n| n.hostname.clone());
+            .map_or_else(|| format!("#{id}"), |n| groups::device(n).to_string());
         println!(
             "helper:  device {name} ({})",
             if st.helper_device_linked {
@@ -1195,7 +1406,7 @@ fn print_server(st: &ServerStatus) {
         );
     }
     if st.acl.is_some() {
-        println!("access:  limited by rules (`retail server acl`)");
+        println!("access:  what groups allow, narrowed by rules (`retail server acl`)");
     }
     if let Some(d) = st.key_expiry_days {
         println!("keys:    expire after {d} days (`retail server expiry`)");
@@ -1218,9 +1429,20 @@ fn print_server(st: &ServerStatus) {
     }
     if !st.nodes.is_empty() {
         println!();
-        println!("{:<5} {:<16} {:<30} {:<8} STATUS", "ID", "IP", "NAME", "OS");
+        let in_groups = |n: &ServerNode| groups::names(&st.groups, &n.groups);
+        let width = st.nodes.iter().map(|n| groups::width(&in_groups(n)));
+        let width = width.max().unwrap_or(0).max("GROUPS".len());
+        println!(
+            "{:<5} {:<16} {:<30} {:<8} {:<width$} STATUS",
+            "ID", "IP", "NAME", "OS", "GROUPS"
+        );
         for n in &st.nodes {
             let status = if n.online { "online" } else { "offline" };
+            let own = if st.own == Some(n.id) {
+                " (this device)"
+            } else {
+                ""
+            };
             let exit = if n.exit_node { " exit node" } else { "" };
             let tags = if n.tags.is_empty() {
                 String::new()
@@ -1255,53 +1477,72 @@ fn print_server(st: &ServerStatus) {
                 format!(" routes {}", live.join(","))
             };
             println!(
-                "{:<5} {:<16} {:<30} {:<8} {status}{exit}{routes}{key}{tags}",
+                "{:<5} {:<16} {:<30} {:<8} {} {status}{own}{exit}{routes}{key}{tags}",
                 n.id,
                 n.ip.to_string(),
                 name,
-                n.os
+                n.os,
+                groups::pad(&in_groups(n), width)
             );
             if !waiting.is_empty() {
                 println!(
                     "      offers {} (approve: retail server routes {})",
                     waiting.join(", "),
-                    n.hostname
+                    n.id
                 );
             }
         }
     }
-    let named: Vec<_> = st.invites.iter().filter(|i| i.name.is_some()).collect();
-    if !named.is_empty() {
+    print_pending(st);
+    let now = now_unix();
+    let invites: Vec<_> = (st.invites.iter())
+        .filter(|i| i.name.is_some() || i.usable(now))
+        .collect();
+    if !invites.is_empty() {
         println!();
-        println!("{:<5} {:<20} {:<6} EXPIRES", "ID", "NAMED INVITE", "USES");
-        for i in named {
-            let expires = if i.expires_at == i64::MAX {
-                "never".to_string()
-            } else {
-                format!("in {}h", (i.expires_at - now_unix()).max(0) / 3600)
+        println!(
+            "{:<5} {:<20} {:<6} {:<9} GROUPS",
+            "ID", "INVITE", "USES", "EXPIRES"
+        );
+        for i in invites {
+            let expires = match i.expires_at {
+                i64::MAX => "never".to_string(),
+                at if at <= now => "expired".to_string(),
+                at => format!("in {}h", (at - now) / 3600),
+            };
+            let name = match &i.name {
+                Some(n) => n,
+                None if i.reusable => "(reusable)",
+                None => "(one-time)",
             };
             println!(
-                "{:<5} {:<20} {:<6} {expires}",
+                "{:<5} {} {:<6} {expires:<9} {}",
                 i.id,
-                i.name.as_deref().unwrap_or(""),
-                i.uses
+                groups::pad(name, 20),
+                i.uses,
+                groups::names(&st.groups, &i.groups)
             );
         }
     }
-    let open: Vec<_> = st
-        .invites
-        .iter()
-        .filter(|i| i.name.is_none() && (!i.used || i.reusable))
+}
+
+/// Names the devices that may still talk to one that was removed
+fn removal_note(st: &ServerStatus) -> Option<String> {
+    let names: Vec<_> = (st.nodes.iter())
+        .filter(|n| n.removal_pending)
+        .map(groups::device)
         .collect();
-    if !open.is_empty() {
-        println!();
-        println!(
-            "invites: {}",
-            open.iter()
-                .map(|i| format!("#{}{}", i.id, if i.reusable { " (reusable)" } else { "" }))
-                .collect::<Vec<_>>()
-                .join(", ")
-        );
+    (!names.is_empty()).then(|| {
+        format!(
+            "Not told of the last removal yet: {}. They will be as soon as they reach the server; until then they may still talk to the removed device directly.",
+            names.join(", ")
+        )
+    })
+}
+
+fn print_pending(st: &ServerStatus) {
+    if let Some(note) = removal_note(st) {
+        println!("\n{note}");
     }
 }
 
@@ -1617,6 +1858,48 @@ fn open_browser(url: &str) -> bool {
 mod tests {
     use super::*;
     use retail_proto::api::AuditEntry;
+
+    #[test]
+    fn a_device_cannot_pose_as_another_by_its_hostname() {
+        let node = |id: i64, hostname: &str, label: &str| {
+            serde_json::from_value(serde_json::json!({
+                "id": id, "hostname": hostname, "dns_name": format!("{label}.retail.internal"),
+                "os": "linux", "ip": format!("100.64.0.{id}"), "online": true, "exit_node": false,
+            }))
+            .unwrap()
+        };
+        let mut st = ServerStatus {
+            nodes: vec![
+                node(2, "laptop", "laptop-2"),
+                node(3, "laptop", "laptop"),
+                node(4, "3", "3"),
+                node(5, "pc", "pc-2"),
+            ],
+            ..Default::default()
+        };
+        let find = |st: &ServerStatus, s: &str| find_device(st, s).map_err(|e| e.to_string());
+        for (typed, id) in [
+            ("laptop", 3),
+            ("Laptop.retail.internal", 3),
+            ("laptop-2", 2),
+            ("3", 3),
+            ("100.64.0.4", 4),
+            // The only one of that hostname
+            ("pc", 5),
+        ] {
+            assert_eq!(find(&st, typed), Ok(id), "{typed}");
+        }
+        st.nodes.push(node(6, "pc", "pc-3"));
+        let e = find(&st, "pc").unwrap_err();
+        assert!(
+            e.contains("5 (pc-2, 100.64.0.5), 6 (pc-3, 100.64.0.6)"),
+            "{e}"
+        );
+        assert!(find(&st, "nas").unwrap_err().starts_with("no device nas"));
+        // A server from before names has none to match
+        st.nodes[0].dns_name.clear();
+        assert!(find(&st, "").is_err());
+    }
 
     #[test]
     fn audit_lines_read_well() {

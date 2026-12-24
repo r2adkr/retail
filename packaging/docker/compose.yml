@@ -2,7 +2,10 @@
 #
 #   cp packaging/docker/example.env packaging/docker/.env   # then edit it
 #   docker compose -f packaging/docker/compose.yml up -d
-#   docker compose -f packaging/docker/compose.yml exec retail-server retail server invite
+#   docker compose -f packaging/docker/compose.yml exec retail-server retail server invite --group mine
+#
+# That invites a device of your own, with full access. For others' devices:
+# --group guests, or a group you made (retail server groups).
 #
 # Port 443/tcp must be reachable from the internet (under RETAIL_SERVE_DOMAIN
 # if you set one), and 3478/udp is the STUN service nodes use to find their

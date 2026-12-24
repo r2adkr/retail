@@ -31,7 +31,7 @@ button:disabled{opacity:.5;cursor:default}
 .item{display:flex;align-items:center;gap:8px 12px;flex-wrap:wrap;padding:12px 0;border-top:1px solid var(--line)}
 .item:first-child{border-top:0}
 .main{flex:1 1 200px;min-width:0}
-.name{font-weight:600;display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.name{font-weight:600;display:flex;align-items:center;gap:6px;flex-wrap:wrap;overflow-wrap:anywhere}
 .meta{color:var(--dim);font-size:12.5px;margin-top:2px}
 .side{display:flex;align-items:center;gap:6px;margin-left:auto}
 .dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:#9aa1aa}
@@ -43,8 +43,8 @@ details.menu{position:relative}
 details.menu>summary{list-style:none}
 details.menu>summary::-webkit-details-marker{display:none}
 .pop{position:absolute;right:0;top:calc(100% + 4px);z-index:5;background:var(--pop);border:1px solid var(--line);border-radius:10px;box-shadow:var(--shadow);padding:4px;min-width:180px}
-.pop a,.pop button{display:block;width:100%;text-align:left;border:0;background:none;padding:8px 10px;border-radius:7px;color:var(--text);text-decoration:none}
-.pop a:hover,.pop button:hover{background:var(--chip)}
+.pop button{display:block;width:100%;text-align:left;border:0;background:none;padding:8px 10px;border-radius:7px;color:var(--text);text-decoration:none}
+.pop button:hover{background:var(--chip)}
 .pop .sub{color:var(--dim)}
 .seg{display:flex;background:var(--chip);border-radius:10px;padding:3px;gap:3px}
 .seg button{flex:1;border:0;background:none;color:var(--dim);border-radius:8px;padding:7px 10px}
@@ -61,22 +61,37 @@ details.menu>summary::-webkit-details-marker{display:none}
 .share .qr{width:148px;height:148px;background:#fff;border-radius:10px;padding:6px;flex:none}
 .share .qr svg{width:100%;height:100%;display:block}
 .share .text{flex:1 1 200px;min-width:0;display:grid;gap:8px}
+.pick{max-height:45vh;overflow:auto}
+.pick label{display:flex;align-items:center;gap:10px;padding:8px 0;border-top:1px solid var(--line);color:var(--text);font-size:14px}
+.pick label:first-child{border-top:0}
+.pick .meta{display:block}
+.field .pick{max-height:none}
+.pick .sub{color:var(--dim);font-size:12.5px;padding:10px 0 2px;border-top:1px solid var(--line)}
+.say:not(:empty){margin-top:12px}
+.say>*{margin:0}
+.say h4{font-size:12.5px;font-weight:600;color:var(--dim);margin:12px 0 0}
 .files{display:grid;gap:8px;margin:12px 0}
 .rule{display:flex;align-items:center;gap:8px;padding:8px 0;border-top:1px solid var(--line)}
 .rule:first-child{border-top:0}
 .rule .what{flex:1;min-width:0}
 .addrule{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin-top:12px}
-.addrule select,.addrule input{font:inherit;border:1px solid var(--line);background:var(--card);color:var(--text);border-radius:9px;padding:6px 8px}
+.addrule select,.addrule input{font:inherit;border:1px solid var(--line);background:var(--card);color:var(--text);border-radius:9px;padding:6px 8px;max-width:100%}
 .addrule input{flex:1 1 160px}
+.chips{display:flex;flex-wrap:wrap;align-items:center;gap:4px 6px;margin-top:5px;padding:0;border:0;background:none;color:var(--dim);font-size:12.5px;text-align:left;white-space:normal}
+.chip{font-size:12px;padding:0 8px;border:1px solid var(--line);border-radius:99px;color:var(--text);overflow-wrap:anywhere}
+.chip.none{border-style:dashed;color:var(--dim)}
+.chips:hover .chip{border-color:var(--accent)}
+.perms{display:grid;grid-template-columns:max-content 1fr;gap:2px 14px;margin:4px 0 0;font-size:12.5px}
+.perms dt{color:var(--dim)}.perms dd{margin:0;overflow-wrap:anywhere}
 .tag{font-size:12px;padding:1px 7px;border-radius:99px;background:var(--chip);color:var(--dim)}
 .file{display:flex;align-items:center;justify-content:space-between;gap:10px}
 dialog{border:1px solid var(--line);border-radius:16px;background:var(--card);color:var(--text);padding:22px;width:min(440px,92vw)}
 dialog::backdrop{background:#0006}
-dialog h3{margin:0 0 4px;font-size:17px}
+dialog h3{margin:0 0 4px;font-size:17px;overflow-wrap:anywhere}
 .actions{display:flex;justify-content:flex-end;gap:8px;margin-top:18px}
-.toast{position:fixed;bottom:18px;left:50%;transform:translateX(-50%);background:var(--text);color:var(--bg);padding:8px 14px;border-radius:9px;opacity:0;transition:opacity .2s;pointer-events:none;max-width:90vw}
+.toast{position:fixed;inset:auto auto 18px 50%;margin:0;border:0;transform:translateX(-50%);background:var(--text);color:var(--bg);padding:8px 14px;border-radius:9px;opacity:0;transition:opacity .2s;pointer-events:none;max-width:90vw}
 .toast.show{opacity:1}
-@media(max-width:560px){.rows{grid-template-columns:1fr;gap:0}.rows dd{margin-bottom:10px}}
+@media(max-width:560px){.rows{grid-template-columns:1fr;gap:0}.rows dd{margin-bottom:10px}.perms{grid-template-columns:1fr;gap:0}.perms dd{margin-bottom:6px}}
 </style>
 </head>
 <body>
@@ -92,18 +107,26 @@ dialog h3{margin:0 0 4px;font-size:17px}
 <div class="card"><div id="invites"></div></div>
 <div class="head"><h2 data-t>Devices</h2><span id="count" class="muted small"></span></div>
 <div class="card"><div id="nodes"></div></div>
+<p id="pendingNote" class="muted small" style="margin:10px 4px 0" hidden></p>
 <p id="meshNote" class="muted small" style="margin:10px 4px 0"></p>
-<div class="head"><h2 data-t>Access</h2></div>
+<div class="head"><h2 data-t>Groups</h2><button onclick="openGroup(0)" data-t>New group</button></div>
+<div id="rulesNote" class="notice" data-t hidden>Access rules are on: a connection also needs a rule that allows it, whatever the groups say.</div>
+<div class="card"><div id="groups"></div></div>
+<p class="muted small" style="margin:10px 4px 0" data-t>A device can be in several groups and may do everything any of them allows.</p>
+<div class="head"><h2 data-t>Access rules</h2></div>
 <div class="card pad"><div id="access"></div></div>
 <div class="head"><h2 data-t>Device keys</h2></div>
 <div class="card pad"><div id="keys"></div></div>
 <div id="backupBox" hidden><div class="head"><h2 data-t>Backup</h2></div>
-<div class="card pad"><p style="margin:0 0 12px" data-t>A backup holds this server's devices, invites, rules and keys. Restore it on another device to move the server there; the devices keep their addresses and names.</p><button onclick="openBackup()" data-t>Download backup…</button></div></div>
+<div class="card pad"><p style="margin:0 0 12px" data-t>A backup holds this server's devices, groups, invites, rules and keys. Restore it on another device to move the server there; the devices keep their addresses and names.</p><button onclick="openBackup()" data-t>Download backup…</button></div></div>
 </div>
 </main>
 
 <dialog id="createDlg"><div id="createBody"></div></dialog>
 <dialog id="shareDlg"><h3 id="shareTitle"></h3><p class="muted small" style="margin:0 0 14px" data-t>Scan it with a phone, or copy the code and paste it into retail settings on the other device.</p><div class="share" id="shareBody"></div><div class="actions"><button onclick="$('#shareDlg').close()" data-t>Close</button></div></dialog>
+<dialog id="groupsDlg"><div id="groupsBody"></div></dialog>
+<dialog id="groupDlg"><div id="groupBody"></div></dialog>
+<dialog id="removeDlg"><div id="removeBody"></div></dialog>
 <dialog id="uploadDlg"><div id="uploadBody"></div></dialog>
 <dialog id="backupDlg"><div id="backupBody"></div></dialog>
 <dialog id="meshCidrDlg" aria-labelledby="meshCidrTitle" aria-describedby="meshCidrWarning" oncancel="if($('#meshCidrFields').disabled)event.preventDefault()">
@@ -130,7 +153,7 @@ dialog h3{margin:0 0 4px;font-size:17px}
 </fieldset>
 </form>
 </dialog>
-<div id="toast" class="toast" role="status"></div>
+<div id="toast" class="toast" role="status" popover="manual"></div>
 
 <script>
 // Translations, keyed by the English text: [한국어, 日本語, 简体中文, Español].
@@ -208,6 +231,12 @@ const TR={
 "Management turned off":["관리 허용을 껐습니다","管理の許可をやめました","已取消管理权限","Gestión desactivada"],
 "Remove {host} from the network? It will need an invite to come back.":["{host}을(를) 네트워크에서 제거합니다. 다시 들어오려면 초대가 필요합니다.","{host} をネットワークから削除しますか？戻るには招待が必要です。","要将 {host} 从网络中移除吗？它需要邀请才能重新加入。","¿Quitar {host} de la red? Necesitará una invitación para volver."],
 "Device removed":["기기를 제거했습니다","デバイスを削除しました","设备已移除","Dispositivo quitado"],
+"Remove its devices…":["이 초대의 기기 제거…","この招待のデバイスを削除…","移除此邀请的设备…","Quitar sus dispositivos…"],
+"Remove the devices of '{name}'":["'{name}' 초대로 들어온 기기 제거","招待「{name}」のデバイスを削除","移除通过“{name}”加入的设备","Quitar los dispositivos de «{name}»"],
+"The invite expires and the devices ticked here are disconnected. They need a new invite to come back.":["초대를 만료하고, 아래에서 선택한 기기의 연결을 끊습니다. 다시 들어오려면 새 초대가 필요합니다.","招待を期限切れにし、選択したデバイスの接続を切ります。戻るには新しい招待が必要です。","邀请将过期，下方勾选的设备会断开连接。它们需要新的邀请才能重新加入。","La invitación caduca y los dispositivos marcados se desconectan. Necesitarán una invitación nueva para volver."],
+"Expire and remove {n}":["만료하고 {n}대 제거","期限切れにして {n} 台を削除","使其过期并移除 {n} 台","Caducar y quitar {n}"],
+"Invite expired and its devices removed":["초대를 만료하고 기기를 제거했습니다","招待を期限切れにし、デバイスを削除しました","邀请已过期，设备已移除","Invitación caducada y dispositivos quitados"],
+"Not told of the last removal yet: {hosts}. They will be as soon as they reach the server; until then they may still talk to the removed device directly.":["아직 기기 제거 소식을 받지 못한 기기: {hosts}. 서버에 연결되면 바로 반영됩니다. 그때까지는 제거된 기기와 직접 통신할 수도 있습니다.","削除の知らせがまだ届いていないデバイス: {hosts}。サーバーに接続するとすぐ反映されます。それまでは削除したデバイスと直接通信できる場合があります。","尚未收到移除通知的设备：{hosts}。它们连接到服务器后会立即生效；在此之前仍可能与被移除的设备直接通信。","Aún sin noticia de la última retirada: {hosts}. La recibirán en cuanto lleguen al servidor; hasta entonces pueden hablar directamente con el dispositivo quitado."],
 "No expiry":["만료 없음","期限なし","不过期","Sin caducidad"],
 "7 days":["7일","7 日","7 天","7 días"],
 "30 days":["30일","30 日","30 天","30 días"],
@@ -220,7 +249,7 @@ const TR={
 "Cancel":["취소","キャンセル","取消","Cancelar"],
 "Create":["만들기","作成","创建","Crear"],
 "Enter a name":["이름을 입력하세요","名前を入力してください","请输入名称","Escribe un nombre"],
-"An invite named '{name}' already exists. A new code makes the old one unusable.":["'{name}' 초대가 이미 있습니다. 새 코드를 만들면 이전 코드는 쓸 수 없게 됩니다.","「{name}」という招待はすでにあります。新しいコードを作ると以前のコードは使えなくなります。","名为“{name}”的邀请已存在。生成新代码后旧代码将失效。","Ya existe una invitación llamada «{name}». Un código nuevo inutiliza el anterior."],
+"An invite named '{name}' already exists. A new code makes the old one unusable, and devices that join with it go in the groups chosen here.":["'{name}' 초대가 이미 있습니다. 새 코드를 만들면 이전 코드는 쓸 수 없게 되고, 새 코드로 참여하는 기기는 지금 선택한 그룹에 들어갑니다.","「{name}」という招待はすでにあります。新しいコードを作ると以前のコードは使えなくなり、新しいコードで参加するデバイスはここで選んだグループに入ります。","名为“{name}”的邀请已存在。生成新代码后旧代码将失效，使用新代码加入的设备会进入此处选择的群组。","Ya existe una invitación llamada «{name}». Un código nuevo inutiliza el anterior, y los dispositivos que se unan con él entrarán en los grupos elegidos aquí."],
 "Invite '{name}' created":["'{name}' 초대를 만들었습니다","招待「{name}」を作成しました","已创建邀请“{name}”","Invitación «{name}» creada"],
 "One-time invite created":["1회용 초대를 만들었습니다","1 回限りの招待を作成しました","已创建一次性邀请","Invitación de un solo uso creada"],
 "Installers are under {button} in the list.":["설치 파일은 목록의 {button}에서 받을 수 있습니다.","インストーラーは一覧の {button} から入手できます。","可在列表的 {button} 中获取安装程序。","Los instaladores están en {button} en la lista."],
@@ -235,19 +264,70 @@ const TR={
 "All files are ready.":["모든 파일이 준비됐습니다.","すべてのファイルが揃いました。","所有文件均已就绪。","Todos los archivos están listos."],
 "Uploading {name}…":["{name} 올리는 중…","{name} をアップロード中…","正在上传 {name}…","Subiendo {name}…"],
 "Uploaded {name}":["{name}을(를) 올렸습니다","{name} をアップロードしました","已上传 {name}","{name} subido"],
-"Access":["접근 제어","アクセス","访问控制","Acceso"],
-"Every device can reach every other device.":["모든 기기가 서로 접속할 수 있습니다.","すべてのデバイスが互いに接続できます。","所有设备都可以互相访问。","Todos los dispositivos pueden conectarse entre sí."],
-"Limit access":["접근 제한하기","アクセスを制限","限制访问","Limitar el acceso"],
-"Devices reach only what these rules allow. Replies always come back.":["기기는 아래 규칙이 허용하는 곳에만 접속할 수 있습니다. 응답은 항상 돌아옵니다.","デバイスは以下のルールで許可された相手にだけ接続できます。応答は常に戻ります。","设备只能访问这些规则允许的目标，回复始终可以返回。","Los dispositivos solo llegan a lo que permiten estas reglas. Las respuestas siempre vuelven."],
+"Groups":["그룹","グループ","群组","Grupos"],
+"My devices":["내 기기","自分のデバイス","我的设备","Mis dispositivos"],
+"Guests":["손님","ゲスト","访客","Invitados"],
+"No group":["그룹 없음","グループなし","无群组","Sin grupo"],
+"None":["없음","なし","无","Ninguno"],
+"New group":["새 그룹","新しいグループ","新建群组","Grupo nuevo"],
+"Edit group":["그룹 편집","グループを編集","编辑群组","Editar grupo"],
+"Delete group":["그룹 삭제","グループを削除","删除群组","Eliminar grupo"],
+"Change groups…":["그룹 변경…","グループを変更…","更改群组…","Cambiar grupos…"],
+"Groups of '{name}'":["'{name}'의 그룹","「{name}」のグループ","“{name}”的群组","Grupos de «{name}»"],
+"e.g. Game friends":["예: 게임 친구","例: ゲーム仲間","例如：游戏好友","p. ej. Amigos de juego"],
+"Devices that join go in":["참여하는 기기의 그룹","参加するデバイスのグループ","加入的设备所属群组","Los dispositivos entrarán en"],
+"Choose at least one group.":["그룹을 하나 이상 선택하세요.","グループを 1 つ以上選んでください。","请至少选择一个群组。","Elige al menos un grupo."],
+"'My devices' has full access: every device, sending files, opening terminals, exit nodes. Choose it only for devices you use yourself.":["'내 기기'는 모든 권한을 가집니다. 모든 기기에 연결하고, 파일을 보내고, 터미널을 열고, 출구 노드를 쓸 수 있습니다. 직접 쓰는 기기일 때만 선택하세요.","「自分のデバイス」はすべての権限を持ちます。すべてのデバイスへの接続、ファイルの送信、ターミナルや出口ノードの利用ができます。自分で使うデバイスにだけ選んでください。","“我的设备”拥有全部权限：可连接所有设备、发送文件、打开终端、使用出口节点。请仅为自己使用的设备选择。","«Mis dispositivos» tiene acceso total: todos los dispositivos, envío de archivos, terminales y nodos de salida. Elígelo solo para los que usas tú."],
+"Devices in this group can't connect to others yet. Choose which ones they may reach under Groups.":["이 그룹의 기기는 아직 다른 기기에 연결할 수 없습니다. '그룹'에서 연결할 수 있는 기기를 정하세요.","このグループのデバイスはまだ他のデバイスに接続できません。「グループ」で接続できるデバイスを選んでください。","此群组的设备尚不能连接其他设备。请在“群组”中选择可以连接的设备。","Los dispositivos de este grupo aún no pueden conectarse a otros. Elige a cuáles en Grupos."],
+"Access rules are on: a connection also needs a rule that allows it, whatever the groups say.":["접근 규칙이 켜져 있습니다. 그룹이 허용해도 규칙에 맞는 연결만 됩니다.","アクセスルールが有効です。グループで許可されていても、ルールに合う接続だけができます。","访问规则已启用：即使群组允许，也只有符合规则的连接才能建立。","Las reglas de acceso están activas: además del grupo, hace falta una regla que permita la conexión."],
+"Permissions":["권한","権限","权限","Permisos"],
+"Connects to":["연결할 수 있는 기기","接続できるデバイス","可连接的设备","Se conecta a"],
+"Sends files to":["파일을 보낼 수 있는 기기","ファイルを送れるデバイス","可发送文件的设备","Envía archivos a"],
+"Opens terminals on":["터미널을 열 수 있는 기기","ターミナルを開けるデバイス","可打开终端的设备","Abre terminales en"],
+"Uses the internet through":["출구 노드로 쓸 수 있는 기기","出口ノードに使えるデバイス","可用作出口节点的设备","Usa internet a través de"],
+"Every device":["모든 기기","すべてのデバイス","所有设备","Todos los dispositivos"],
+"devices in {group}":["{group} 그룹의 기기","{group} のデバイス","{group} 中的设备","los de {group}"],
+"Reaches the networks":["연결할 수 있는 네트워크","接続できるネットワーク","可连接的网络","Llega a las redes"],
+"This includes the networks behind those devices: {networks}":["이 기기들 뒤에 있는 네트워크에도 연결할 수 있습니다: {networks}","これらのデバイスの先にあるネットワークにも接続できます: {networks}","也可连接这些设备背后的网络：{networks}","Incluye las redes que hay tras esos dispositivos: {networks}"],
+"It joined with the invite '{name}', which still adds devices to {groups}. To keep it out, change that invite's groups too, or expire it.":["이 기기가 참여할 때 쓴 '{name}' 초대는 지금도 기기를 {groups} 그룹에 추가합니다. 다시 들어오지 못하게 하려면 그 초대의 그룹도 바꾸거나 만료하세요.","このデバイスが参加に使った招待「{name}」は、今もデバイスを {groups} に追加します。戻れないようにするには、その招待のグループも変更するか、期限切れにしてください。","此设备加入时使用的邀请“{name}”仍会将设备加入 {groups}。如不想让它回来，请同时更改该邀请的群组，或使其过期。","Entró con la invitación «{name}», que sigue añadiendo dispositivos a {groups}. Para que no vuelva, cambia también los grupos de esa invitación o cadúcala."],
+"It was deleted in the meantime.":["그 사이에 삭제되었습니다.","その間に削除されました。","它已被删除。","Se ha eliminado mientras tanto."],
+"This device will no longer be able to open this page. Continue?":["이 기기에서 더 이상 이 페이지를 열 수 없게 됩니다. 계속할까요?","このデバイスではこのページを開けなくなります。続けますか？","此设备将无法再打开此页面。继续吗？","Este dispositivo ya no podrá abrir esta página. ¿Continuar?"],
+"from {groups}":["{groups} 그룹에서 허용","{groups} で許可","由 {groups} 允许","por {groups}"],
+"Every device, later ones too":["모든 기기 (나중에 추가되는 기기 포함)","すべてのデバイス（後から追加されるものも含む）","所有设备（包括以后加入的）","Todos los dispositivos, también los futuros"],
+"Devices of these groups":["다음 그룹의 기기","次のグループのデバイス","这些群组的设备","Los dispositivos de estos grupos"],
+"These devices":["다음 기기","次のデバイス","这些设备","Estos dispositivos"],
+"May send files":["파일 보내기 허용","ファイルの送信を許可","允许发送文件","Puede enviar archivos"],
+"Whoever gets a file still decides whether to accept it.":["파일을 받을지는 받는 쪽에서 정합니다.","ファイルを受け取るかどうかは受信側が決めます。","是否接收文件仍由接收方决定。","Quien recibe el archivo decide si lo acepta."],
+"Open terminals (SSH)":["터미널 열기 (SSH)","ターミナルを開く（SSH）","打开终端（SSH）","Abrir terminales (SSH)"],
+"The receiving device still decides.":["열게 할지는 받는 기기에서 정합니다.","許可するかどうかは受信側が決めます。","是否允许仍由接收方决定。","El dispositivo que recibe la petición decide."],
+"May use exit nodes":["출구 노드 사용 허용","出口ノードの利用を許可","允许使用出口节点","Puede usar nodos de salida"],
+"Uses the internet through those of the devices above that are exit nodes.":["위 기기 중 출구 노드인 기기를 거쳐 인터넷을 씁니다.","上のデバイスのうち、出口ノードのものを経由してインターネットを使います。","通过上述设备中的出口节点访问互联网。","Usa internet a través de los dispositivos de arriba que sean nodos de salida."],
+"Every permission, always. This group can't be changed.":["항상 모든 권한을 가집니다. 이 그룹은 바꿀 수 없습니다.","常にすべての権限を持ちます。このグループは変更できません。","始终拥有全部权限。此群组无法更改。","Siempre tiene todos los permisos. Este grupo no se puede cambiar."],
+"A device can be in several groups and may do everything any of them allows.":["기기는 여러 그룹에 들어갈 수 있고, 그중 하나라도 허용하면 할 수 있습니다.","デバイスは複数のグループに入れられ、どれか 1 つでも許可していれば利用できます。","设备可以属于多个群组，只要其中一个允许即可。","Un dispositivo puede estar en varios grupos y hacer todo lo que permita cualquiera de ellos."],
+"In no group, a device can only answer others.":["그룹이 없으면 다른 기기가 연결해 올 때 응답만 할 수 있습니다.","グループがないデバイスは、他のデバイスからの接続に応答することしかできません。","不在任何群组中的设备只能响应其他设备。","Sin grupo, un dispositivo solo puede responder a otros."],
+"The invite '{name}' adds devices to this group only. Expire it or change its groups first.":["'{name}' 초대가 이 그룹으로만 기기를 추가합니다. 먼저 초대를 만료하거나 그룹을 바꾸세요.","招待「{name}」はこのグループにだけデバイスを追加します。先に招待を期限切れにするか、グループを変更してください。","邀请“{name}”只把设备加入此群组。请先使其过期或更改其群组。","La invitación «{name}» solo añade dispositivos a este grupo. Cadúcala o cambia sus grupos antes."],
+"Save":["저장","保存","保存","Guardar"],
+"1 device":["기기 1대","デバイス 1 台","1 台设备","1 dispositivo"],
+"{n} devices":["기기 {n}대","デバイス {n} 台","{n} 台设备","{n} dispositivos"],
+"Devices that join from now on go in these groups. Those that already joined keep theirs.":["앞으로 참여하는 기기가 이 그룹에 들어갑니다. 이미 참여한 기기의 그룹은 그대로입니다.","これから参加するデバイスがこれらのグループに入ります。参加済みのデバイスのグループはそのままです。","今后加入的设备会进入这些群组。已加入设备的群组保持不变。","Los dispositivos que se unan a partir de ahora entrarán en estos grupos. Los ya unidos conservan los suyos."],
+"There is a group named '{name}' already.":["'{name}' 그룹이 이미 있습니다.","「{name}」というグループはすでにあります。","名为“{name}”的群组已存在。","Ya existe un grupo llamado «{name}»."],
+"Delete the group '{name}'? Devices in it lose what it allows.":["'{name}' 그룹을 삭제합니다. 이 그룹의 기기는 그룹이 허용하던 권한을 잃습니다.","グループ「{name}」を削除しますか？このグループのデバイスは、許可されていた権限を失います。","要删除群组“{name}”吗？其中的设备将失去它所允许的权限。","¿Eliminar el grupo «{name}»? Sus dispositivos perderán lo que permite."],
+"Group deleted":["그룹을 삭제했습니다","グループを削除しました","群组已删除","Grupo eliminado"],
+"Allowed to manage, but none of its groups lets it connect to {host}.":["관리를 허용했지만, {host}에 연결할 수 있는 그룹에 들어 있지 않습니다.","管理は許可されていますが、{host} に接続できるグループに入っていません。","已允许管理，但它所在的群组都不允许连接 {host}。","Puede gestionar, pero ninguno de sus grupos le permite conectarse a {host}."],
+"Access rules":["접근 규칙","アクセスルール","访问规则","Reglas de acceso"],
+"Groups decide which devices connect to which. Access rules can narrow that, by device, tag or port.":["어떤 기기가 어디에 연결할 수 있는지는 그룹이 정합니다. 접근 규칙을 켜면 기기, 태그, 포트별로 더 제한할 수 있습니다.","どのデバイスがどこに接続できるかは、グループが決めます。アクセスルールを使うと、デバイス、タグ、ポートごとにさらに制限できます。","哪些设备可以连接到哪里由群组决定。访问规则可以按设备、标签或端口进一步限制。","Los grupos deciden qué dispositivo se conecta a cuál. Las reglas de acceso pueden limitarlo más, por dispositivo, etiqueta o puerto."],
+"Turn on access rules":["접근 규칙 켜기","アクセスルールをオン","开启访问规则","Activar reglas de acceso"],
+"Access rules turned on":["접근 규칙을 켰습니다","アクセスルールをオンにしました","已开启访问规则","Reglas de acceso activadas"],
+"Turn off access rules":["접근 규칙 끄기","アクセスルールをオフ","关闭访问规则","Desactivar reglas de acceso"],
+"Turn off access rules? They are deleted, and groups alone decide which devices connect to which.":["접근 규칙을 끕니다. 만들어 둔 규칙은 모두 지워지고, 연결은 그룹만으로 정해집니다.","アクセスルールをオフにしますか？ルールはすべて削除され、接続はグループだけで決まります。","要关闭访问规则吗？所有规则将被删除，连接仅由群组决定。","¿Desactivar las reglas de acceso? Se eliminan, y solo los grupos deciden qué dispositivo se conecta a cuál."],
+"Access rules turned off":["접근 규칙을 껐습니다","アクセスルールをオフにしました","已关闭访问规则","Reglas de acceso desactivadas"],
+"A connection needs a group and one of these rules to allow it. Replies always come back.":["그룹이 허용하고, 아래 규칙 중 하나에도 맞아야 연결됩니다. 응답은 항상 돌아옵니다.","グループで許可され、さらに以下のルールのいずれかに合う接続だけができます。応答は常に戻ります。","连接需要群组允许，并且符合下列规则之一。回复始终可以返回。","Una conexión necesita que la permitan un grupo y una de estas reglas. Las respuestas siempre vuelven."],
 "No rules: devices cannot reach each other.":["규칙이 없어 기기끼리 접속할 수 없습니다.","ルールがないため、デバイス同士は接続できません。","没有规则：设备之间无法互相访问。","Sin reglas: los dispositivos no pueden conectarse entre sí."],
 "Everyone":["모든 기기","すべてのデバイス","所有设备","Todos"],
 "all ports":["모든 포트","すべてのポート","所有端口","todos los puertos"],
 "Ports, e.g. tcp:22, 443, udp:5000-5100 (empty: all)":["포트 예: tcp:22, 443, udp:5000-5100 (비우면 전체)","ポート 例: tcp:22, 443, udp:5000-5100（空欄ですべて）","端口，例如 tcp:22, 443, udp:5000-5100（留空为全部）","Puertos, p. ej. tcp:22, 443, udp:5000-5100 (vacío: todos)"],
 "Allow":["허용","許可","允许","Permitir"],
 "Remove rule":["규칙 삭제","ルールを削除","删除规则","Quitar regla"],
-"Let every device reach every other":["모든 기기끼리 다시 허용","すべてのデバイス間を許可に戻す","恢复为所有设备互通","Volver a permitir todo entre dispositivos"],
-"Access limited by rules":["규칙으로 접근을 제한했습니다","ルールでアクセスを制限しました","已按规则限制访问","Acceso limitado por reglas"],
-"Every device reaches every other again":["다시 모든 기기끼리 접속할 수 있습니다","再びすべてのデバイスが互いに接続できます","所有设备又可以互相访问了","Todos los dispositivos vuelven a conectarse entre sí"],
 "Rule added":["규칙을 추가했습니다","ルールを追加しました","已添加规则","Regla añadida"],
 "Rule removed":["규칙을 삭제했습니다","ルールを削除しました","已删除规则","Regla quitada"],
 "Edit tags…":["태그 편집…","タグを編集…","编辑标签…","Editar etiquetas…"],
@@ -306,7 +386,7 @@ const TR={
 "Save range":["범위 저장","範囲を保存","保存范围","Guardar rango"],
 "{host} joined with the invite '{name}', which still works. Expire that invite too, so nobody can join with it again?":["{host}은(는) '{name}' 초대로 참여했고, 그 초대는 아직 쓸 수 있습니다. 아무도 다시 쓰지 못하게 그 초대도 만료할까요?","{host} は招待「{name}」で参加しており、その招待はまだ使えます。誰も再利用できないよう、その招待も期限切れにしますか？","{host} 是通过邀请“{name}”加入的，该邀请仍然有效。要让它也过期，以免有人再用它加入吗？","{host} se unió con la invitación «{name}», que sigue funcionando. ¿Caducarla también para que nadie vuelva a unirse con ella?"],
 "Backup":["백업","バックアップ","备份","Copia de seguridad"],
-"A backup holds this server's devices, invites, rules and keys. Restore it on another device to move the server there; the devices keep their addresses and names.":["백업에는 이 서버의 기기, 초대, 규칙, 키가 들어 있습니다. 다른 기기에서 복원하면 서버를 그리로 옮길 수 있고, 기기들은 주소와 이름을 그대로 유지합니다.","バックアップにはこのサーバーのデバイス、招待、ルール、キーが含まれます。別のデバイスで復元するとサーバーを移せ、各デバイスはアドレスと名前をそのまま保ちます。","备份包含此服务器的设备、邀请、规则和密钥。在另一台设备上恢复即可把服务器迁移过去，各设备保留原有地址和名称。","Una copia contiene los dispositivos, invitaciones, reglas y claves de este servidor. Restáurala en otro dispositivo para mover el servidor allí; los dispositivos conservan sus direcciones y nombres."],
+"A backup holds this server's devices, groups, invites, rules and keys. Restore it on another device to move the server there; the devices keep their addresses and names.":["백업에는 이 서버의 기기, 그룹, 초대, 규칙, 키가 들어 있습니다. 다른 기기에서 복원하면 서버를 그리로 옮길 수 있고, 기기들은 주소와 이름을 그대로 유지합니다.","バックアップにはこのサーバーのデバイス、グループ、招待、ルール、キーが含まれます。別のデバイスで復元するとサーバーを移せ、各デバイスはアドレスと名前をそのまま保ちます。","备份包含此服务器的设备、群组、邀请、规则和密钥。在另一台设备上恢复即可把服务器迁移过去，各设备保留原有地址和名称。","Una copia contiene los dispositivos, grupos, invitaciones, reglas y claves de este servidor. Restáurala en otro dispositivo para mover el servidor allí; los dispositivos conservan sus direcciones y nombres."],
 "Download backup…":["백업 받기…","バックアップをダウンロード…","下载备份…","Descargar copia…"],
 "Download backup":["백업 받기","バックアップをダウンロード","下载备份","Descargar copia"],
 "Choose a passphrase. The backup is encrypted with it and restoring needs it. Keep both safe: together they let anyone pose as this server.":["암호 문구를 정하세요. 백업은 이 문구로 암호화되고, 복원할 때 필요합니다. 둘 다 안전하게 보관하세요. 둘이 함께 있으면 누구든 이 서버 행세를 할 수 있습니다.","パスフレーズを決めてください。バックアップはこれで暗号化され、復元時に必要です。両方を安全に保管してください。両方があれば誰でもこのサーバーになりすませます。","请设置密码短语。备份用它加密，恢复时需要它。请妥善保管两者：同时拥有两者的人可以冒充此服务器。","Elige una frase de contraseña. La copia se cifra con ella y hace falta para restaurarla. Guarda ambas a salvo: juntas permiten hacerse pasar por este servidor."],
@@ -337,9 +417,13 @@ document.title=t("retail server");
 const $=s=>document.querySelector(s);
 const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 let view=null,invites=[],nodes=[];
-function toast(m,ms=2400){const e=$("#toast");e.textContent=m;e.classList.add("show");clearTimeout(e._t);e._t=setTimeout(()=>e.classList.remove("show"),ms)}
+// Shown anew as a popover each time, which puts it above a dialog opened since
+function toast(m,ms=2400){const e=$("#toast");e.textContent=m;e.hidePopover?.();e.showPopover?.();e.classList.add("show");clearTimeout(e._t);e._t=setTimeout(()=>e.classList.remove("show"),ms)}
+// The sign-in left it here. The cookie alone also reaches other programs on this device.
+// Asked for each time: signing in again in another tab makes a new one.
+const KEY=()=>({"X-Retail-Web":localStorage.getItem("key")||"1"});
 async function api(path,body){
-  const r=await fetch(path,body===undefined?{}:{method:"POST",headers:{"Content-Type":"application/json","X-Retail-Web":"1"},body:JSON.stringify(body)});
+  const r=await fetch(path,body===undefined?{headers:KEY()}:{method:"POST",headers:{"Content-Type":"application/json",...KEY()},body:JSON.stringify(body)});
   if(r.headers.get("content-type")?.includes("svg"))return r.text();
   const j=await r.json().catch(()=>({}));
   if(!r.ok)throw new Error(j.error||t("Error {status}",{status:r.status}));
@@ -360,6 +444,75 @@ function routerText(r){if(!r)return t("Automatic opening is off");return r.kind=
 function noticeText(n){if(!n)return"";if(n.kind==="cgnat")return t("The router's external address ({ip}) is private (CGNAT), so devices on other networks can't reach this server directly. Pick a device they can reach and choose \"Use as helper node\" in its ⋯ menu; devices on the same network can join as they are.",{ip:n.router_ip});return t("The router did not open ports automatically. For devices on other networks to connect, forward TCP {tcp} and UDP {udp} to this computer on the router, or set a domain.",{...n,tcp:tcpPorts(n),udp:udpPorts(n)})}
 async function shareBlock(code){let svg="";try{svg=await api("/api/qr",{text:code})}catch{}return`<div class="qr">${svg}</div><div class="text"><div class="code">${esc(code)}</div><div><button onclick="copy(this.closest('.text').querySelector('.code').textContent)">${esc(t("Copy code"))}</button></div></div>`}
 async function showShare(title,code){closeMenus();$("#shareTitle").textContent=title;$("#shareBody").innerHTML=await shareBlock(code);$("#shareDlg").showModal()}
+// Groups of devices, worded as in retail_client::groups
+const MINE=1,GUESTS=2;
+function groupName(g){return g.id===MINE?t("My devices"):g.id===GUESTS?t("Guests"):g.name}
+function groupsIn(ids){return view.server.groups.filter(g=>ids.includes(g.id))}
+// By the name it has in the network, if another device has the same hostname
+function device(n){const label=n.dns_name?.split(".")[0],host=n.hostname.toLowerCase();
+  return label&&view.server.nodes.filter(o=>o.hostname.toLowerCase()===host).length>1?label:n.hostname}
+// What the devices a group reaches are called
+function targets(g){
+  if(g.reach.all)return[t("Every device")];
+  return[...groupsIn(g.reach.groups||[]).map(o=>t("devices in {group}",{group:groupName(o)})),...view.server.nodes.filter(n=>g.reach.nodes?.includes(n.id)).map(device)];
+}
+const covers=(r,n)=>!!(r.all||r.nodes?.includes(n.id)||r.groups?.some(id=>n.groups.includes(id)));
+// Networks behind the devices these cover, and through which: who may connect
+// to a device gets to them, too. None for the device `of` itself.
+function networks(reach,of){return view.server.nodes.filter(n=>n.id!==of&&reach.some(r=>covers(r,n))).flatMap(n=>(n.approved_routes||[]).map(net=>`${net} (${device(n)})`))}
+// Everything the groups `ids` allow the device `of` together, with `from` also
+// by which of them. The networks come last, and only if there are any.
+function permissions(of,ids,from){
+  const devices=by=>[...new Set(by.flatMap(targets))],nets=by=>networks(by.map(g=>g.reach),of);
+  const rows=[["Connects to",()=>true,devices],["Sends files to",g=>g.files,devices],["Opens terminals on",g=>g.ssh,devices],["Uses the internet through",g=>g.exit_node,devices],["Reaches the networks",()=>true,nets]]
+    // The WireGuard app only connects
+    .slice(0,view.server.nodes.find(n=>n.id===of)?.wireguard?1:5).map(([label,allows,covered])=>{
+    let by=groupsIn(ids).filter(g=>allows(g)&&covered([g]).length);
+    // Every device is all there is to say
+    const all=by.find(g=>g.reach.all);if(all)by=[all];
+    const what=covered(by).join(", ");
+    if(!what&&covered===nets)return"";
+    return`<dt>${esc(t(label))}</dt><dd>${what?esc(what):`<span class="muted">${esc(t("None"))}</span>`}${what&&from?` <span class="muted">·&nbsp;${esc(t("from {groups}",{groups:by.map(groupName).join(", ")}))}</span>`:""}</dd>`});
+  return`<dl class="perms">${rows.join("")}</dl>`;
+}
+// What to know about the groups chosen, said below them
+function groupsNote(ids){
+  if(ids.includes(MINE))return`<div class="notice">${esc(t("'My devices' has full access: every device, sending files, opening terminals, exit nodes. Choose it only for devices you use yourself."))}</div>`;
+  const chosen=groupsIn(ids);
+  const hint=!chosen.length?"Choose at least one group.":chosen.every(g=>!targets(g).length)?"Devices in this group can't connect to others yet. Choose which ones they may reach under Groups.":"";
+  return hint&&`<p class="muted small">${esc(t(hint))}</p>`;
+}
+// Whether a device can still join with the invite
+const usable=i=>i.expires_at>Date.now()/1000&&(i.reusable||!i.used);
+// What to do besides taking a device out of a group, if the invite it joined
+// with would let it back in: its choice of groups becomes `chosen`
+function wayBack(id,chosen){
+  const n=view.server.nodes.find(n=>n.id===id),i=n&&view.server.invites.find(i=>i.id===n.invite_id&&i.reusable&&usable(i));
+  const lost=i?n.groups.filter(g=>i.groups.includes(g)&&!chosen.includes(g)):[];
+  return lost.length?`<div class="notice" style="margin-top:12px">${esc(t("It joined with the invite '{name}', which still adds devices to {groups}. To keep it out, change that invite's groups too, or expire it.",{name:i.name||`${t("Reusable invite")} #${i.id}`,groups:groupsIn(lost).map(groupName).join(", ")}))}</div>`:"";
+}
+// A choice from a list that others may change meanwhile: `now`, but for what
+// was put in and taken out since it was `opened`
+function mergedIds(opened,mine,now){return[...now.filter(id=>mine.includes(id)||!opened.includes(id)),...mine.filter(id=>!opened.includes(id)&&!now.includes(id))]}
+// The same for a group: only what was changed in the editor
+function merged(opened,mine,now){
+  const pick=f=>f(mine)===f(opened)?f(now):f(mine),list=f=>mergedIds(f(opened),f(mine),f(now));
+  return{id:now.id,name:pick(g=>g.name),reach:{all:pick(g=>g.reach.all),groups:list(g=>g.reach.groups),nodes:list(g=>g.reach.nodes)},files:pick(g=>g.files),exit_node:pick(g=>g.exit_node),ssh:pick(g=>g.ssh)};
+}
+const tick=(attrs,on,label,meta)=>`<label><input type="checkbox" ${attrs}${on?" checked":""}><span class="main"><span class="name">${esc(label)}</span>${meta?`<span class="meta">${esc(meta)}</span>`:""}</span></label>`;
+const ticked=id=>[...$(id).querySelectorAll("input:checked")].map(e=>Number(e.value));
+function groupTicks(id,ids,changed){return`<div class="pick" id="${id}" onchange="${changed}">${view.server.groups.map(g=>tick(`value="${g.id}"`,ids.includes(g.id),groupName(g),`${t("Connects to")}: ${targets(g).join(", ")||t("None")}`)).join("")}</div>`}
+// The groups of a device or an invite, which open what changes them
+function groupChips(label,ids,open){return`<button class="chips" title="${esc(t("Change groups…"))}" onclick="${open}">${esc(t(label))} ${groupsIn(ids).map(g=>`<span class="chip">${esc(groupName(g))}</span>`).join("")||`<span class="chip none">${esc(t("No group"))}</span>`}</button>`}
+// The device with the server, if the groups of the device `id` keep it from
+// connecting there
+function keptFrom(id,{own,nodes,groups}=view.server){
+  const n=nodes.find(n=>n.id===id),host=nodes.find(n=>n.id===own);
+  return n&&host&&n!==host&&!groups.some(g=>n.groups.includes(g.id)&&covers(g.reach,host))?device(host):null}
+// Asks first if `change`, to the server's groups or devices, takes this page
+// from the device it is open on
+function mayCut(change){const from=view.server.nodes.find(n=>n.ip===view.from_ip);
+  return!from||!!keptFrom(from.id)||!keptFrom(from.id,{...view.server,...change})||confirm(t("This device will no longer be able to open this page. Continue?"))}
 // A translated string with one bolded label in it
 const withButton=(en,label)=>esc(t(en,{button:"\u0000"})).replace("\u0000",`<b>${esc(t(label))}</b>`);
 
@@ -390,22 +543,26 @@ function render(){
   invites=(s.invites||[]).filter(i=>i.name||(i.expires_at>now&&(!i.used||i.reusable))).sort((a,b)=>(!!b.name)-(!!a.name)||b.id-a.id);
   const clients=view.clients||[];
   $("#invites").innerHTML=invites.length?invites.map((i,k)=>{
+    const open=`openGroupsOf('invites',${i.id})`,chips=groupChips("Devices that join go in",i.groups,open);
+    const change=`<button onclick="${open}">${esc(t("Change groups…"))}</button>`;
     if(!i.name){
       const kind=t(i.reusable?"Reusable invite":"One-time invite");
-      return`<div class="item"><div class="main"><div class="name">${esc(kind)} <span class="pill">#${i.id}</span></div><div class="meta">${esc(i.reusable?t("{n} joined",{n:i.uses}):t("Not used yet"))} · ${esc(expires(i.expires_at))} · ${esc(t("the code was shown only when created"))}</div></div>
-      <div class="side">${menu("⋯",`<button class="danger" onclick="revoke(${k})">${esc(t("Expire"))}</button>`,"icon")}</div></div>`;
+      return`<div class="item"><div class="main"><div class="name">${esc(kind)} <span class="pill">#${i.id}</span></div><div class="meta">${esc(i.reusable?t("{n} joined",{n:i.uses}):t("Not used yet"))} · ${esc(expires(i.expires_at))} · ${esc(t("the code was shown only when created"))}</div>${chips}</div>
+      <div class="side">${menu("⋯",`${change}<button class="danger" onclick="revoke(${k})">${esc(t("Expire"))}</button>${joined(i).length?`<button class="danger" onclick="openRemoveInvited(${k})">${esc(t("Remove its devices…"))}</button>`:""}`,"icon")}</div></div>`;
     }
-    const dl=clients.map(c=>!c.missing.length?`<a href="/download/${i.id}/${encodeURIComponent(c.id)}" onclick="closeMenus();toast(t('Preparing the installer…'))">${esc(t("For {os}",{os:c.label}))}</a>`
+    const dl=clients.map(c=>!c.missing.length?`<button onclick="closeMenus();saveClient(${i.id},'${esc(c.id)}')">${esc(t("For {os}",{os:c.label}))}</button>`
       :c.fetchable?`<button onclick="getClient(${i.id},'${esc(c.id)}')">${esc(t("For {os}",{os:c.label}))}</button>`
       :`<button class="sub" onclick="openUpload('${esc(c.id)}')">${esc(t("{os}: upload files…",{os:c.label}))}</button>`).join("");
-    return`<div class="item"><div class="main"><div class="name">${esc(i.name)}</div><div class="meta">${esc(t("Multi-device"))} · ${esc(t("{n} joined",{n:i.uses}))} · ${esc(expires(i.expires_at))}</div></div>
-    <div class="side">${menu(t("Download ▾"),dl)}${menu("⋯",`<button onclick="codeOf(${k},'qr')">${esc(t("Show code and QR"))}</button><button onclick="codeOf(${k},'copy')">${esc(t("Copy code"))}</button><button onclick="regen(${k})">${esc(t("New code"))}</button><button class="danger" onclick="revoke(${k})">${esc(t("Expire"))}</button>`,"icon")}</div></div>`}).join(""):`<div class="empty">${withButton("No invites yet. Start with {button}.","Create invite")}</div>`;
+    return`<div class="item"><div class="main"><div class="name">${esc(i.name)}</div><div class="meta">${esc(t("Multi-device"))} · ${esc(t("{n} joined",{n:i.uses}))} · ${esc(expires(i.expires_at))}</div>${chips}</div>
+    <div class="side">${menu(t("Download ▾"),dl)}${menu("⋯",`<button onclick="codeOf(${k},'qr')">${esc(t("Show code and QR"))}</button><button onclick="codeOf(${k},'copy')">${esc(t("Copy code"))}</button><button onclick="regen(${k})">${esc(t("New code"))}</button>${change}<button class="danger" onclick="revoke(${k})">${esc(t("Expire"))}</button>${joined(i).length?`<button class="danger" onclick="openRemoveInvited(${k})">${esc(t("Remove its devices…"))}</button>`:""}`,"icon")}</div></div>`}).join(""):`<div class="empty">${withButton("No invites yet. Start with {button}.","Create invite")}</div>`;
 
-  nodes=(s.nodes||[]).slice().sort((a,b)=>(view.own_ip===b.ip)-(view.own_ip===a.ip)||b.online-a.online||a.hostname.localeCompare(b.hostname));
+  nodes=(s.nodes||[]).slice().sort((a,b)=>(s.own===b.id)-(s.own===a.id)||b.online-a.online||a.hostname.localeCompare(b.hostname));
   const online=nodes.filter(n=>n.online).length;
   $("#count").textContent=nodes.length?t("{online} of {total} connected",{online,total:nodes.length}):"";
-  $("#nodes").innerHTML=nodes.length?nodes.map((n,k)=>{const self=view.own_ip===n.ip;const allowed=view.admins.includes(n.id);
+  $("#nodes").innerHTML=nodes.length?nodes.map((n,k)=>{const self=s.own===n.id;const allowed=view.admins.includes(n.id);
     const helper=s.helper_device===n.id;
+    const kept=allowed&&keptFrom(n.id);
+    const open=`openGroupsOf('nodes',${n.id})`;
     const tags=(n.tags||[]).map(g=>`<span class="tag">#${esc(g)}</span>`).join("");
     const adv=n.advertised_routes||[],ok=n.approved_routes||[];
     const live=adv.filter(r=>ok.includes(r)),waiting=adv.filter(r=>!ok.includes(r));
@@ -413,40 +570,149 @@ function render(){
     const routeMenu=(waiting.length?`<button onclick="approveRoutes(${k})">${esc(t("Approve routes"))}</button>`:"")+(ok.length?`<button onclick="stopRoutes(${k})">${esc(t("Stop routing its networks"))}</button>`:"");
     return`<div class="item"><div class="main"><div class="name"><span class="dot${n.online?" on":""}"></span>${esc(n.hostname)}${self?`<span class="pill">${esc(t("This device"))}</span>`:""}${n.expired?`<span class="pill bad">${esc(t("Key expired"))}</span>`:""}${n.exit_node?'<span class="pill">Exit node</span>':""}${live.length?`<span class="pill on">${esc(t("Routes {nets}",{nets:live.join(", ")}))}</span>`:""}${helper?`<span class="pill on">${esc(t("Helper node"))}</span>`:""}${allowed&&!self?`<span class="pill on">${esc(t("Can manage"))}</span>`:""}${tags}</div>
     <div class="meta">${esc(n.dns_name||n.ip)} · ${esc(n.ip)} · ${esc(n.os)} · ${esc(n.online?t("Connected"):ago(n.last_seen))}${n.expires_at!=null&&!n.expired?` · ${esc(keyExpires(n.expires_at))}`:""}</div>
-    ${waiting.length?`<div class="meta warn">${esc(t("Offers to route {nets} · not approved yet",{nets:waiting.join(", ")}))}</div>`:""}</div>
-    <div class="side">${menu("⋯",`<button onclick="editTags(${k})">${esc(t("Edit tags…"))}</button>${routeMenu}${keyMenu}${self?"":`<button onclick="setAdmin(${k},${!allowed})">${esc(t(allowed?"Stop allowing management":"Allow managing from this device"))}</button><button onclick="setHelper(${k},${!helper})">${esc(t(helper?"Stop using as helper node":"Use as helper node"))}</button><button class="danger" onclick="removeNode(${k})">${esc(t("Remove device"))}</button>`}`,"icon")}</div></div>`}).join(""):`<div class="empty">${esc(t("No devices have joined yet."))}</div>`;
+    ${waiting.length?`<div class="meta warn">${esc(t("Offers to route {nets} · not approved yet",{nets:waiting.join(", ")}))}</div>`:""}${kept?`<div class="meta warn">${esc(t("Allowed to manage, but none of its groups lets it connect to {host}.",{host:kept}))}</div>`:""}
+    ${groupChips("Groups",n.groups,open)}</div>
+    <div class="side">${menu("⋯",`<button onclick="${open}">${esc(t("Change groups…"))}</button><button onclick="editTags(${k})">${esc(t("Edit tags…"))}</button>${routeMenu}${keyMenu}${self?"":`<button onclick="setAdmin(${k},${!allowed})">${esc(t(allowed?"Stop allowing management":"Allow managing from this device"))}</button><button onclick="setHelper(${k},${!helper})">${esc(t(helper?"Stop using as helper node":"Use as helper node"))}</button><button class="danger" onclick="removeNode(${k})">${esc(t("Remove device"))}</button>`}`,"icon")}</div></div>`}).join(""):`<div class="empty">${esc(t("No devices have joined yet."))}</div>`;
+  const late=nodes.filter(n=>n.removal_pending).map(device);
+  $("#pendingNote").hidden=!late.length;
+  $("#pendingNote").textContent=late.length?t("Not told of the last removal yet: {hosts}. They will be as soon as they reach the server; until then they may still talk to the removed device directly.",{hosts:late.join(", ")}):"";
+  renderGroups(s);
   renderAccess(s);
   renderKeys(s);
   $("#backupBox").hidden=!view.local;
   $("#meshNote").textContent=view.mesh_url?t("Devices allowed to manage can open this page at {url} while connected to retail.",{url:view.mesh_url}):"";
 }
+async function refresh(){view=await api("/api/status");render()}
 async function load(force){if(!force&&(document.querySelector("details.menu[open]")||document.querySelector("dialog[open]")))return;
-  try{view=await api("/api/status");render()}catch(e){$("#server").innerHTML=`<div class="card pad"><div class="notice">${esc(e.message)}</div></div>`}}
+  try{await refresh()}catch(e){$("#server").innerHTML=`<div class="card pad"><div class="notice">${esc(e.message)}</div></div>`}}
 
 function stopServer(){if(confirm(t("Turning the server off disconnects every device. Their registrations stay, so they reconnect when it is back on.")))act("/api/server/stop",{},t("Server turned off"))}
 async function codeOf(k,how){closeMenus();const i=invites[k];try{const j=await api(`/api/invites/${i.id}/code`,{});how==="qr"?showShare(t("Invite '{name}'",{name:i.name}),j.code):copy(j.code)}catch(e){toast(e.message)}}
-function regen(k){const i=invites[k];if(confirm(t("Make a new code for '{name}'? The old code and installers that contain it stop working; devices that already joined stay.",{name:i.name})))act("/api/invites",{name:i.name},t("New code made"))}
+function regen(k){const i=invites[k];
+  // One that expired may have lost its only group since
+  if(!i.groups.length){toast(t("Choose at least one group."));return openGroupsOf("invites",i.id)}
+  if(confirm(t("Make a new code for '{name}'? The old code and installers that contain it stop working; devices that already joined stay.",{name:i.name})))act("/api/invites",{name:i.name},t("New code made"))}
 function revoke(k){const i=invites[k];if(confirm(i.name?t("Expire the invite '{name}'? Devices that already joined stay.",{name:i.name}):t("Expire this invite? Devices that already joined stay.")))act(`/api/invites/${i.id}/revoke`,{},t("Invite expired"))}
-function setAdmin(k,allowed){const n=nodes[k];act(`/api/nodes/${n.id}/admin`,{allowed},allowed?t("{host} can open this page now",{host:n.hostname}):t("Management turned off"))}
+// Devices that joined with an invite, and removing them together with it.
+// The server's device and the one this page is open on always stay.
+function joined(i){return(view.server.nodes||[]).filter(n=>n.invite_id===i.id)}
+function stays(n){return n.id===view.server.own||n.ip===view.from_ip}
+let removing=null;
+function openRemoveInvited(k){closeMenus();removing={invite:invites[k],keep:new Set()};drawRemoveInvited();$("#removeDlg").showModal()}
+function drawRemoveInvited(){
+  const i=removing.invite,list=joined(i);
+  const n=list.filter(d=>!stays(d)&&!removing.keep.has(d.id)).length;
+  $("#removeBody").innerHTML=`<h3>${esc(t("Remove the devices of '{name}'",{name:i.name||"#"+i.id}))}</h3><p class="muted small" style="margin:0 0 8px">${esc(t("The invite expires and the devices ticked here are disconnected. They need a new invite to come back."))}</p>
+  <div class="pick">${list.map(d=>`<label><input type="checkbox" ${stays(d)?"disabled":removing.keep.has(d.id)?"":"checked"} onchange="keepInvited(${d.id},!this.checked)"><span class="main"><span class="name">${esc(d.hostname)}${stays(d)?`<span class="pill">${esc(t("This device"))}</span>`:""}</span><span class="meta">${esc(d.ip)} · ${esc(d.online?t("Connected"):ago(d.last_seen))}</span></span></label>`).join("")}</div>
+  <div class="actions"><button onclick="$('#removeDlg').close()">${esc(t("Cancel"))}</button><button id="removeGo" class="danger" ${n?"":"disabled"} onclick="removeInvited()">${esc(t("Expire and remove {n}",{n}))}</button></div>`;
+}
+function keepInvited(id,keep){keep?removing.keep.add(id):removing.keep.delete(id);
+  const n=joined(removing.invite).filter(d=>!stays(d)&&!removing.keep.has(d.id)).length;
+  $("#removeGo").disabled=!n;$("#removeGo").textContent=t("Expire and remove {n}",{n})}
+async function removeInvited(){$("#removeGo").disabled=true;
+  await act(`/api/invites/${removing.invite.id}/remove`,{keep:[...removing.keep]},t("Invite expired and its devices removed"));$("#removeDlg").close()}
+function setAdmin(k,allowed){const n=nodes[k];act(`/api/nodes/${n.id}/admin`,{allowed},!allowed?t("Management turned off"):keptFrom(n.id)?t("Allowed to manage, but none of its groups lets it connect to {host}.",{host:keptFrom(n.id)}):t("{host} can open this page now",{host:n.hostname}))}
 function editTags(k){const n=nodes[k];const v=prompt(t("Tags for {host}, separated by commas (e.g. server, family):",{host:n.hostname}),(n.tags||[]).join(", "));if(v===null)return;act(`/api/nodes/${n.id}/tags`,{tags:v.split(",").map(x=>x.trim().toLowerCase()).filter(Boolean)},t("Tags saved"))}
 function setHelper(k,on){const n=nodes[k];if(on&&!confirm(t("{host} will relay connections to this server for devices on other networks. It has to be reachable from the internet: a public address, or a router that opens ports for it. Continue?",{host:n.hostname})))return;act("/api/helper-device",{id:on?n.id:null},on?t("{host} is the helper node now",{host:n.hostname}):t("Helper node removed"))}
 
-// Access between devices: off (everyone reaches everyone) or a list of rules
-function selectorName(sel){if(sel==="*")return t("Everyone");if(sel.startsWith("id:")){const n=(view.server.nodes||[]).find(x=>"id:"+x.id===sel);return n?n.hostname:sel}return"#"+sel.slice(4)}
+// What devices may do, by group
+function renderGroups(s){
+  $("#rulesNote").hidden=!s.acl;
+  $("#groups").innerHTML=s.groups.map(g=>{
+    const members=nodes.filter(n=>n.groups.includes(g.id)),n=members.length,mine=g.id===MINE;
+    return`<div class="item"><div class="main"><div class="name">${esc(groupName(g))} <span class="pill" title="${esc(members.map(device).join(", "))}">${esc(t(n===1?"1 device":"{n} devices",{n}))}</span></div>${mine?`<div class="meta">${esc(t("Every permission, always. This group can't be changed."))}</div>`:permissions(null,[g.id])}</div>
+    ${mine?"":`<div class="side"><button onclick="openGroup(${g.id})">${esc(t("Edit group"))}</button>${g.id===GUESTS?"":menu("⋯",`<button class="danger" onclick="deleteGroup(${g.id})">${esc(t("Delete group"))}</button>`,"icon")}</div>`}</div>`}).join("");
+}
+// The group in the editor, as it was when opened. A new one has the id 0.
+let editing=null;
+// With the parts the server leaves out when empty
+const whole=g=>({...g,reach:{all:!!g.reach.all,groups:g.reach.groups||[],nodes:g.reach.nodes||[]}});
+const reachChosen=()=>({all:$("#gAll").checked,groups:ticked("#gGroups"),nodes:ticked("#gNodes")});
+function drawNetworks(){const n=networks([reachChosen()]);$("#gNetworks").innerHTML=n.length?`<div class="notice">${esc(t("This includes the networks behind those devices: {networks}",{networks:n.join(", ")}))}</div>`:""}
+function gone(dialog){$(dialog).close();toast(t("It was deleted in the meantime."))}
+function openGroup(id){
+  const g=editing=whole(groupsIn([id])[0]||{id:0,name:"",reach:{},files:false,exit_node:false,ssh:false}),r=g.reach;
+  $("#groupBody").innerHTML=`<h3>${esc(t(id?"Edit group":"New group"))}${id===GUESTS?` · ${esc(groupName(g))}`:""}</h3>
+  ${id===GUESTS?"":`<div class="field"><label for="gName">${esc(t("Name"))}</label><input id="gName" maxlength="40" placeholder="${esc(t("e.g. Game friends"))}" value="${esc(g.name)}" oninput="$('#gError').hidden=true" onkeydown="if(event.key==='Enter')saveGroup()"></div>`}
+  <div class="field"><label>${esc(t("Connects to"))}</label><div class="pick" onchange="drawNetworks()">${tick(`id="gAll" onchange="$('#gSome').hidden=this.checked"`,r.all,t("Every device, later ones too"))}
+  <div id="gSome"${r.all?" hidden":""}><div class="sub">${esc(t("Devices of these groups"))}</div><div id="gGroups">${view.server.groups.map(o=>tick(`value="${o.id}"`,r.groups.includes(o.id),groupName(o))).join("")}</div>
+  ${nodes.length?`<div class="sub">${esc(t("These devices"))}</div>`:""}<div id="gNodes">${nodes.map(n=>tick(`value="${n.id}"`,r.nodes.includes(n.id),device(n),[n.ip,...(n.approved_routes||[])].join(" · "))).join("")}</div></div></div></div>
+  <div id="gNetworks" class="say" role="status"></div>
+  <div class="field"><label>${esc(t("Permissions"))}</label><div class="pick">${tick(`id="gFiles"`,g.files,t("May send files"),t("Whoever gets a file still decides whether to accept it."))}${tick(`id="gSsh"`,g.ssh,t("Open terminals (SSH)"),t("The receiving device still decides."))}${tick(`id="gExit"`,g.exit_node,t("May use exit nodes"),t("Uses the internet through those of the devices above that are exit nodes."))}</div></div>
+  <div id="gError" class="notice" style="overflow-wrap:anywhere" role="alert" hidden></div>
+  <div class="actions"><button onclick="$('#groupDlg').close()">${esc(t("Cancel"))}</button><button id="gSave" class="primary" onclick="saveGroup()">${esc(t("Save"))}</button></div>`;
+  drawNetworks();$("#groupDlg").showModal();
+}
+async function saveGroup(){
+  const opened=editing,id=opened.id,save=$("#gSave");
+  const mine={name:id===GUESTS?"":$("#gName").value.trim(),reach:reachChosen(),files:$("#gFiles").checked,exit_node:$("#gExit").checked,ssh:$("#gSsh").checked};
+  const refuse=m=>{$("#gError").textContent=m;$("#gError").hidden=false};
+  if(save.disabled)return;
+  if(id!==GUESTS&&!mine.name)return refuse(t("Enter a name"));
+  save.disabled=true;
+  try{
+    await refresh();
+    const s=view.server,now=id?s.groups.find(g=>g.id===id):opened;
+    if(!now)return gone("#groupDlg");
+    const g=merged(opened,mine,whole(now)),name=g.name;
+    if(s.groups.some(o=>o.id!==id&&groupName(o).toLowerCase()===name.toLowerCase()))return refuse(t("There is a group named '{name}' already.",{name}));
+    g.reach.groups=g.reach.groups.filter(id=>s.groups.some(o=>o.id===id));
+    g.reach.nodes=g.reach.nodes.filter(id=>s.nodes.some(n=>n.id===id));
+    if(!mayCut({groups:s.groups.map(o=>o.id===id?g:o)}))return;
+    await api("/api/groups",g);
+  }catch(e){return refuse(e.message)}finally{save.disabled=false}
+  $("#groupDlg").close();toast(t("Settings saved"));await load(true);
+}
+function deleteGroup(id){closeMenus();
+  // The server keeps the only group of an invite that still works
+  const i=view.server.invites.find(i=>i.groups.length===1&&i.groups[0]===id&&usable(i));
+  if(i)return toast(t("The invite '{name}' adds devices to this group only. Expire it or change its groups first.",{name:i.name||"#"+i.id}),6000);
+  if(confirm(t("Delete the group '{name}'? Devices in it lose what it allows.",{name:groupName(groupsIn([id])[0])}))&&mayCut({groups:view.server.groups.filter(g=>g.id!==id),nodes:view.server.nodes.map(n=>({...n,groups:n.groups.filter(g=>g!==id)}))}))act(`/api/groups/${id}/delete`,{},t("Group deleted"))}
+// Which groups a device is in, or an invite adds devices to: one dialog for both
+let changing=null;
+function openGroupsOf(what,id){closeMenus();
+  const x=(what==="nodes"?nodes:invites).find(x=>x.id===id);
+  changing={what,id,had:x.groups};
+  $("#groupsBody").innerHTML=`<h3>${esc(t("Groups of '{name}'",{name:x.hostname?device(x):x.name||"#"+id}))}</h3><p class="muted small" style="margin:0">${esc(t(what==="nodes"?"A device can be in several groups and may do everything any of them allows.":"Devices that join from now on go in these groups. Those that already joined keep theirs."))}</p>
+  <div class="field">${groupTicks("ofGroups",x.groups,"drawGroupsOf()")}</div><div id="ofSay" class="say" role="status"></div>
+  <div class="actions"><button onclick="$('#groupsDlg').close()">${esc(t("Cancel"))}</button><button id="ofSave" class="primary" onclick="saveGroupsOf()">${esc(t("Save"))}</button></div>`;
+  drawGroupsOf();$("#groupsDlg").showModal()}
+function drawGroupsOf(){
+  const ids=ticked("#ofGroups"),invite=changing.what==="invites";
+  $("#ofSave").disabled=invite&&!ids.length;
+  if(invite){$("#ofSay").innerHTML=groupsNote(ids);return}
+  // Nothing new for a device that is among the administrator's own already
+  const note=ids.includes(MINE)&&!changing.had.includes(MINE)?groupsNote(ids):"";
+  $("#ofSay").innerHTML=note+(ids.length?`<h4>${esc(t("Permissions"))}</h4>${permissions(changing.id,ids,true)}${view.server.acl?`<p class="muted small" style="margin-top:8px">${esc(t("Access rules are on: a connection also needs a rule that allows it, whatever the groups say."))}</p>`:""}`:`<p class="muted small">${esc(t("In no group, a device can only answer others."))}</p>`)+wayBack(changing.id,ids);
+}
+async function saveGroupsOf(){$("#ofSave").disabled=true;
+  const {what,id,had}=changing;
+  try{await refresh()}catch(e){toast(e.message);return drawGroupsOf()}
+  const now=view.server[what].find(x=>x.id===id);
+  if(!now)return gone("#groupsDlg");
+  const groups=mergedIds(had,ticked("#ofGroups"),now.groups).filter(id=>groupsIn([id]).length);
+  // If it is not saved, the dialog goes on from here
+  changing.had=now.groups;$("#ofGroups").outerHTML=groupTicks("ofGroups",groups,"drawGroupsOf()");
+  if(what==="invites"&&!groups.length){toast(t("Choose at least one group."));return drawGroupsOf()}
+  const saved=(what==="invites"||mayCut({nodes:view.server.nodes.map(n=>n===now?{...n,groups}:n)}))&&await act(`/api/${what}/${id}/groups`,{groups},t("Settings saved"));
+  if(saved)$("#groupsDlg").close();else drawGroupsOf()}
+
+// Rules that narrow what groups allow: off, or a list
+function selectorName(sel){if(sel==="*")return t("Everyone");if(sel.startsWith("id:")){const n=(view.server.nodes||[]).find(x=>"id:"+x.id===sel);return n?device(n):sel}return"#"+sel.slice(4)}
 function selectorOptions(){const all=view.server.nodes||[];const tags=[...new Set(all.flatMap(n=>n.tags||[]))].sort();
-  return[`<option value="*">${esc(t("Everyone"))}</option>`,...tags.map(g=>`<option value="tag:${esc(g)}">#${esc(g)}</option>`),...all.map(n=>`<option value="id:${n.id}">${esc(n.hostname)}</option>`)].join("")}
+  return[`<option value="*">${esc(t("Everyone"))}</option>`,...tags.map(g=>`<option value="tag:${esc(g)}">#${esc(g)}</option>`),...all.map(n=>`<option value="id:${n.id}">${esc(device(n))}</option>`)].join("")}
 function renderAccess(s){
   const acl=s.acl;
-  if(!acl){$("#access").innerHTML=`<p style="margin:0 0 12px">${esc(t("Every device can reach every other device."))}</p><button onclick="limitAccess()">${esc(t("Limit access"))}</button>`;return}
+  if(!acl){$("#access").innerHTML=`<p style="margin:0 0 12px">${esc(t("Groups decide which devices connect to which. Access rules can narrow that, by device, tag or port."))}</p><button onclick="limitAccess()">${esc(t("Turn on access rules"))}</button>`;return}
   const rules=acl.rules.map((r,i)=>`<div class="rule"><div class="what">${r.from.map(x=>esc(selectorName(x))).join(", ")} → ${r.to.map(x=>esc(selectorName(x))).join(", ")} <span class="muted small">· ${esc(r.ports.length?r.ports.join(", "):t("all ports"))}</span></div><button class="icon danger" title="${esc(t("Remove rule"))}" onclick="removeRule(${i})">✕</button></div>`).join("");
-  $("#access").innerHTML=`<p class="muted small" style="margin:0 0 8px">${esc(t("Devices reach only what these rules allow. Replies always come back."))}</p>
+  $("#access").innerHTML=`<p class="muted small" style="margin:0 0 8px">${esc(t("A connection needs a group and one of these rules to allow it. Replies always come back."))}</p>
   ${rules||`<p class="muted">${esc(t("No rules: devices cannot reach each other."))}</p>`}
   <div class="addrule"><select id="rFrom">${selectorOptions()}</select><span>→</span><select id="rTo">${selectorOptions()}</select><input id="rPorts" placeholder="${esc(t("Ports, e.g. tcp:22, 443, udp:5000-5100 (empty: all)"))}"><button class="primary" onclick="addRule()">${esc(t("Allow"))}</button></div>
-  <div class="actions" style="justify-content:flex-start"><button onclick="openAccess()">${esc(t("Let every device reach every other"))}</button></div>`;
+  <div class="actions" style="justify-content:flex-start"><button onclick="openAccess()">${esc(t("Turn off access rules"))}</button></div>`;
 }
 // Starts with a rule allowing everything, so nothing breaks until rules change
-function limitAccess(){act("/api/acl",{acl:{rules:[{from:["*"],to:["*"],ports:[]}]}},t("Access limited by rules"))}
-function openAccess(){act("/api/acl",{acl:null},t("Every device reaches every other again"))}
+function limitAccess(){act("/api/acl",{acl:{rules:[{from:["*"],to:["*"],ports:[]}]}},t("Access rules turned on"))}
+function openAccess(){if(confirm(t("Turn off access rules? They are deleted, and groups alone decide which devices connect to which.")))act("/api/acl",{acl:null},t("Access rules turned off"))}
 function addRule(){const acl=structuredClone(view.server.acl||{rules:[]});const ports=$("#rPorts").value.split(",").map(x=>x.trim()).filter(Boolean);
   acl.rules.push({from:[$("#rFrom").value],to:[$("#rTo").value],ports});act("/api/acl",{acl},t("Rule added"))}
 function removeRule(i){const acl=structuredClone(view.server.acl);acl.rules.splice(i,1);act("/api/acl",{acl},t("Rule removed"))}
@@ -531,8 +797,8 @@ async function doRestore(){const f=$("#rFile").files[0];if(!f)return toast(t("Ch
   try{await api("/api/restore",{backup:await f.text(),passphrase:$("#rPass").value});$("#backupDlg").close();toast(t("Restored. Turn the server on to continue."),5000);load(true)}catch(e){toast(e.message)}}
 
 // Creating an invite: one dialog for both kinds
-let draft={kind:"multi",ttl:null};
-function openCreate(){draft={kind:"multi",ttl:null};drawCreate();$("#createDlg").showModal();setTimeout(()=>$("#cName")?.focus(),50)}
+let draft=null;
+function openCreate(){draft={kind:"multi",ttl:null,groups:[]};drawCreate();$("#createDlg").showModal();setTimeout(()=>$("#cName")?.focus(),50)}
 function drawCreate(){
   const multi=draft.kind==="multi";
   const ttls=[[null,"No expiry"],[168,"7 days"],[720,"30 days"]];
@@ -540,17 +806,30 @@ function drawCreate(){
   <div class="seg"><button class="${multi?"on":""}" onclick="draft.kind='multi';drawCreate()">${esc(t("Multi-device"))}</button><button class="${multi?"":"on"}" onclick="draft.kind='once';drawCreate()">${esc(t("One-time"))}</button></div>
   ${multi?`<div class="field"><label for="cName">${esc(t("Name"))}</label><input id="cName" maxlength="40" placeholder="${esc(t("e.g. Family"))}" value="${esc(draft.name||"")}" oninput="draft.name=this.value" onkeydown="if(event.key==='Enter')create()"></div>
   <div class="field"><label>${esc(t("Expires"))}</label><div class="seg">${ttls.map(([v,l])=>`<button class="${draft.ttl===v?"on":""}" onclick="draft.ttl=${v};drawCreate()">${esc(t(l))}</button>`).join("")}</div></div>`:""}
-  <div class="actions"><button onclick="$('#createDlg').close()">${esc(t("Cancel"))}</button><button class="primary" onclick="create()">${esc(t("Create"))}</button></div>`;
+  <div class="field"><label>${esc(t("Devices that join go in"))}</label>${groupTicks("cGroups",draft.groups,"drawChosen()")}</div>
+  <div id="cSay" class="say" role="status"></div>
+  <div class="actions"><button onclick="$('#createDlg').close()">${esc(t("Cancel"))}</button><button id="cGo" class="primary" onclick="create()">${esc(t("Create"))}</button></div>`;
+  drawChosen();
 }
+function drawChosen(){draft.groups=ticked("#cGroups");$("#cSay").innerHTML=groupsNote(draft.groups);$("#cGo").disabled=!draft.groups.length}
 async function create(){
   const multi=draft.kind==="multi";const name=(draft.name||"").trim();
-  if(multi&&!name)return toast(t("Enter a name"));
-  if(multi&&(view.server.invites||[]).some(i=>i.name===name)&&!confirm(t("An invite named '{name}' already exists. A new code makes the old one unusable.",{name})))return;
+  if(multi&&!name){$("#cName").focus();return toast(t("Enter a name"))}
+  if(!draft.groups.length)return toast(t("Choose at least one group."));
+  if(multi&&(view.server.invites||[]).some(i=>i.name===name)&&!confirm(t("An invite named '{name}' already exists. A new code makes the old one unusable, and devices that join with it go in the groups chosen here.",{name})))return;
   try{
-    const j=await api("/api/invites",multi?{name,ttl_hours:draft.ttl}:{reusable:false});
+    const j=await api("/api/invites",multi?{name,ttl_hours:draft.ttl,groups:draft.groups}:{reusable:false,groups:draft.groups});
     await load(true);
     const lead=multi?withButton("Installers are under {button} in the list.","Download ▾"):esc(t("This code is shown only now."));
     $("#createBody").innerHTML=`<h3>${esc(multi?t("Invite '{name}' created",{name}):t("One-time invite created"))}</h3><p class="muted small" style="margin:0 0 14px">${lead} ${esc(t("Scan it with a phone or copy the code to share it."))}</p><div class="share">${await shareBlock(j.code)}</div><div class="actions"><button class="primary" onclick="$('#createDlg').close()">${esc(t("Done"))}</button></div>`;
+  }catch(e){toast(e.message)}
+}
+
+async function saveClient(invite,id){
+  try{
+    const {ticket}=await api("/api/ticket",{});
+    toast(t("Preparing the installer…"));
+    location.href=`/download/${invite}/${encodeURIComponent(id)}?t=${ticket}`;
   }catch(e){toast(e.message)}
 }
 
@@ -558,7 +837,7 @@ async function create(){
 // release, or uploaded by hand if that fails
 async function getClient(invite,id){
   closeMenus();toast(t("Fetching the official client from GitHub. Only the first time takes a while…"),120000);
-  try{await api(`/api/clients/${encodeURIComponent(id)}/fetch`,{});toast(t("Preparing the installer…"));location.href=`/download/${invite}/${encodeURIComponent(id)}`;load(true)}
+  try{await api(`/api/clients/${encodeURIComponent(id)}/fetch`,{});await saveClient(invite,id);load(true)}
   catch(e){toast(t("Couldn't fetch from GitHub: {error}",{error:e.message}),6000);openUpload(id)}
 }
 
@@ -574,7 +853,7 @@ function drawUpload(){
 function pick(name){const inp=document.createElement("input");inp.type="file";inp.onchange=()=>inp.files[0]&&send(name,inp.files[0]);inp.click()}
 async function send(name,file){
   toast(t("Uploading {name}…",{name}));
-  try{const r=await fetch(`/api/clients/${encodeURIComponent(target.id)}/${encodeURIComponent(name)}`,{method:"POST",headers:{"X-Retail-Web":"1","Content-Type":"application/octet-stream"},body:file});
+  try{const r=await fetch(`/api/clients/${encodeURIComponent(target.id)}/${encodeURIComponent(name)}`,{method:"POST",headers:{...KEY(),"Content-Type":"application/octet-stream"},body:file});
     const j=await r.json().catch(()=>({}));if(!r.ok)throw new Error(j.error||t("Error {status}",{status:r.status}));
     toast(t("Uploaded {name}",{name}));await load(true);target=(view.clients||[]).find(c=>c.id===target.id);drawUpload();
   }catch(e){toast(e.message)}

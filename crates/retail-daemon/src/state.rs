@@ -66,6 +66,12 @@ pub struct Profile {
     pub invite: Option<String>,
 }
 
+impl Profile {
+    pub fn public_key(&self) -> Option<Key> {
+        public_key(self.private_key.as_deref()?)
+    }
+}
+
 impl Persisted {
     /// The current registration as a profile
     pub fn current(&self) -> Option<Profile> {
@@ -94,6 +100,13 @@ impl Persisted {
                 None => self.saved.push(cur),
             }
         }
+    }
+
+    /// This device's keys in every network it is still registered in
+    pub fn public_keys(&self) -> Vec<Key> {
+        let current = self.token.as_ref().and_then(|_| self.public_key());
+        let saved = self.saved.iter().filter_map(Profile::public_key);
+        current.into_iter().chain(saved).collect()
     }
 
     /// Makes `p` the current registration. Exit-node choices belong to the
@@ -154,6 +167,10 @@ impl Persisted {
     }
 
     pub fn save(&self, path: &Path) -> Result<()> {
+        crate::waiting(|| self.write(path))
+    }
+
+    fn write(&self, path: &Path) -> Result<()> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
             secure_dir(dir);
@@ -189,14 +206,22 @@ impl Persisted {
     }
 
     pub fn secret(&self) -> Option<StaticSecret> {
-        let raw = STANDARD.decode(self.private_key.as_deref()?).ok()?;
-        let bytes: [u8; 32] = raw.try_into().ok()?;
-        Some(StaticSecret::from(bytes))
+        secret(self.private_key.as_deref()?)
     }
 
     pub fn public_key(&self) -> Option<Key> {
-        self.secret().map(|s| Key(PublicKey::from(&s).to_bytes()))
+        public_key(self.private_key.as_deref()?)
     }
+}
+
+fn secret(private_key: &str) -> Option<StaticSecret> {
+    let raw = STANDARD.decode(private_key).ok()?;
+    let bytes: [u8; 32] = raw.try_into().ok()?;
+    Some(StaticSecret::from(bytes))
+}
+
+fn public_key(private_key: &str) -> Option<Key> {
+    secret(private_key).map(|s| Key(PublicKey::from(&s).to_bytes()))
 }
 
 /// Restricts a state directory (private key, tokens, the hosted server's

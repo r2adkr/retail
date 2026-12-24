@@ -222,6 +222,7 @@ fn ws_config() -> WebSocketConfig {
         // Straight to TLS: what waits here waits in front of small frames
         .write_buffer_size(0)
         .max_write_buffer_size(512 * 1024)
+        // As much as the server sends (`MAX_NETMAP` in its server.rs)
         .max_message_size(Some(4 << 20))
         .max_frame_size(Some(4 << 20))
 }
@@ -243,12 +244,13 @@ async fn run_once(
         .insert(CAPABILITY_HEADER, HeaderValue::from_static("1"));
     let dialed = crate::transport::dial_reporting(target, |e| problem(engine, e)).await?;
     // Its mesh address is no STUN server for the tunnel's own socket
-    if let Some(addr) = dialed.server_addr.filter(
+    let server_addr = dialed.ends.map(|e| e.server);
+    if let Some(addr) = server_addr.filter(
         |a| !matches!(a, std::net::SocketAddr::V4(v4) if engine.mesh_cidr().contains(*v4.ip())),
     ) {
         engine.set_control_addr(addr);
     }
-    match dialed.server_addr {
+    match server_addr {
         Some(addr) => tracing::info!(via = %dialed.via, %addr, "control connection established"),
         None => tracing::info!(via = %dialed.via, "control connection established"),
     }
@@ -267,13 +269,17 @@ async fn run_once(
         })?
         .with_context(|| format!("connecting to {server}"))?
         .0;
-    let result = session(engine, ws, key, relay_out).await;
+    let local = dialed.ends.and_then(|e| e.local);
+    let result = session(engine, ws, local, key, relay_out).await;
     engine.set_control_via(None);
     result
 }
+
+/// `local`: this device's address on the connection, if it is a direct one
 pub(crate) async fn session<S>(
     engine: &Engine,
     ws: tokio_tungstenite::WebSocketStream<S>,
+    local: Option<std::net::IpAddr>,
     key: Key,
     relay_out: &mut crate::engine::RelayOut,
 ) -> Result<Option<Assignment>>
@@ -324,46 +330,21 @@ where
     }
     let mut ping = tokio::time::interval(PING_INTERVAL);
     ping.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut last_inbound = Instant::now();
-    let mut answer_by: Option<tokio::time::Instant> = None;
-    let current = Assignment {
-        ip: engine.self_ip(),
-        cidr: engine.mesh_cidr(),
+    let mut heard = Heard {
+        engine,
+        at: Instant::now(),
+        answer_by: None,
+        key,
+        relay_rx: crate::engine::RelayRx::new(),
     };
-
-    let mut relay_rx = crate::engine::RelayRx::new();
     // Biased so a relay frame delays control traffic by at most the frame being written
     loop {
         tokio::select! {
             biased;
             msg = rx.next() => {
-                last_inbound = Instant::now();
-                match msg {
-                    Some(Ok(Message::Text(text))) => match serde_json::from_str::<ServerMessage>(&text) {
-                        Ok(ServerMessage::NetMap(nm)) => {
-                            tracing::debug!(peers = nm.peers.len(), "netmap received");
-                            if let Some(assignment) = assignment_change(&nm, key, current)? {
-                                // Keep listening for a corrected assignment while this range
-                                // conflicts with one of the device's local networks.
-                                if let Err(e) = Engine::validate_mesh_network(assignment.cidr) {
-                                    engine.control_connected.store(false, Ordering::Relaxed);
-                                    problem(engine, &e);
-                                    continue;
-                                }
-                                return Ok(Some(assignment));
-                            }
-                            if !engine.control_connected.swap(true, Ordering::Relaxed) {
-                                engine.set_control_problem(None);
-                            }
-                            engine.apply_netmap(nm);
-                        }
-                        Err(e) => tracing::warn!("bad server message: {e}"),
-                    },
-                    Some(Ok(Message::Binary(frame))) => engine.receive_relay(&frame, &mut relay_rx).await,
-                    Some(Ok(Message::Close(_))) | None => return Ok(None),
-                    Some(Ok(Message::Pong(p))) if p.as_ref() == CHECK => answer_by = None,
-                    Some(Ok(_)) => {}
-                    Some(Err(e)) => return Err(e.into()),
+                heard.at = Instant::now();
+                if let Some(end) = heard.take(msg).await? {
+                    return Ok(end);
                 }
             }
             changed = endpoints.changed() => {
@@ -401,15 +382,17 @@ where
                 bail!("reconnecting: routes changed");
             }
             () = engine.control_check.notified() => {
-                answer_by = Some(tokio::time::Instant::now() + CHECK_TIMEOUT);
+                address_kept(engine, local)?;
+                // On another network, addresses come and go for a while
+                (heard.answer_by).get_or_insert(tokio::time::Instant::now() + CHECK_TIMEOUT);
                 send(&mut tx, Message::Ping(CHECK.into())).await?;
             }
-            () = async { tokio::time::sleep_until(answer_by.unwrap()).await }, if answer_by.is_some() => {
+            () = async { tokio::time::sleep_until(heard.answer_by.unwrap()).await }, if heard.answer_by.is_some() => {
                 bail!("the connection did not survive sleep or a network change");
             }
             _ = ping.tick() => {
-                if last_inbound.elapsed() > DEAD_AFTER {
-                    bail!("no word from the server for {}s", last_inbound.elapsed().as_secs());
+                if heard.at.elapsed() > DEAD_AFTER {
+                    bail!("no word from the server for {}s", heard.at.elapsed().as_secs());
                 }
                 send(&mut tx, Message::Ping(Vec::new().into())).await?;
             }
@@ -419,21 +402,318 @@ where
                     let mut bytes = first.len();
                     tx.feed(Message::binary(first)).await?;
                     while bytes < RELAY_BATCH_BYTES {
+                        // Taken from the queue only then, as a small one may
+                        // have come that goes first
+                        tx.flush().await?;
                         let Some(next) = relay_out.try_recv() else { break };
                         bytes += next.len();
                         tx.feed(Message::binary(next)).await?;
                     }
                     tx.flush().await
                 };
-                tokio::time::timeout(SEND_TIMEOUT, batch).await.context("control connection stalled")??;
+                let mut batch = std::pin::pin!(tokio::time::timeout(SEND_TIMEOUT, batch));
+                // On a slow line that takes a while, and what comes in is not
+                // to wait for it
+                let mut doubted = false;
+                loop {
+                    tokio::select! {
+                        biased;
+                        sent = &mut batch => {
+                            if doubted {
+                                engine.control_check.notify_one();
+                            }
+                            sent.context("control connection stalled")??;
+                            break;
+                        }
+                        msg = rx.next() => {
+                            heard.at = Instant::now();
+                            if let Some(end) = heard.take(msg).await? {
+                                return Ok(end);
+                            }
+                        }
+                        // Asking the server has to wait for the batch, too
+                        () = engine.control_check.notified() => {
+                            address_kept(engine, local)?;
+                            doubted = true;
+                        }
+                    }
+                }
             }
         }
+    }
+}
+
+/// Fails if the connection comes from an address this device no longer has
+fn address_kept(engine: &Engine, local: Option<std::net::IpAddr>) -> Result<()> {
+    if local.is_some_and(|a| engine.lost_address(a)) {
+        engine.control_check.notify_one();
+        bail!("reconnecting: this device has another address now");
+    }
+    Ok(())
+}
+
+/// What the server has said
+struct Heard<'a> {
+    engine: &'a Engine,
+    /// Its last word
+    at: Instant,
+    /// When it has to have answered a check
+    answer_by: Option<tokio::time::Instant>,
+    /// This device's
+    key: Key,
+    relay_rx: crate::engine::RelayRx,
+}
+
+impl Drop for Heard<'_> {
+    /// The connection did not survive sleep or another network: the next try
+    /// is worth making at once
+    fn drop(&mut self) {
+        if self.answer_by.is_some() {
+            self.engine.control_check.notify_one();
+        }
+    }
+}
+
+impl Heard<'_> {
+    /// How the session ends, if it does
+    async fn take(
+        &mut self,
+        msg: Option<Result<Message, tokio_tungstenite::tungstenite::Error>>,
+    ) -> Result<Option<Option<Assignment>>> {
+        let engine = self.engine;
+        match msg {
+            Some(Ok(Message::Text(text))) => match serde_json::from_str::<ServerMessage>(&text) {
+                Ok(ServerMessage::NetMap(nm)) => {
+                    tracing::debug!(peers = nm.peers.len(), "netmap received");
+                    let current = Assignment {
+                        ip: engine.self_ip(),
+                        cidr: engine.mesh_cidr(),
+                    };
+                    if let Some(assignment) = assignment_change(&nm, self.key, current)? {
+                        // Keep listening for a corrected assignment while this range
+                        // conflicts with one of the device's local networks.
+                        if let Err(e) = Engine::validate_mesh_network(assignment.cidr) {
+                            engine.control_connected.store(false, Ordering::Relaxed);
+                            problem(engine, &e);
+                            return Ok(None);
+                        }
+                        return Ok(Some(Some(assignment)));
+                    }
+                    if !engine.control_connected.swap(true, Ordering::Relaxed) {
+                        engine.set_control_problem(None);
+                    }
+                    engine.apply_netmap(nm);
+                }
+                Err(e) => tracing::warn!("bad server message: {e}"),
+            },
+            Some(Ok(Message::Binary(frame))) => {
+                engine.receive_relay(&frame, &mut self.relay_rx).await;
+            }
+            Some(Ok(Message::Close(_))) | None => return Ok(Some(None)),
+            Some(Ok(Message::Pong(p))) if p.as_ref() == CHECK => self.answer_by = None,
+            Some(Ok(_)) => {}
+            Some(Err(e)) => return Err(e.into()),
+        }
+        Ok(None)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    type Ws = tokio_tungstenite::WebSocketStream<retail_control::BoxIo>;
+
+    async fn member(target: &Target, token: &str) -> Ws {
+        let mut req = poll_url(&target.url)
+            .unwrap()
+            .into_client_request()
+            .unwrap();
+        let bearer = HeaderValue::from_str(&format!("Bearer {token}")).unwrap();
+        req.headers_mut().insert(AUTHORIZATION, bearer);
+        req.headers_mut()
+            .insert(CAPABILITY_HEADER, HeaderValue::from_static("1"));
+        let dialed = crate::transport::dial(target).await.unwrap();
+        tokio_tungstenite::client_async(req, dialed.io)
+            .await
+            .unwrap()
+            .0
+    }
+
+    /// Reads on until the server has nothing more to say: the peers of the
+    /// last netmap, `None` once it closed the connection
+    async fn peers(ws: &mut Ws) -> Option<Vec<String>> {
+        let mut last = Vec::new();
+        while let Ok(msg) = tokio::time::timeout(Duration::from_millis(400), ws.next()).await {
+            match msg {
+                Some(Ok(Message::Text(t))) => {
+                    let ServerMessage::NetMap(nm) = serde_json::from_str(&t).unwrap();
+                    last = nm.peers.into_iter().map(|p| p.hostname).collect();
+                    last.sort();
+                }
+                Some(Ok(Message::Close(_))) | None | Some(Err(_)) => return None,
+                Some(Ok(_)) => {}
+            }
+        }
+        Some(last)
+    }
+
+    /// A device says once per connection what it offers, also while its key
+    /// is expired
+    #[tokio::test]
+    async fn what_an_expired_device_offers_counts_once_it_is_renewed() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let dir = std::env::temp_dir().join(format!("retail-expired-{}", std::process::id()));
+        let start = async || {
+            retail_control::Server::start(retail_control::Config {
+                data_dir: dir.clone(),
+                listen: "127.0.0.1:0".parse().unwrap(),
+                extra_listen: Vec::new(),
+                stun_listen: "127.0.0.1:0".parse().unwrap(),
+                stun_advertise: vec![],
+                tls: retail_control::Tls::SelfSigned,
+                reality: None,
+            })
+            .await
+            .unwrap()
+        };
+        let reach = |server: &retail_control::Server| Target {
+            url: format!("https://127.0.0.1:{}", server.port()),
+            pin: server.pin(),
+            ..Default::default()
+        };
+        let server = start().await;
+        let mine = [retail_proto::group::MINE];
+        let (_, code) = server.set_named_key("home", None, &mine).await.unwrap();
+        let req = RegisterRequest {
+            auth_key: code,
+            node_key: Key([1; 32]),
+            hostname: "router".into(),
+            os: "linux".into(),
+            token: None,
+            configurable_mesh: true,
+        };
+        let router = register(&reach(&server), &req).await.unwrap();
+        server.stop().await;
+        let file = dir.join(retail_control::DATA_FILE);
+        let mut data: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        data["nodes"][0]["expires_at"] = 1.into();
+        std::fs::write(&file, data.to_string()).unwrap();
+
+        let server = start().await;
+        let mut ws = member(&reach(&server), &router.token).await;
+        let net: retail_proto::route::Ipv4Net = "192.168.1.0/24".parse().unwrap();
+        let offer = ClientMessage::Hostinfo {
+            exit_node: true,
+            routes: vec![net],
+            lan: Vec::new(),
+            relay: false,
+        };
+        let offer = serde_json::to_string(&offer).unwrap();
+        ws.send(Message::Text(offer.into())).await.unwrap();
+        let offered = async |ws: &mut Ws| {
+            assert!(peers(ws).await.is_some());
+            let node = server.nodes().await.unwrap().remove(0);
+            (node.expired, node.exit_node, node.advertised_routes)
+        };
+        assert_eq!(offered(&mut ws).await, (true, false, vec![]));
+        assert!(server.renew(router.node_id, false).unwrap());
+        assert_eq!(offered(&mut ws).await, (false, true, vec![net]));
+        server.stop().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn removing_an_invites_devices_reaches_every_other_one() {
+        let _ = rustls::crypto::ring::default_provider().install_default();
+        let dir = std::env::temp_dir().join(format!("retail-invited-{}", std::process::id()));
+        let server = retail_control::Server::start(retail_control::Config {
+            data_dir: dir.clone(),
+            listen: "127.0.0.1:0".parse().unwrap(),
+            extra_listen: Vec::new(),
+            stun_listen: "127.0.0.1:0".parse().unwrap(),
+            stun_advertise: vec![],
+            tls: retail_control::Tls::SelfSigned,
+            reality: None,
+        })
+        .await
+        .unwrap();
+        let target = Target {
+            url: format!("https://127.0.0.1:{}", server.port()),
+            pin: server.pin(),
+            ..Default::default()
+        };
+        let mine = [retail_proto::group::MINE];
+        let (guests, guest_code) = server.set_named_key("guests", None, &mine).await.unwrap();
+        let (_, home_code) = server.set_named_key("home", None, &mine).await.unwrap();
+        let mut tokens = Vec::new();
+        for (i, (name, code)) in [
+            ("guest1", &guest_code),
+            ("guest2", &guest_code),
+            ("desk", &home_code),
+            ("away", &home_code),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let req = RegisterRequest {
+                auth_key: code.clone(),
+                node_key: Key([i as u8 + 1; 32]),
+                hostname: name.into(),
+                os: "linux".into(),
+                token: None,
+                configurable_mesh: true,
+            };
+            tokens.push(register(&target, &req).await.unwrap().token);
+        }
+        // Off since, but it knows the others
+        let mut away = member(&target, &tokens[3]).await;
+        assert_eq!(peers(&mut away).await.unwrap().len(), 3);
+        drop(away);
+        let mut guest = member(&target, &tokens[0]).await;
+        let mut desk = member(&target, &tokens[2]).await;
+        assert_eq!(peers(&mut guest).await.unwrap().len(), 3);
+        assert_eq!(
+            peers(&mut desk).await.unwrap(),
+            ["away", "guest1", "guest2"]
+        );
+
+        // `desk` reads on, as a running device does
+        let desk = tokio::spawn(async move { (peers(&mut desk).await, desk) });
+        let gone = server.remove_invited(guests, &[]).await.unwrap();
+        assert_eq!(gone.map(|g| g.len()), Some(2));
+        let pending = || async {
+            let nodes = server.nodes().await.unwrap();
+            nodes
+                .into_iter()
+                .filter(|n| n.removal_pending)
+                .map(|n| n.hostname)
+                .collect::<Vec<_>>()
+        };
+        // Answered at once by the one connected; the other has yet to hear
+        assert_eq!(pending().await, ["away"]);
+        assert_eq!(peers(&mut guest).await, None, "cut off");
+        let (left, _desk) = desk.await.unwrap();
+        assert_eq!(left.unwrap(), ["away"]);
+
+        let mut away = member(&target, &tokens[3]).await;
+        assert_eq!(peers(&mut away).await.unwrap(), ["desk"]);
+        assert!(pending().await.is_empty());
+
+        // Neither the token nor the invite lets a removed device back in
+        let back = RegisterRequest {
+            auth_key: guest_code,
+            node_key: Key([1; 32]),
+            hostname: "guest1".into(),
+            os: "linux".into(),
+            token: Some(tokens[0].clone()),
+            configurable_mesh: true,
+        };
+        assert!(register(&target, &back).await.is_err());
+        server.stop().await;
+        let _ = std::fs::remove_dir_all(dir);
+    }
 
     #[test]
     fn server_words_lose_escape_sequences() {

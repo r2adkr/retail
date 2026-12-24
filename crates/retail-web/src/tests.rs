@@ -8,6 +8,15 @@ struct Fake {
     started: Mutex<u32>,
     mesh_cidr: Mutex<Option<Ipv4Net>>,
     active_mesh_cidr: Mutex<Option<Ipv4Net>>,
+    removed: Mutex<Vec<(i64, Vec<i64>)>>,
+    /// Changes to groups, in the order asked for
+    grouped: Mutex<Vec<String>>,
+}
+
+impl Fake {
+    fn grouped(&self, what: String) {
+        self.grouped.lock().unwrap().push(what);
+    }
 }
 
 impl Backend for Fake {
@@ -17,6 +26,8 @@ impl Backend for Fake {
             let base = u32::from(mesh_cidr.unwrap_or(retail_proto::mesh::DEFAULT_CIDR).addr());
             let node = |id, ip| ServerNode {
                 wireguard: false,
+                removal_pending: false,
+                groups: vec![retail_proto::group::MINE],
                 id,
                 hostname: format!("n{id}"),
                 os: "linux".into(),
@@ -36,6 +47,7 @@ impl Backend for Fake {
                 running: *self.started.lock().unwrap() != 0,
                 mesh_cidr,
                 nodes: vec![node(1, base + 1), node(2, base + 2)],
+                own: Some(1),
                 ..Default::default()
             }
         })
@@ -55,7 +67,8 @@ impl Backend for Fake {
             Ok(())
         })
     }
-    fn invite(&self, _: InviteRequest) -> BoxFut<'_, Result<InviteResponse, String>> {
+    fn invite(&self, req: InviteRequest) -> BoxFut<'_, Result<InviteResponse, String>> {
+        self.grouped(format!("new invite {:?}", req.groups));
         Box::pin(async {
             Ok(InviteResponse {
                 code: "retail1.x".into(),
@@ -67,6 +80,10 @@ impl Backend for Fake {
         Box::pin(async { Ok("retail1.x".into()) })
     }
     fn revoke(&self, _: i64) -> BoxFut<'_, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn remove_invited(&self, id: i64, keep: Vec<i64>) -> BoxFut<'_, Result<(), String>> {
+        self.removed.lock().unwrap().push((id, keep));
         Box::pin(async { Ok(()) })
     }
     fn delete_node(&self, _: i64, _: bool) -> BoxFut<'_, Result<(), String>> {
@@ -103,14 +120,8 @@ impl Backend for Fake {
         Ok(())
     }
     fn own_ip(&self) -> BoxFut<'_, Option<Ipv4Addr>> {
-        Box::pin(async {
-            let mesh_cidr = self
-                .mesh_cidr
-                .lock()
-                .unwrap()
-                .unwrap_or(retail_proto::mesh::DEFAULT_CIDR);
-            Some(Ipv4Addr::from(u32::from(mesh_cidr.addr()) + 1))
-        })
+        // In another network now
+        Box::pin(async { None })
     }
     fn own_mesh_cidr(&self) -> BoxFut<'_, Option<Ipv4Net>> {
         Box::pin(async {
@@ -132,6 +143,26 @@ impl Backend for Fake {
         Box::pin(async { Ok(()) })
     }
     fn set_tags(&self, _: i64, _: Vec<String>) -> BoxFut<'_, Result<(), String>> {
+        Box::pin(async { Ok(()) })
+    }
+    fn set_group(&self, g: retail_proto::group::Group) -> BoxFut<'_, Result<(), String>> {
+        let reach = (g.reach.all, g.reach.groups, g.reach.nodes);
+        self.grouped(format!(
+            "{} {} {reach:?} {} {} {}",
+            g.id, g.name, g.files, g.exit_node, g.ssh
+        ));
+        Box::pin(async { Ok(()) })
+    }
+    fn delete_group(&self, id: i64) -> BoxFut<'_, Result<(), String>> {
+        self.grouped(format!("delete {id}"));
+        Box::pin(async { Ok(()) })
+    }
+    fn set_node_groups(&self, id: i64, groups: Vec<i64>) -> BoxFut<'_, Result<(), String>> {
+        self.grouped(format!("node {id} {groups:?}"));
+        Box::pin(async { Ok(()) })
+    }
+    fn set_invite_groups(&self, id: i64, groups: Vec<i64>) -> BoxFut<'_, Result<(), String>> {
+        self.grouped(format!("invite {id} {groups:?}"));
         Box::pin(async { Ok(()) })
     }
     fn set_tunnel(&self, _: bool) -> BoxFut<'_, Result<(), String>> {
@@ -199,7 +230,7 @@ async fn local_access_rules() {
     let (code, text) = request(port, get(port, &path, "")).await;
     assert_eq!(code, 200, "{text}");
     assert!(
-        text.contains("url=/"),
+        text.contains("location.replace(\"/\")"),
         "the page moves on to the admin page: {text}"
     );
     let cookie = text
@@ -211,6 +242,10 @@ async fn local_access_rules() {
         .unwrap()
         .to_string();
     assert!(cookie.starts_with("retail_web="));
+    let key = (text.split_once("setItem(\"key\",\"").unwrap().1)
+        .split_once('"')
+        .unwrap()
+        .0;
     assert_eq!(
         request(port, get(port, &path, "")).await.0,
         401,
@@ -233,8 +268,34 @@ async fn local_access_rules() {
         "a posted sign-in works once too"
     );
 
+    // Another program on this device can come by the cookie, and has no more
+    // than the page itself then
     let c = format!("Cookie: {cookie}\r\n");
-    assert_eq!(request(port, get(port, "/api/status", &c)).await.0, 200);
+    assert_eq!(request(port, get(port, "/", &c)).await.0, 200);
+    for wrong in [c.clone(), format!("{c}X-Retail-Web: 1\r\n")] {
+        for path in ["/api/status", "/download/1/linux-x86_64"] {
+            assert_eq!(request(port, get(port, path, &wrong)).await.0, 401);
+        }
+    }
+    let one = format!("{c}X-Retail-Web: 1\r\n");
+    assert_eq!(request(port, post(port, "/api/ticket", &one)).await.0, 401);
+    let k = format!("{c}X-Retail-Web: {key}\r\n");
+    assert_eq!(request(port, get(port, "/api/status", &k)).await.0, 200);
+    let key_alone = format!("X-Retail-Web: {key}\r\n");
+    let r = request(port, get(port, "/api/status", &key_alone)).await;
+    assert_eq!(r.0, 401);
+
+    // A download has the cookie and a ticket, good for one
+    let (_, reply) = request(port, post(port, "/api/ticket", &k)).await;
+    let ticket: serde_json::Value =
+        serde_json::from_str(reply.split_once("\r\n\r\n").unwrap().1).unwrap();
+    let ticket = ticket["ticket"].as_str().unwrap();
+    let path = format!("/download/1/linux-x86_64?t={ticket}");
+    assert_eq!(request(port, get(port, &path, "")).await.0, 401);
+    // Let in, though this server has no such client
+    assert_eq!(request(port, get(port, &path, &c)).await.0, 404);
+    assert_eq!(request(port, get(port, &path, &c)).await.0, 401);
+
     let foreign = format!(
         "GET /api/status HTTP/1.1\r\nHost: evil.example:{port}\r\n{c}Connection: close\r\n\r\n"
     );
@@ -244,7 +305,7 @@ async fn local_access_rules() {
         403,
         "change without the page header"
     );
-    let cross = format!("{c}X-Retail-Web: 1\r\nOrigin: http://evil.example\r\n");
+    let cross = format!("{k}Origin: http://evil.example\r\n");
     assert_eq!(
         request(port, post(port, "/api/server/start", &cross))
             .await
@@ -252,7 +313,7 @@ async fn local_access_rules() {
         403,
         "other origin"
     );
-    let ok = format!("{c}X-Retail-Web: 1\r\nOrigin: http://127.0.0.1:{port}\r\n");
+    let ok = format!("{k}Origin: http://127.0.0.1:{port}\r\n");
     let body = r#"{"mesh_cidr":"10.87.0.0/24"}"#;
     for (headers, expected) in [
         ("X-Retail-Web: 1\r\n", 401),
@@ -267,7 +328,7 @@ async fn local_access_rules() {
             expected
         );
     }
-    let (_, reply) = request(port, get(port, "/api/status", &c)).await;
+    let (_, reply) = request(port, get(port, "/api/status", &k)).await;
     let status: serde_json::Value =
         serde_json::from_str(reply.split_once("\r\n\r\n").unwrap().1).unwrap();
     assert_eq!(status["server"]["running"], false);
@@ -277,6 +338,79 @@ async fn local_access_rules() {
         200
     );
     assert_eq!(*fake.started.lock().unwrap(), 1);
+}
+
+#[tokio::test]
+async fn clearing_an_invite_keeps_the_device_it_is_done_from() {
+    let fake = Arc::new(Fake::default());
+    let ctx = |listener| Ctx {
+        web: WebAdmin::new(fake.clone(), 41180),
+        listener,
+    };
+    let own = Ipv4Addr::new(100, 64, 0, 1);
+    for (listener, from) in [
+        (Listener::Mesh(own), [100, 64, 0, 2]),
+        (Listener::Local, [127, 0, 0, 1]),
+    ] {
+        let peer = SocketAddr::from((from, 5000));
+        let req = retail_proto::api::RemoveInvitedRequest { keep: vec![9] };
+        let r = remove_invited(State(ctx(listener)), ConnectInfo(peer), Path(7), Json(req)).await;
+        assert_eq!(r.status(), StatusCode::OK);
+    }
+    assert_eq!(
+        *fake.removed.lock().unwrap(),
+        [(7, vec![9, 2]), (7, vec![9])]
+    );
+}
+
+#[tokio::test]
+async fn the_hosting_device_is_known_while_in_another_network() {
+    let ctx = Ctx {
+        web: WebAdmin::new(Arc::new(Fake::default()), 41180),
+        listener: Listener::Local,
+    };
+    for (id, expected) in [
+        (Some(1), StatusCode::BAD_REQUEST),
+        (Some(2), StatusCode::OK),
+        (None, StatusCode::OK),
+    ] {
+        let req = retail_proto::api::HelperDeviceRequest { id };
+        let r = set_helper_device(State(ctx.clone()), Json(req)).await;
+        assert_eq!(r.status(), expected, "{id:?}");
+    }
+}
+
+/// Who may not manage the network cannot hold connections open either
+#[tokio::test]
+async fn only_allowed_devices_keep_a_connection() {
+    let fake = Arc::new(Fake::default());
+    let cidr: Ipv4Net = "127.0.0.0/24".parse().unwrap();
+    *fake.mesh_cidr.lock().unwrap() = Some(cidr);
+    *fake.active_mesh_cidr.lock().unwrap() = Some(cidr);
+    // Node 1 is 127.0.0.1, which the test connects from
+    fake.set_admin(2, true).unwrap();
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    let web = WebAdmin::new(fake.clone(), port);
+    let own = Ipv4Addr::new(127, 0, 0, 9);
+    let server = tokio::spawn(async move { web.serve_mesh(l, own).await });
+    let connect = || tokio::net::TcpStream::connect(("127.0.0.1", port));
+    let ends = async |mut s: tokio::net::TcpStream| {
+        let mut b = [0; 1];
+        let read = tokio::time::timeout(Duration::from_secs(5), s.read(&mut b));
+        // Closed, or reset if something it sent was not read
+        read.await.is_ok_and(|r| r.is_err() || r.unwrap() == 0)
+    };
+    assert!(ends(connect().await.unwrap()).await, "silent");
+    let mut half = connect().await.unwrap();
+    let _ = half.write_all(b"GET / HTTP/1.1\r\n").await;
+    assert!(ends(half).await, "half a request");
+
+    fake.set_admin(1, true).unwrap();
+    let ask =
+        format!("GET /api/status HTTP/1.1\r\nHost: {own}:{port}\r\nConnection: close\r\n\r\n");
+    assert_eq!(request(port, ask).await.0, 200);
+    server.abort();
 }
 
 #[tokio::test]
@@ -328,6 +462,76 @@ async fn mesh_access_follows_the_allow_list() {
         !mesh_allowed(&ctx, peer, own).await,
         "configured range changed while the tunnel still uses the old overlapping range"
     );
+}
+
+#[tokio::test]
+async fn groups_change_as_the_page_asks() {
+    let fake = Arc::new(Fake::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let web = WebAdmin::new(fake.clone(), port);
+    (web.sessions.lock().unwrap()).insert("s".into(), (Instant::now(), "k".into()));
+    tokio::spawn(async move { web.serve_local(listener).await });
+    for (path, body) in [
+        (
+            "/api/groups",
+            r#"{"id":0,"name":"Games","reach":{"all":false,"groups":[2],"nodes":[7]},"files":true,"exit_node":false,"ssh":true}"#,
+        ),
+        ("/api/groups/10/delete", "{}"),
+        ("/api/nodes/7/groups", r#"{"groups":[]}"#),
+        ("/api/invites/9/groups", r#"{"groups":[1,10]}"#),
+        ("/api/invites", r#"{"reusable":false,"groups":[2]}"#),
+    ] {
+        let headers = "Cookie: retail_web=s\r\nX-Retail-Web: k\r\n";
+        let (code, text) = request(port, post_json(port, path, headers, body)).await;
+        assert_eq!(code, 200, "{path}: {text}");
+    }
+    assert_eq!(
+        *fake.grouped.lock().unwrap(),
+        [
+            "0 Games (false, [2], [7]) true false true",
+            "delete 10",
+            "node 7 []",
+            "invite 9 [1, 10]",
+            "new invite [2]",
+        ]
+    );
+}
+
+#[test]
+fn the_page_has_its_texts_in_every_language() {
+    let mut table: HashMap<String, Vec<String>> = HashMap::new();
+    for line in PAGE.lines().filter(|l| l.starts_with('"')) {
+        let row = format!("{{{}}}", line.trim_end_matches(','));
+        table.extend(serde_json::from_str::<HashMap<_, _>>(&row).expect(line));
+    }
+    let holes = |s: &str| {
+        let mut h: Vec<_> = (s.split('{').skip(1))
+            .filter_map(|p| Some(p.split_once('}')?.0.to_string()))
+            .collect();
+        h.sort();
+        h
+    };
+    for (en, others) in &table {
+        assert_eq!(others.len(), 4, "{en}");
+        for o in others {
+            assert_eq!(holes(o), holes(en), "{o}");
+        }
+    }
+    // In the page's own elements, and where its script asks for one by name
+    let marked = PAGE.split("data-t").skip(1).filter_map(|p| {
+        let text = p.split_once('>')?.1.split_once('<')?.0;
+        (!p.starts_with(']')).then(|| text.to_string())
+    });
+    let asked = (PAGE.match_indices("t(\""))
+        .filter(|(i, _)| !PAGE[..*i].ends_with(char::is_alphanumeric))
+        .map(|(i, _)| {
+            let literal = serde_json::Deserializer::from_str(&PAGE[i + 2..]);
+            literal.into_iter::<String>().next().unwrap().unwrap()
+        });
+    for text in marked.chain(asked) {
+        assert!(table.contains_key(&text), "{text}");
+    }
 }
 
 #[test]

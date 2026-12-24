@@ -11,9 +11,9 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use anyhow::{Context, Result, bail};
 use futures_util::StreamExt;
-use jni_sys::{JNIEnv, jbyteArray, jclass, jint, jlong};
+use jni_sys::{JNIEnv, jboolean, jbyteArray, jclass, jint, jlong};
 use retail_client::i18n::{self, tr, trf};
-use retail_client::send;
+use retail_client::send::{self, Step};
 use retail_proto::api::{ApiError, FailReason, PrefsRequest, StatusResponse, UpRequest};
 use serde_json::{Value, json};
 
@@ -135,6 +135,7 @@ fn start(java: Java, dir: PathBuf) -> Result<()> {
             memory_limit_mb: None,
         })?);
         backend.spawn_supervisor();
+        backend.spawn_exit_retry();
         backend.spawn_usage();
         backend
     };
@@ -363,12 +364,19 @@ pub unsafe extern "system" fn Java_dev_retail_Native_send(
         let args: [(&str, &dyn std::fmt::Display); 2] = [("name", &name), ("device", &device)];
         let total = size.max(0) as u64;
         let shown = Shown::new(trf("Waiting for {device} to accept {name}…", &args), total);
-        let result = send::send_from(ip, name, &mut file, total, &mut |done, _| {
-            shown.change(|t| {
-                if done == 0 {
-                    t.text = trf("Sending {name} to {device}…", &args);
+        let mut going = false;
+        let result = send::send_from(ip, name, &mut file, total, &mut |step| {
+            shown.change(|t| match step {
+                Step::Sending { done, .. } => {
+                    if !std::mem::replace(&mut going, true) {
+                        t.text = trf("Sending {name} to {device}…", &args);
+                    }
+                    t.done = done;
                 }
-                t.done = done;
+                _ => {
+                    going = false;
+                    t.text = trf("Connection lost. Trying to go on sending {name}…", &args);
+                }
             })
         });
         let (text, failed) = send::outcome(name, device, &result);
@@ -379,20 +387,22 @@ pub unsafe extern "system" fn Java_dev_retail_Native_send(
     unsafe { jni::array(env, &r) }
 }
 
-/// Accepts an offered file and writes it to `fd`, which it closes
+/// Accepts an offered file and writes it to `fd`, which it closes. `unasked`:
+/// the user was not asked, so the texts name the device.
 #[unsafe(no_mangle)]
 pub unsafe extern "system" fn Java_dev_retail_Native_receive(
     env: *mut JNIEnv,
     _class: jclass,
     id: jlong,
     fd: jint,
+    unasked: jboolean,
 ) -> jbyteArray {
     // SAFETY: called by Java, which detached the descriptor
     let mut file = unsafe { File::from_raw_fd(fd) };
     let r = guarded(|| {
         let e = engine()?;
         e.runtime.block_on(async {
-            let (offer, body) = match e.backend.accept_file(id as u64).await {
+            let (offer, body) = match e.backend.accept_file(id as u64) {
                 Ok(o) => o,
                 Err(e) => {
                     tracing::warn!("{e:#}");
@@ -401,7 +411,8 @@ pub unsafe extern "system" fn Java_dev_retail_Native_receive(
                 }
             };
             let name = offer.name.as_str();
-            let shown = Shown::new(trf("Receiving {name}…", &[("name", &name)]), offer.size);
+            let from = unasked.then_some(offer.from.as_str());
+            let shown = Shown::new(view::receiving(name, from), offer.size);
             let result = async {
                 let (mut body, mut done) = (body.into_data_stream(), 0u64);
                 while let Some(bytes) = body.next().await {
@@ -411,22 +422,46 @@ pub unsafe extern "system" fn Java_dev_retail_Native_receive(
                     done += bytes.len() as u64;
                     shown.change(|t| t.done = done);
                 }
+                e.backend.file_saved(id as u64);
                 Ok::<(), String>(())
             }
             .await;
             let (text, failed) = match result {
-                Ok(()) => (trf("Saved {name} in Downloads.", &[("name", &name)]), false),
-                Err(e) => (
-                    trf(
-                        "Could not save {name}: {error}",
-                        &[("name", &name), ("error", &e)],
-                    ),
-                    true,
-                ),
+                Ok(()) => (view::saved(name, from), false),
+                Err(e) => (view::not_saved(name, &e), true),
             };
             shown.end(&text, failed);
-            Ok(json!({"text": text, "failed": failed}))
+            Ok(json!({"text": text, "failed": failed, "transfer": shown.0}))
         })
+    });
+    // SAFETY: called by Java
+    unsafe { jni::array(env, &r) }
+}
+
+/// Android did not store the file of the offer `id`. The sender is told if it
+/// still waits; `transfer` is the one that seemed to end well, or 0.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn Java_dev_retail_Native_notSaved(
+    env: *mut JNIEnv,
+    _class: jclass,
+    id: jlong,
+    transfer: jlong,
+    name: jbyteArray,
+    error: jbyteArray,
+) -> jbyteArray {
+    // SAFETY: called by Java, with what it handed over
+    let (name, error) = unsafe { (jni::text(env, name), jni::text(env, error)) };
+    let r = guarded(|| {
+        let e = engine()?;
+        let _inside = e.runtime.enter();
+        e.backend.decline_file(id as u64);
+        let text = view::not_saved(&name, &error);
+        let shown = match transfer {
+            0 => Shown::new(String::new(), 0),
+            t => Shown(t as u64),
+        };
+        shown.end(&text, true);
+        Ok(json!({"text": text, "failed": true}))
     });
     // SAFETY: called by Java
     unsafe { jni::array(env, &r) }

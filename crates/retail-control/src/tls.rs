@@ -24,7 +24,6 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Creates the certificate on first use. Also returns the SHA-256 of its
 /// SPKI, which clients pin.
 pub fn self_signed(dir: &Path) -> Result<(Arc<ServerConfig>, [u8; 32])> {
-    use sha2::{Digest, Sha256};
     let (cert_path, key_path) = (dir.join("cert.pem"), dir.join("key.pem"));
     if !cert_path.exists() || !key_path.exists() {
         std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
@@ -37,16 +36,22 @@ pub fn self_signed(dir: &Path) -> Result<(Arc<ServerConfig>, [u8; 32])> {
             .with_context(|| format!("writing {}", cert_path.display()))?;
         tracing::info!("created the server certificate in {}", dir.display());
     }
-    let pem = std::fs::read_to_string(&key_path)
-        .with_context(|| format!("reading {}", key_path.display()))?;
-    let key = rcgen::KeyPair::from_pem(&pem)?;
-    let pin: [u8; 32] = Sha256::digest(key.public_key_der()).into();
+    let pin = pin(dir)?;
     let resolver = Arc::new(StaticResolver(load_key(&cert_path, &key_path)?));
     let mut config = ServerConfig::builder()
         .with_no_client_auth()
         .with_cert_resolver(resolver);
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     Ok((Arc::new(config), pin))
+}
+
+pub fn pin(dir: &Path) -> Result<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+    let path = dir.join("key.pem");
+    let pem =
+        std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    let key = rcgen::KeyPair::from_pem(&pem)?;
+    Ok(Sha256::digest(key.public_key_der()).into())
 }
 
 /// Owner-only on Unix. On Windows the data directory's ACL protects it.

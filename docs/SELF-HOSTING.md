@@ -7,14 +7,16 @@ retail has no separate server program. One device acts as the network's server, 
 1. Open the server window: the gear at the bottom right of the tray popup → **Manage server**.
 2. Click **Open server**. This device becomes the server and the first device of the new network.
    - If this device was in another network, it moves to the new one. The window says so beforehand.
-3. **Create invite** makes a **Multi-device** invite (named, reusable) or a **One-time** one, and shows its code and QR code. Paste the code into the other device's Settings (**Change server** → **+ Add server**), or send an installer: the ⋯ menu of a multi-device invite saves one for Windows, Linux or macOS to your Downloads folder.
+3. **Create invite** makes a **Multi-device** invite (named, reusable) or a **One-time** one, and shows its code and QR code. It asks which groups the devices that join go in: **My devices** for your own, which gives full access, **Guests** or a group you made for anyone else's (see [Groups](#groups-what-each-device-may-do)). Paste the code into the other device's Settings (**Change server** → **+ Add server**), or send an installer: the ⋯ menu of a multi-device invite saves one for Windows, Linux or macOS to your Downloads folder.
    - A one-time invite works once and expires after 24 hours. The code carries the server address, the fingerprint of the server certificate's key and an auth key, so there is no domain or certificate to set up.
 
 The CLI does the same:
 
 ```sh
 retail server start            # start the server (this device joins too)
-retail server invite           # print an invite code (--reusable: many uses, --name: a named invite)
+retail server invite -g mine   # print an invite code for a device of your own (--reusable: many uses, --name: a named invite)
+retail server invite -g guests # the same for someone else's device
+retail server groups           # groups, who is in them and what they allow
 retail server web              # open the web admin page
 retail server status           # addresses, router state, devices, invites
 retail server remove <device>  # remove a device (--revoke-invite: and the invite it joined with)
@@ -28,12 +30,14 @@ Other devices join with `retail up --invite retail1.…`.
 
 **Manage on the web** in the server window (or `retail server web`) opens the admin page in the browser. It turns the server on and off and manages invites and devices. It follows the browser's language (English, Korean, Japanese, Simplified Chinese or Spanish).
 
-- **Where it opens**: only on the server PC, and on devices given **Allow managing from this device** in the ⋯ menu of the device list (while connected to retail, at `http://<the server's VPN address>:41180`). It is never open to the internet.
+- **Where it opens**: only on the server PC, and on devices given **Allow managing from this device** in the ⋯ menu of the device list (while connected to retail, at `http://<the server's VPN address>:41180`). It is never open to the internet. One of the device's groups must let it connect to the server PC.
   - On the server PC you get in with a sign-in link that works once, within 2 minutes (other programs on the same PC cannot get in without one).
   - Allowed devices need no sign-in, since retail (WireGuard) vouches for their address.
   - A server-only VPS (`--no-join`) is not a member of the network, so its page opens only on the VPS itself. Use SSH port forwarding to see it from elsewhere (`ssh -L 41180:127.0.0.1:41180 vps`).
-- **Create invite**: one dialog for both kinds, **Multi-device** (a named, reusable invite) and **One-time** (24 hours, one device). All invites show in one list; a one-time invite's code is shown only when it is created.
-- **Multi-device invites**: keep as many named, reusable invites as you like, such as "Family" and "Work". Expire one at any time; **New code** voids only that invite's old code (and the installers that carry it). Devices that already joined stay. CLI: `retail server invite --name Family [--hours N]`, `retail server code <id>`, `retail server revoke <id>`.
+- **Create invite**: one dialog for both kinds, **Multi-device** (a named, reusable invite) and **One-time** (24 hours, one device). Choose at least one group for the devices that join; none is chosen beforehand. All invites show in one list; a one-time invite's code is shown only when it is created.
+- **Multi-device invites**: keep as many named, reusable invites as you like, such as "Family" and "Work". Expire one at any time; **New code** voids only that invite's old code (and the installers that carry it). Devices that already joined stay. CLI: `retail server invite --name Family --group <group> [--hours N]`, `retail server code <id>`, `retail server revoke <id>`.
+  - A new code keeps the invite's groups. **Change groups…** in its ⋯ menu (`retail server groups invite <id> <group>…`) changes them for devices that join from then on; those that joined already stay in theirs.
+  - **Remove its devices…** in an invite's ⋯ menu expires the invite and removes every device that joined with it, those of its earlier codes included. It lists them first, and a device can be unticked to stay. A device that joins while the list is open is removed too. The server's own device and the one the page is open on always stay. CLI: `retail server remove-invited <id>` lists them, `--yes` removes them, `--keep <device>` leaves one out. An invite that was only expired no longer knows its devices, so use this instead of **Expire** when they should go too.
   - So that installers can be made again later, a named invite's code is kept in the server's data folder (readable by administrators only). One-time invites are kept as hashes only.
 - **Installers**: every multi-device invite has a **Download ▾** menu with Windows, Linux and macOS. Hand the one file to the other person, who only has to run it. It asks for administrator rights once, installs the programs, registers the daemon to start at boot (Windows Task Scheduler, Linux systemd, macOS launchd), joins with the invite and opens the tray app.
   - The server makes the file on the spot by appending the invite to a prebuilt client. Nothing is compiled. The first download after an update takes a little longer: the server compresses the programs and keeps the compressed copies in `clients/.packed/` for the next ones.
@@ -58,11 +62,12 @@ When the server starts, retail **opens ports on the router automatically with PC
 
 ## On a VPS or in Docker
 
-On a server without a screen, everything works from the command line. One command installs retail from the newest release (checked against its `SHA256SUMS`), starts it at boot, starts a server that does not join its own network and prints the first invite:
+On a server without a screen, everything works from the command line. One command installs retail from the newest release (checked against its `SHA256SUMS`), starts it at boot, starts a server that does not join its own network and prints the first invite, for your own first device (full access):
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/r2adkr/retail/main/scripts/install.sh | sh -s -- --server
-retail server invite --name family          # more invites; retail server status, acl, tag, helper-device …
+retail server invite --group mine           # more devices of your own; --group guests for others'
+retail server groups                        # what each group allows; also retail server status, acl, tag, helper-device …
 retail tui                                  # the same in a full-screen terminal view
 sudo retaild uninstall                      # removes the service and programs (the server data stays)
 ```
@@ -75,15 +80,17 @@ Docker: every release publishes a server image for 64-bit Intel and ARM, `ghcr.i
 
 ```sh
 docker run -d --name retail-server --restart unless-stopped   -p 443:443/tcp -p 80:80/tcp -p 3478:3478/udp   -v retail-data:/data --cap-drop ALL --cap-add NET_BIND_SERVICE   ghcr.io/r2adkr/retail
-docker exec retail-server retail server invite
+docker exec retail-server retail server invite --group mine --yes
 ```
+
+This invites a device of your own, with full access. Use `--group guests`, or a group you made, for anyone else's. `--yes` answers the question that `mine` asks in a terminal.
 
 Or with Compose, which also takes settings from an `.env` file (domain, CDN, helper):
 
 ```sh
 cp packaging/docker/example.env packaging/docker/.env
 docker compose -f packaging/docker/compose.yml up -d
-docker compose -f packaging/docker/compose.yml exec retail-server retail server invite
+docker compose -f packaging/docker/compose.yml exec retail-server retail server invite --group mine
 ```
 
 Ports to open: TCP 443 (registration, control, relay), TCP 80 (tunnels from networks that allow only web traffic), UDP 3478 (STUN). `packaging/docker/Dockerfile` builds the same image from source.
@@ -135,7 +142,7 @@ retail helper start --public vps.example.com   # when it cannot tell its own add
 
 # On the home server device
 retail server start --helper retailh1.…
-retail server invite                 # invite codes now carry the helper's address
+retail server invite --group mine    # invite codes now carry the helper's address
 ```
 
 Ports to open on the VPS: TCP 443 and 80, UDP 3478. In Docker, turn it on with `retaild --helper` (`RETAIL_HELPER=1`); `docker compose -f packaging/docker/compose.yml exec retail-server retail helper status` prints the code. retaild does not write it to its log.
@@ -162,21 +169,87 @@ retail set --proxy auto                                    # follow the system s
 
 Proxies that open up TLS are no obstacle either. Such proxies usually refuse self-signed servers, so devices go in through a tunnel over plain HTTP and check the server certificate inside it. This can be slower.
 
-## Names and access control
+## Names
 
 Every device gets a name, `<device name>.retail.internal`, answered by every device's own daemon at 100.100.100.100. The system sends only that domain there (Windows: a name resolution policy rule, macOS: `/etc/resolver/retail.internal`, Linux: systemd-resolved), so other lookups are untouched. Two devices with the same name get `-2`, `-3`, and so on.
 
-Without rules, every device reaches every other. To limit that, tag devices (web admin page, ⋯ → **Edit tags…**, or `retail server tag <device> <tags>`) and add rules in the **Access** card (or `retail server acl allow --from … --to … [--ports …]`). A rule lets its sources start traffic to its destinations, optionally only to some ports (`tcp:443`, `udp:5000-5100`, `icmp`). Replies always return. Devices with no rule between them in either direction are hidden from each other. **Limit access** starts with one rule that allows everything, so nothing breaks until you change it.
+## Groups: what each device may do
+
+Groups say what each device may do. A group allows its members to connect to some devices (all, those of certain groups, or single ones) and, with those devices, to send them files (the receiver still accepts each; between your own devices **Always accept files from my devices** in Settings saves them without asking, chosen on each receiving device and for this network only), to ask them for a terminal over SSH (the receiving device still decides), and to use the internet through them if they are exit nodes. Two groups always exist:
+
+- **My devices** (`mine`) allows everything, always, and cannot be changed. Choose it only for devices you use yourself: whoever joins with such an invite reaches every device.
+- **Guests** (`guests`) reaches no device until you say which, and may not ask those for a terminal unless you allow that, too.
+
+Make others for friends, family or work: **New group** under **Groups** in the main app or on the web admin page, or
+
+```sh
+retail server groups add Games --reach nas --files on     # members reach nas and may send it files
+retail server groups set guests --reach nas,printer       # what guests reach; all, none and group names work too
+retail server groups set Games --ssh on                   # members may ask nas for a terminal
+retail server groups device pc-kim games guests           # the groups pc-kim is in from now on (none: no group)
+retail server groups device pc-kim                        # what it may do, and which group allows it
+```
+
+- A device can be in several groups. Permissions only add up: it may do what any of its groups allows, and no group takes anything away. In no group, a device can only answer others.
+- An invite, or a new phone, needs at least one group. A device that joins again keeps the groups it has.
+- Guests see the names and addresses of the devices that may connect to them, your own among them. They do not see each other, unless a group lets one reach the other.
+- Whoever may connect to a device that routes a network (see [subnet routes](#reaching-a-whole-lan-subnet-routes)) reaches that network, too, except for phones on the WireGuard app.
+- Who may connect is enforced on every version. The limits on files and exit nodes are applied by the device that would get the file or pass the traffic on, and one with a version older than 1.4 does not apply them until it is updated.
+- In a network from before groups, every device and invite starts in **My devices**, so each reaches the others as before, and may also ask them for a terminal. Move the devices of other people to **Guests** before you turn on **Always accept files from my devices**: the switch lists the devices it covers. Moving a device out of a group does not stop it from joining again with a reusable invite that adds devices to that group, so change that invite's groups too, or expire it.
+- Going back to a server version from before groups loses them: every device then reaches every other again, guests included, unless access rules say otherwise.
+
+### Access rules
+
+Access rules narrow what groups allow, by device, tag or port; they never add to it. Without rules, groups alone decide. To add some, tag devices (web admin page, ⋯ → **Edit tags…**, or `retail server tag <device> <tags>`), then **Turn on access rules** on the web admin page (or `retail server acl allow --from … --to … [--ports …]`). A rule lets its sources start traffic to its destinations, optionally only to some ports (`tcp:443`, `udp:5000-5100`, `icmp`), where a group allows the connection too. Sending files needs `tcp:41618`, asking for a terminal `tcp:41619`. Replies always return. Devices that may not connect to each other in either direction are hidden from each other. **Turn on access rules** starts with one rule for everyone, so nothing breaks until you change it; `acl allow` starts with the rule you give, and nothing else gets through.
 
 ```sh
 retail server tag nas server
 retail server acl allow --from '*' --to tag:server --ports tcp:443 icmp
 retail server acl                    # show the rules
 retail server acl remove 1
-retail server acl off                # everyone reaches everyone again
+retail server acl off                # no rules: groups alone decide again
 ```
 
-Rules are enforced by each receiving device; the server only tells each device what to accept from whom.
+Rules are enforced by each receiving device; the server only tells each device what to accept from whom. They do not filter internet traffic through an exit node, which is up to groups, but a device hidden from the exit node cannot use it. With rules like these, add one between them; any port will do: `retail server acl allow --from '*' --to <exit node> --ports icmp`.
+
+## Terminals on other devices (SSH)
+
+A Mac or a Linux computer can let your other devices open a terminal on it. There is no password to send and no key to copy.
+
+**On the computer to reach**, once: turn on **Receive terminals (SSH)** in Settings, or run
+
+```sh
+retail ssh-access on
+```
+
+Terminals open in the account of whoever turned this on, never as root. Nothing of the system's own SSH is read or changed.
+
+**On any other device**, Windows included: choose the computer and click **Open terminal**, or run
+
+```sh
+retail ssh nas                 # a shell
+retail ssh nas -- df -h        # one command
+```
+
+The first time, the computer asks its user: in a notice, and in the main app under **Settings → SSH**. Once allowed, that device gets in without being asked about. On a computer without a screen, `retail ssh-access` shows who is asking and which devices may get in:
+
+```sh
+retail ssh-access allow laptop
+retail ssh-access block laptop    # refuses it, and closes its terminals at once
+retail ssh-access forget laptop   # asks again the next time
+retail ssh-access off             # refuses everyone, and closes all terminals
+```
+
+- Who may ask is up to [groups](#groups-what-each-device-may-do): your own devices may, guests may not. The computer decides after that, and what it blocks stays out whatever the groups say.
+- **Always allow SSH from my devices** (`retail ssh-access always`) skips the question for every device in **My devices**, those you add later too. The network's server says which ones these are, so whoever controls the server could get in as well. Without it, a device you have not allowed cannot get in even then. While a device is blocked, those that have not been here before are asked about all the same.
+- A device that is allowed can do all that your account can. If you lose it, block it here, which closes its terminals at once, and remove it on the server together with its invite: `retail server remove laptop --revoke-invite`. A block alone does not stop whoever has the invite from joining again as a new device.
+- If a name belongs to another device than last time, opening a terminal stops and says so, in the app and in `retail ssh`. That is expected after setting a device up anew.
+- A terminal closes when retail restarts, so automatic updates wait while one is open. If you install retail from inside such a terminal, it restarts about 15 seconds later, once the installation is done, and you can connect again after that. Retail cannot be removed from inside one.
+- When a terminal closes or its connection is lost, what runs in it ends. On a Mac, `nohup` and `tmux` keep a program running, as usual; what `tmux` runs goes on even after you block the device, so end it yourself then. On Linux everything started in the terminal ends with it, `tmux` included, except what was started as root (`sudo`, `su`): that can go on, also after a block. If you stop `retail ssh` itself with Ctrl+Z, the other device gives it up after about a minute.
+- Only the account that terminals open in, and root, can turn this on or allow a device. Another account is chosen as root: `sudo retail ssh-access on --account NAME`. Anyone who may use retail on that computer can turn it off or block a device.
+- On Linux, someone just added to the `retail` group has to sign in to the computer again before using terminals. An account that has expired opens none, where retail can tell: on Fedora and RHEL its service may not read that date.
+- Port forwarding, `scp`, `git` and editors that work over SSH are not supported yet.
+- Linux needs systemd and the package `openssh-server`. If retail was installed before 1.4 and has updated itself since, run `sudo retaild service register` once. Windows can open terminals elsewhere but receives none.
 
 ## Reaching a whole LAN: subnet routes
 
@@ -186,10 +259,10 @@ A device can route its LAN for the others, so printers, NAS boxes and other thin
 retail set --advertise-routes 192.168.1.0/24      # several: 192.168.1.0/24,10.0.0.0/24; none stops
 ```
 
-Nothing changes until the server's administrator approves it, since a route sends other devices' traffic through that device: in the web admin page the device shows the networks it offers, and ⋯ → **Approve routes** turns them on (or `retail server routes <device>`; `--off` stops them). Then every device sends traffic for those networks through it. The router masquerades it, so hosts on the LAN need no route back.
+Nothing changes until the server's administrator approves it, since a route sends other devices' traffic through that device: in the web admin page the device shows the networks it offers, and ⋯ → **Approve routes** turns them on (or `retail server routes <device>`; `--off` stops them). Then the other devices send traffic for those networks through it. The router masquerades it, so hosts on the LAN need no route back.
 
 - A device on the routed LAN itself keeps using its own LAN directly.
-- Access rules: a device reaches routed networks only if it has full access (all ports) to the router device.
+- Groups and access rules: a device reaches routed networks only if it may connect to the router device, on all ports.
 - `0.0.0.0/0` is what an exit node is for.
 - The router device turns on IP forwarding and NAT for the approved networks: iptables on Linux, `New-NetNat` on Windows, pf (anchor `com.apple/retail`) on macOS. Windows Home has no `New-NetNat` (WinNAT comes with Hyper-V), so there retail forwards through its own connections instead and adds a Windows Firewall rule for itself; a third-party firewall may still need to allow `retaild.exe`. A Mac that is also an exit node forwards both through retail itself, without pf.
 
@@ -211,23 +284,23 @@ The phone is then a device like the others: it connects directly or through the 
 
 Phones can also join with the official WireGuard app (free, in the App Store and Google Play).
 
-1. On the hosting device, open the main app → manage the network → **Devices** → **Add phone** and give it a name, or run `retail server phone my-iphone`.
+1. On the hosting device, open the main app → manage the network → **Devices** → **Add phone**, give it a name and choose its groups, or run `retail server phone my-iphone --group mine` (`--group guests` for someone else's).
 2. On the phone, install WireGuard, tap **+** → **Create from QR code**, scan the code and turn the tunnel on.
-3. Reach your devices by their addresses (`100.64.…`), as `retail status` lists them. Names such as `nas.retail.internal` do not work on phones.
+3. Reach your devices by their addresses (`100.64.…`), as `retail status` lists them. Names such as `nas.retail.internal`, sending files, exit nodes and networks behind your devices do not work with this app.
 
 The phone connects through the hosting device, so that must be on and reachable from outside over UDP. If retail cannot open the router's port by itself, it says which UDP port to forward. Behind CGNAT the phone connects only on the same Wi-Fi.
 
-The QR code is shown once and holds the phone's key: use it for one phone and keep it private. **New QR** (or `retail server phone my-iphone --renew`) replaces it, which is also needed after the server's public address changed, unless the server has a domain. A lost phone is removed like any device. Update retail on the other devices too, since older versions cannot talk to phones.
+The QR code is shown once and holds the phone's key: use it for one phone and keep it private. **New QR** (or `retail server phone my-iphone --renew`) replaces it and keeps the phone's groups. It is also needed after the server's public address changed, unless the server has a domain. A lost phone is removed like any device. Update retail on the other devices too, since older versions cannot talk to phones.
 
 ## Lost devices and old devices
 
-- **Remove a device** (⋯ → **Remove device**, or `retail server remove <device>`) cuts it off at once: every other device drops it and it cannot reconnect. If it joined with a multi-device invite that still works, the page offers to expire that invite too (`--revoke-invite`), so whoever has the device cannot join again with it.
+- **Remove a device** (⋯ → **Remove device**, or `retail server remove <device>`) cuts it off at once: every other device drops it and it cannot reconnect. A device that is out of touch with the server at that moment hears of it when it is back; until then it may still talk to the removed one directly, and the device list names it. To remove everyone who came with one invite, see **Remove its devices…** above. If it joined with a multi-device invite that still works, the page offers to expire that invite too (`--revoke-invite`), so whoever has the device cannot join again with it.
 - **Key expiry** (the **Device keys** card, or `retail server expiry --keys 180`): device keys then last that many days from joining. When one expires, the device is cut off from the others until it is renewed (⋯ → **Renew key**, `retail server renew <device>`) or joins again with an invite; its tray says so. Turning expiry on, or changing it, starts the clock for every device on that day; devices whose key already expired stay cut off until renewed. The server's own device and the helper node never expire, and ⋯ → **Key never expires** (`--never`) exempts others, such as a router at home.
 - **Removing inactive devices** (`retail server expiry --inactive 90`): devices not seen for that many days of the server running are removed. Devices that are online, or exempt from expiry, stay.
 
 ## Backups and moving the server
 
-A backup holds everything the server has: devices, invites, access rules, settings, and the certificate and REALITY keys that devices trust. Make one in the web admin page (the **Backup** card, on the server's own device only) or with:
+A backup holds everything the server has: devices, invites, groups, access rules, settings, and the certificate and REALITY keys that devices trust. Make one in the web admin page (the **Backup** card, on the server's own device only) or with:
 
 ```sh
 retail server backup retail-server.retail-backup
@@ -244,14 +317,15 @@ retail server start
 
 In the web admin page: **Restore from a backup…** while the server is off (the tray's server window opens it). The data the device had is kept in `server.bak` next to it.
 
-- Devices keep their addresses, names and rules. If the server's address stayed the same (same router, or a domain name pointed at the new machine), they reconnect on their own.
+- Devices keep their addresses, names, groups and rules. If the server's address stayed the same (same router, or a domain name pointed at the new machine), they reconnect on their own.
 - If the address changed, give each device a new invite from the restored server. Since it has the same key, the device recognises it as the same network: it keeps its address and name instead of joining as a new device.
 - Devices also learn the server's current addresses while connected, so a change of the server's public address alone does not strand them.
 - Do not run the old server again after moving: two servers with the same key confuse the devices.
+- A backup made by version 1.4 or later can only be restored by version 1.4 or later.
 
 ## Updates
 
-The daemon looks for a new official release every 6 hours (`retail update --check` or **Check now** in Settings asks at once). The tray tells you once per release, and **Update now** (or `retail update`) installs it: this system's installer is downloaded and checked against the release's `SHA256SUMS`, and the programs from it are put in place of the running ones, and the daemon restarts through its service manager; the tray app restarts itself. With **Install updates automatically** (`retail set --auto-update`) this happens on its own.
+The daemon looks for a new official release every 6 hours (`retail update --check` or **Check now** in Settings asks at once). The tray tells you once per release, and **Update now** (or `retail update`) installs it: this system's installer is downloaded and checked against the release's `SHA256SUMS`, and the programs from it are put in place of the running ones, and the daemon restarts through its service manager; the tray app restarts itself. With **Install updates automatically** (`retail set --auto-update`) this happens on its own, once the network has been quiet for five minutes, so that it does not cut a remote desktop or a transfer in use (after three days it no longer waits).
 
 - Settings shows how far the update is (downloading, checking, putting the programs in place) and then how long the restart is taking.
 - If retaild does not come back within a minute or so, the tray shows **Start retaild**, which starts it with administrator rights (and repairs its boot registration). On Windows, devices updated from 1.0.0 or 1.0.1 can stay off after the update; press that button, run the installer once more, or restart the computer.
@@ -260,5 +334,6 @@ The daemon looks for a new official release every 6 hours (`retail update --chec
 
 ## Tips
 
+- A game stream or remote desktop that stutters on a Mac over Wi-Fi: turn on **Smoother streaming** in Settings, or `retail set --steady-wifi` (`--steady-wifi false` turns it off again). AirDrop and AirPlay interrupt Wi-Fi about twice a second. With this on they are off while a screen or another steady stream comes in over Wi-Fi, and back about half a minute after it ends. Macs only, off by default.
 - Logs: `RUST_LOG=retaild=debug,retail_control=debug`. The service writes them to `C:\ProgramData\retail\retaild.log` on Windows, `/Library/Application Support/retail/retaild.log` on macOS, and the journal on Linux (`journalctl -u retaild`)
 - Turn off automatic router port opening: `RETAIL_NO_PORTMAP=1` (for a VPS with a public IP, say)

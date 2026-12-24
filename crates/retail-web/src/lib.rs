@@ -1,8 +1,8 @@
 //! Web admin page for a network hosted by retaild. Reachable from two places
 //! only, never the internet:
 //! - this device, at `127.0.0.1`: a one-time login link (from the tray or
-//!   `retail server web`) is exchanged for a session cookie, since any local
-//!   program can reach loopback
+//!   `retail server web`) is exchanged for a session cookie and the page's
+//!   key, since any local program can reach loopback
 //! - devices of the network the host allowed, at the host's mesh address.
 //!   WireGuard authenticates the source address, so they need no login.
 //!
@@ -24,6 +24,7 @@ use axum::http::{HeaderMap, Method, StatusCode, header};
 use axum::middleware::{self, Next};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
+use axum::serve::ListenerExt;
 use axum::{Json, Router};
 use retail_proto::api::{ApiError, InviteRequest, InviteResponse, MeshCidrRequest, ServerStatus};
 use retail_proto::route::Ipv4Net;
@@ -42,6 +43,9 @@ pub trait Backend: Send + Sync + 'static {
     fn invite(&self, req: InviteRequest) -> BoxFut<'_, Result<InviteResponse, String>>;
     fn named_code(&self, id: i64) -> BoxFut<'_, Result<String, String>>;
     fn revoke(&self, id: i64) -> BoxFut<'_, Result<(), String>>;
+    /// Revokes an invite and removes the devices that joined with it, but for
+    /// `keep` and the hosting device
+    fn remove_invited(&self, id: i64, keep: Vec<i64>) -> BoxFut<'_, Result<(), String>>;
     /// With `revoke_invite`, the invite it joined with stops working too
     fn delete_node(&self, id: i64, revoke_invite: bool) -> BoxFut<'_, Result<(), String>>;
     /// The networks a device may route
@@ -69,7 +73,14 @@ pub trait Backend: Send + Sync + 'static {
     fn upload_dir(&self, variant: &str) -> Option<PathBuf>;
     /// Fetches a client's missing files from the official release
     fn fetch_client(&self, variant: &str) -> BoxFut<'_, Result<(), String>>;
-    /// Access between devices; `None` lets every device reach every other
+    /// Changes a group, or makes one when its id is 0
+    fn set_group(&self, group: retail_proto::group::Group) -> BoxFut<'_, Result<(), String>>;
+    fn delete_group(&self, id: i64) -> BoxFut<'_, Result<(), String>>;
+    /// The groups a device is in
+    fn set_node_groups(&self, id: i64, groups: Vec<i64>) -> BoxFut<'_, Result<(), String>>;
+    /// The groups an invite adds devices to
+    fn set_invite_groups(&self, id: i64, groups: Vec<i64>) -> BoxFut<'_, Result<(), String>>;
+    /// Rules that narrow what groups allow; `None`: groups alone decide
     fn set_acl(&self, acl: Option<retail_proto::acl::AclPolicy>) -> BoxFut<'_, Result<(), String>>;
     fn set_tags(&self, id: i64, tags: Vec<String>) -> BoxFut<'_, Result<(), String>>;
     /// A member device as the helper node (`None`: none)
@@ -89,7 +100,11 @@ const CHANGE_HEADER: &str = "x-retail-web";
 #[derive(Clone)]
 pub struct WebAdmin {
     backend: Arc<dyn Backend>,
-    sessions: Arc<Mutex<HashMap<String, Instant>>>,
+    /// By their cookie. A browser sends that to every port of this address, so
+    /// each has a key too, which the page keeps where only it can read it.
+    sessions: Arc<Mutex<HashMap<String, (Instant, String)>>>,
+    /// Good for one download each: a link cannot carry the key
+    tickets: Arc<Mutex<HashMap<String, Instant>>>,
     logins: Arc<Mutex<HashMap<String, Instant>>>,
     port: u16,
 }
@@ -111,6 +126,7 @@ impl WebAdmin {
         WebAdmin {
             backend,
             sessions: Arc::default(),
+            tickets: Arc::default(),
             logins: Arc::default(),
             port,
         }
@@ -162,9 +178,14 @@ impl WebAdmin {
             .route("/api/invites", post(create_invite))
             .route("/api/invites/{id}/code", post(named_code))
             .route("/api/invites/{id}/revoke", post(revoke))
+            .route("/api/invites/{id}/groups", post(set_invite_groups))
+            .route("/api/invites/{id}/remove", post(remove_invited))
             .route("/api/nodes/{id}/delete", post(delete_node))
             .route("/api/nodes/{id}/admin", post(set_admin))
             .route("/api/nodes/{id}/tags", post(set_tags))
+            .route("/api/nodes/{id}/groups", post(set_node_groups))
+            .route("/api/groups", post(set_group))
+            .route("/api/groups/{id}/delete", post(delete_group))
             .route("/api/nodes/{id}/routes", post(set_routes))
             .route("/api/nodes/{id}/renew", post(renew))
             .route("/api/expiry", post(set_expiry))
@@ -177,6 +198,7 @@ impl WebAdmin {
             .route("/api/helper-device", post(set_helper_device))
             .route("/api/tunnel", post(set_tunnel))
             .route("/api/qr", post(qr))
+            .route("/api/ticket", post(ticket))
             .route("/api/clients/{variant}/fetch", post(fetch_client))
             .route(
                 "/api/clients/{variant}/{name}",
@@ -185,12 +207,49 @@ impl WebAdmin {
             .route("/download/{invite}/{variant}", get(download))
             .layer(middleware::from_fn_with_state(ctx.clone(), guard))
             .layer(middleware::from_fn(no_framing))
-            .with_state(ctx);
-        axum::serve(
-            listener,
-            app.into_make_service_with_connect_info::<SocketAddr>(),
-        )
-        .await
+            .with_state(ctx.clone());
+        let app = app.into_make_service_with_connect_info::<SocketAddr>();
+        match which {
+            Listener::Local => axum::serve(listener, app).await,
+            Listener::Mesh(own) => {
+                let allowed = Allowed { listener, ctx, own };
+                axum::serve(allowed.tap_io(|_| {}), app).await
+            }
+        }
+    }
+}
+
+/// Connections from devices that may manage the network. The others' end at
+/// once: whether a request is allowed shows only when all of it is here, and
+/// until then a device that never sends one would hold its connection, as many
+/// as it likes.
+struct Allowed {
+    listener: tokio::net::TcpListener,
+    ctx: Ctx,
+    own: Ipv4Addr,
+}
+
+impl axum::serve::Listener for Allowed {
+    type Io = tokio::net::TcpStream;
+    type Addr = SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        loop {
+            let (io, peer) = axum::serve::Listener::accept(&mut self.listener).await;
+            if mesh_allowed(&self.ctx, peer.ip(), self.own).await {
+                // One that went away without a word keeps nothing here
+                let idle = Duration::from_secs(60);
+                let ka = socket2::TcpKeepalive::new()
+                    .with_time(idle)
+                    .with_interval(idle / 4);
+                let _ = socket2::SockRef::from(&io).set_tcp_keepalive(&ka);
+                return (io, peer);
+            }
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.listener.local_addr()
     }
 }
 
@@ -290,16 +349,7 @@ async fn guard(
         }
     }
     let allowed = match ctx.listener {
-        Listener::Local => {
-            req.uri().path() == "/login" || {
-                let sessions = &ctx.web.sessions;
-                cookie(req.headers(), SESSION_COOKIE).is_some_and(|s| {
-                    let mut map = sessions.lock().unwrap();
-                    map.retain(|_, t| t.elapsed() < SESSION_TTL);
-                    map.contains_key(&s)
-                })
-            }
-        }
+        Listener::Local => req.uri().path() == "/login" || ctx.web.signed_in(&req),
         Listener::Mesh(own) => mesh_allowed(&ctx, peer.ip(), own).await,
     };
     if !allowed {
@@ -310,6 +360,31 @@ async fn guard(
         return deny(StatusCode::UNAUTHORIZED, "not allowed");
     }
     next.run(req).await
+}
+
+impl WebAdmin {
+    /// Whether a request has a session's cookie and, for all but the page
+    /// itself, which says nothing, its key
+    fn signed_in(&self, req: &Request) -> bool {
+        let Some(id) = cookie(req.headers(), SESSION_COOKIE) else {
+            return false;
+        };
+        let mut sessions = self.sessions.lock().unwrap();
+        sessions.retain(|_, (t, _)| t.elapsed() < SESSION_TTL);
+        let Some((_, key)) = sessions.get(&id) else {
+            return false;
+        };
+        match req.uri().path() {
+            "/" => true,
+            p if p.starts_with("/download/") => {
+                let ticket = req.uri().query().and_then(|q| q.strip_prefix("t="));
+                ticket
+                    .and_then(|t| self.tickets.lock().unwrap().remove(t))
+                    .is_some_and(|t| t.elapsed() < LOGIN_TTL)
+            }
+            _ => (req.headers().get(CHANGE_HEADER)).is_some_and(|k| k == key.as_str()),
+        }
+    }
 }
 
 /// WireGuard only lets a peer send from its own mesh address, which maps to
@@ -358,12 +433,12 @@ async fn login(State(ctx): State<Ctx>, uri: axum::http::Uri, body: String) -> Re
     if !valid || ctx.listener != Listener::Local {
         return (StatusCode::UNAUTHORIZED, Html(SIGN_IN_PAGE)).into_response();
     }
-    let session = random_token();
+    let (session, key) = (random_token(), random_token());
     ctx.web
         .sessions
         .lock()
         .unwrap()
-        .insert(session.clone(), Instant::now());
+        .insert(session.clone(), (Instant::now(), key.clone()));
     let cookie = format!(
         "{SESSION_COOKIE}={session}; HttpOnly; SameSite=Strict; Path=/; Max-Age={}",
         SESSION_TTL.as_secs()
@@ -371,7 +446,10 @@ async fn login(State(ctx): State<Ctx>, uri: axum::http::Uri, body: String) -> Re
     // Moving on from this page rather than redirecting: a navigation the page
     // itself starts is same-site, so the strict cookie goes along even when
     // the sign-in came from a local file
-    let next = "<!DOCTYPE html><meta charset=\"utf-8\"><meta http-equiv=\"refresh\" content=\"0;url=/\"><title>retail</title>";
+    let next = format!(
+        "<!DOCTYPE html><meta charset=\"utf-8\"><title>retail</title>\
+         <script>localStorage.setItem(\"key\",\"{key}\");location.replace(\"/\")</script>"
+    );
     (
         [
             (header::SET_COOKIE, cookie),
@@ -382,6 +460,15 @@ async fn login(State(ctx): State<Ctx>, uri: axum::http::Uri, body: String) -> Re
         .into_response()
 }
 
+/// For one download within two minutes
+async fn ticket(State(ctx): State<Ctx>) -> Response {
+    let ticket = random_token();
+    let mut tickets = ctx.web.tickets.lock().unwrap();
+    tickets.retain(|_, t| t.elapsed() < LOGIN_TTL);
+    tickets.insert(ticket.clone(), Instant::now());
+    Json(serde_json::json!({ "ticket": ticket })).into_response()
+}
+
 async fn page() -> Response {
     ([(header::CACHE_CONTROL, "no-store")], Html(PAGE)).into_response()
 }
@@ -390,12 +477,13 @@ async fn page() -> Response {
 struct StatusView {
     server: ServerStatus,
     admins: Vec<i64>,
-    own_ip: Option<Ipv4Addr>,
     clients: Vec<ClientView>,
     /// Where allowed devices open this page
     mesh_url: Option<String>,
     /// Opened on the server's own device, where backups are made
     local: bool,
+    /// The device this page is open on, if not the server's own
+    from_ip: Option<IpAddr>,
 }
 
 #[derive(Serialize)]
@@ -406,13 +494,11 @@ struct ClientView {
     fetchable: bool,
 }
 
-async fn status(State(ctx): State<Ctx>) -> Response {
+async fn status(State(ctx): State<Ctx>, ConnectInfo(peer): ConnectInfo<SocketAddr>) -> Response {
     let b = &ctx.web.backend;
-    let own_ip = b.own_ip().await;
     let view = StatusView {
         server: b.status().await,
         admins: b.admins(),
-        own_ip,
         clients: b
             .clients()
             .into_iter()
@@ -423,8 +509,9 @@ async fn status(State(ctx): State<Ctx>) -> Response {
                 fetchable: c.fetchable,
             })
             .collect(),
-        mesh_url: own_ip.map(|ip| format!("http://{ip}:{}", ctx.web.port)),
+        mesh_url: (b.own_ip().await).map(|ip| format!("http://{ip}:{}", ctx.web.port)),
         local: ctx.listener == Listener::Local,
+        from_ip: (ctx.listener != Listener::Local).then(|| peer.ip()),
     };
     Json(view).into_response()
 }
@@ -468,6 +555,23 @@ async fn named_code(State(ctx): State<Ctx>, Path(id): Path<i64>) -> Response {
 
 async fn revoke(State(ctx): State<Ctx>, Path(id): Path<i64>) -> Response {
     done(ctx.web.backend.revoke(id).await)
+}
+
+async fn remove_invited(
+    State(ctx): State<Ctx>,
+    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    Path(id): Path<i64>,
+    Json(req): Json<retail_proto::api::RemoveInvitedRequest>,
+) -> Response {
+    let b = &ctx.web.backend;
+    let mut keep = req.keep;
+    // Whoever manages from another device does not cut themselves off
+    if let Listener::Mesh(_) = ctx.listener {
+        let nodes = b.status().await.nodes;
+        let from = nodes.iter().filter(|n| IpAddr::V4(n.ip) == peer.ip());
+        keep.extend(from.map(|n| n.id));
+    }
+    done(b.remove_invited(id, keep).await)
 }
 
 async fn delete_node(
@@ -559,6 +663,33 @@ async fn set_tags(
     done(ctx.web.backend.set_tags(id, req.tags).await)
 }
 
+async fn set_group(
+    State(ctx): State<Ctx>,
+    Json(req): Json<retail_proto::group::Group>,
+) -> Response {
+    done(ctx.web.backend.set_group(req).await)
+}
+
+async fn delete_group(State(ctx): State<Ctx>, Path(id): Path<i64>) -> Response {
+    done(ctx.web.backend.delete_group(id).await)
+}
+
+async fn set_node_groups(
+    State(ctx): State<Ctx>,
+    Path(id): Path<i64>,
+    Json(req): Json<retail_proto::api::GroupsRequest>,
+) -> Response {
+    done(ctx.web.backend.set_node_groups(id, req.groups).await)
+}
+
+async fn set_invite_groups(
+    State(ctx): State<Ctx>,
+    Path(id): Path<i64>,
+    Json(req): Json<retail_proto::api::GroupsRequest>,
+) -> Response {
+    done(ctx.web.backend.set_invite_groups(id, req.groups).await)
+}
+
 async fn set_acl(
     State(ctx): State<Ctx>,
     Json(req): Json<retail_proto::api::AclRequest>,
@@ -571,16 +702,7 @@ async fn set_helper_device(
     Json(req): Json<retail_proto::api::HelperDeviceRequest>,
 ) -> Response {
     // The device hosting the server cannot be its own helper
-    if let (Some(id), Some(own)) = (req.id, ctx.web.backend.own_ip().await)
-        && ctx
-            .web
-            .backend
-            .status()
-            .await
-            .nodes
-            .iter()
-            .any(|n| n.id == id && n.ip == own)
-    {
+    if req.id.is_some() && req.id == ctx.web.backend.status().await.own {
         return deny(
             StatusCode::BAD_REQUEST,
             "the device hosting the server cannot be its helper node",

@@ -25,7 +25,8 @@ use crate::tls::PeerAddr;
 
 /// Buffered per direction inside each tunnel
 const PIPE: usize = 64 * 1024;
-const MAX_MESSAGE: usize = 256 * 1024;
+/// All that a device sends at once, in every version so far
+pub(crate) const MAX_MESSAGE: usize = 64 * 1024;
 /// Under the 30 s or so after which proxies tend to cut idle requests
 pub const POLL_HOLD: Duration = Duration::from_secs(15);
 /// How long an answer to a poll waits for more data after the first bytes
@@ -38,6 +39,7 @@ const MAX_POLL_SESSIONS_PER_IP: usize = 16;
 
 pub struct PollSession {
     ip: std::net::IpAddr,
+    opened: Instant,
     reader: tokio::sync::Mutex<ReadHalf<DuplexStream>>,
     writer: tokio::sync::Mutex<WriteHalf<DuplexStream>>,
     idle_at: Mutex<Instant>,
@@ -73,7 +75,7 @@ fn real_peer(peer: PeerAddr, headers: &HeaderMap) -> PeerAddr {
     }
 }
 
-use crate::net::same_network;
+use crate::net::{same_network, same_site};
 
 /// WebSocket tunnels open at once, in all and per client address: each
 /// holds buffers and a connection on the listener
@@ -229,6 +231,32 @@ pub(crate) fn drop_idle_polls(polls: &mut Polls) {
     polls.retain(|_, s| *s.idle_at.lock().unwrap() > Instant::now());
 }
 
+/// Whether a session from `ip` finds a place. In a full table it takes that
+/// of the oldest one of whoever holds the most, if it would still hold fewer:
+/// so a few cannot keep the others out, nor can many end what already runs.
+fn make_room(polls: &mut Polls, ip: std::net::IpAddr) -> bool {
+    if polls.len() < MAX_POLL_SESSIONS {
+        return true;
+    }
+    let mut held = std::collections::HashMap::new();
+    for s in polls.values() {
+        *held.entry(same_site(s.ip)).or_insert(0) += 1;
+    }
+    let mine = held.get(&same_site(ip)).copied().unwrap_or(0);
+    let oldest = polls
+        .iter()
+        .map(|(id, s)| (held[&same_site(s.ip)], std::cmp::Reverse(s.opened), id))
+        .max();
+    match oldest {
+        Some((most, _, id)) if most > mine + 1 => {
+            let id = id.clone();
+            polls.remove(&id);
+            true
+        }
+        _ => false,
+    }
+}
+
 pub async fn poll_open(
     State(state): State<AppState>,
     ConnectInfo(peer): ConnectInfo<PeerAddr>,
@@ -239,12 +267,8 @@ pub async fn poll_open(
     let mine = same_network(from);
     let full = |polls: &mut Polls| {
         drop_idle_polls(polls);
-        polls.len() >= MAX_POLL_SESSIONS
-            || polls
-                .values()
-                .filter(|s| same_network(s.ip) == mine)
-                .count()
-                >= MAX_POLL_SESSIONS_PER_IP
+        let mine = polls.values().filter(|s| same_network(s.ip) == mine);
+        mine.count() >= MAX_POLL_SESSIONS_PER_IP
     };
     if full(&mut state.polls().lock().unwrap()) {
         return no_store(StatusCode::SERVICE_UNAVAILABLE, "busy");
@@ -258,13 +282,14 @@ pub async fn poll_open(
     let id: String = id.iter().map(|b| format!("{b:02x}")).collect();
     let session = PollSession {
         ip: from,
+        opened: Instant::now(),
         reader: tokio::sync::Mutex::new(reader),
         writer: tokio::sync::Mutex::new(writer),
         idle_at: Mutex::new(Instant::now() + POLL_IDLE),
     };
     // Checked again: other opens may have filled it while this one waited
     let mut polls = state.polls().lock().unwrap();
-    if full(&mut polls) {
+    if full(&mut polls) || !make_room(&mut polls, from) {
         return no_store(StatusCode::SERVICE_UNAVAILABLE, "busy");
     }
     polls.insert(id.clone(), Arc::new(session));
@@ -316,9 +341,6 @@ pub async fn poll_up(
     let Some(s) = session(&state, &id) else {
         return no_store(StatusCode::NOT_FOUND, "");
     };
-    if body.len() > MAX_MESSAGE {
-        return no_store(StatusCode::PAYLOAD_TOO_LARGE, "");
-    }
     let mut writer = s.writer.lock().await;
     match writer.write_all(&body).await {
         Ok(()) => no_store(StatusCode::OK, ""),
@@ -333,19 +355,63 @@ pub async fn poll_up(
 mod tests {
     use super::*;
 
+    fn poll_session(ip: std::net::IpAddr, left: Duration) -> (Arc<PollSession>, DuplexStream) {
+        let (ours, theirs) = tokio::io::duplex(PIPE);
+        let (reader, writer) = tokio::io::split(ours);
+        let s = PollSession {
+            ip,
+            opened: Instant::now(),
+            reader: tokio::sync::Mutex::new(reader),
+            writer: tokio::sync::Mutex::new(writer),
+            idle_at: Mutex::new(Instant::now() + left),
+        };
+        (Arc::new(s), theirs)
+    }
+
+    /// Fills the table from `ip(n)`, and says how many found a place then
+    fn fill(polls: &mut Polls, name: &str, ip: impl Fn(u16) -> std::net::IpAddr) -> usize {
+        (0..MAX_POLL_SESSIONS as u16)
+            .filter(|n| {
+                let room = make_room(polls, ip(*n));
+                if room {
+                    polls.insert(format!("{name} {n}"), poll_session(ip(*n), POLL_IDLE).0);
+                }
+                assert!(polls.len() <= MAX_POLL_SESSIONS);
+                room
+            })
+            .count()
+    }
+
+    #[test]
+    fn a_few_who_fill_the_table_of_polls_make_room() {
+        // 16 sessions from each of 16 networks, all of one place
+        let few = |n: u16| [0x2001, 0xdb8, 1, n % 16, 0, 0, 0, 1].into();
+        let mut polls = Polls::new();
+        assert_eq!(fill(&mut polls, "few", few), MAX_POLL_SESSIONS);
+        let honest = [198, 51, 100, 1].into();
+        assert!(make_room(&mut polls, honest));
+        polls.insert("honest".into(), poll_session(honest, POLL_IDLE).0);
+        assert!(!polls.contains_key("few 0"), "the oldest made room");
+        // They cannot take it back, also from other networks of that place
+        assert_eq!(fill(&mut polls, "again", few), 0);
+        let others = |n: u16| [0x2001, 0xdb8, 1, 1000 + n, 0, 0, 0, 1].into();
+        assert_eq!(fill(&mut polls, "others", others), 0);
+        assert!(polls.contains_key("honest"));
+    }
+
+    #[test]
+    fn many_new_polls_do_not_end_those_that_run() {
+        let one_each = |n: u16| [198, 51, (n >> 8) as u8, n as u8].into();
+        let mut polls = Polls::new();
+        assert_eq!(fill(&mut polls, "first", one_each), MAX_POLL_SESSIONS);
+        let new = |n: u16| [203, 0, (n >> 8) as u8, n as u8].into();
+        assert_eq!(fill(&mut polls, "new", new), 0);
+        assert!((0..MAX_POLL_SESSIONS).all(|n| polls.contains_key(&format!("first {n}"))));
+    }
+
     #[test]
     fn a_poll_session_nobody_asks_for_is_closed() {
-        let session = |left: Duration| {
-            let (ours, theirs) = tokio::io::duplex(PIPE);
-            let (reader, writer) = tokio::io::split(ours);
-            let s = PollSession {
-                ip: std::net::Ipv4Addr::LOCALHOST.into(),
-                reader: tokio::sync::Mutex::new(reader),
-                writer: tokio::sync::Mutex::new(writer),
-                idle_at: Mutex::new(Instant::now() + left),
-            };
-            (Arc::new(s), theirs)
-        };
+        let session = |left| poll_session(std::net::Ipv4Addr::LOCALHOST.into(), left);
         let (old, _a) = session(Duration::ZERO);
         let (live, _b) = session(POLL_IDLE);
         let gone = Arc::downgrade(&old);

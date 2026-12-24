@@ -99,9 +99,103 @@ pub fn unlink(dir: &Path, links: &Path) {
     }
 }
 
+/// What one is told who installs retail in such a terminal
+pub const SOON: &str = "This terminal goes through retail, which starts anew in about 15 seconds, \
+                        once the installation is done. The terminal closes then; open it again \
+                        after that.";
+/// And who removes it
+pub const NOT_HERE: &str = "this terminal goes through retail and would close halfway; remove \
+                            retail at the computer itself";
+
+/// Whether this runs in a terminal that another device opened through retail.
+/// It ends with retaild, and what runs in it with it: an installation, say,
+/// halfway through.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn through_retail() -> bool {
+    // SAFETY: plain system calls. The session's first process too, for one
+    // whose parent is gone.
+    let (me, first) = unsafe { (libc::getpid(), libc::getsid(0)) };
+    in_terminal(me) || in_terminal(first)
+}
+
+/// Whether the process or one it was started by, directly or not, is one that
+/// retaild opened for another device
+#[cfg(target_os = "linux")]
+fn in_terminal(mut pid: libc::pid_t) -> bool {
+    for _ in 0..64 {
+        let read = |file: &str| std::fs::read_to_string(format!("/proc/{pid}/{file}"));
+        // Each has a unit of its own. What `sudo` or `su` starts there can be
+        // moved into a session's instead, but not those two's own parent.
+        if read("cgroup").is_ok_and(|c| c.contains("/retail-ssh-")) {
+            return true;
+        }
+        match read("stat").ok().as_deref().and_then(parent) {
+            Some(p) if p > 1 => pid = p,
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// The parent in the text of `/proc/<pid>/stat`
+#[cfg(any(target_os = "linux", all(test, unix)))]
+fn parent(stat: &str) -> Option<libc::pid_t> {
+    // The name, in brackets, may hold anything, brackets too
+    let rest = stat.rsplit_once(") ")?.1;
+    rest.split(' ').nth(1)?.parse().ok()
+}
+
+#[cfg(target_os = "macos")]
+fn in_terminal(mut pid: libc::pid_t) -> bool {
+    /// The name of a process and its parent, which everyone may know also of
+    /// root's (unlike more than that)
+    fn look(pid: libc::pid_t) -> Option<(String, libc::pid_t)> {
+        // SAFETY: all-zero is a valid value of this plain struct
+        let mut info: libc::proc_bsdshortinfo = unsafe { std::mem::zeroed() };
+        let size = size_of::<libc::proc_bsdshortinfo>() as libc::c_int;
+        let what = libc::PROC_PIDT_SHORTBSDINFO;
+        // SAFETY: the buffer is as large as said
+        let n = unsafe { libc::proc_pidinfo(pid, what, 0, (&raw mut info).cast(), size) };
+        let name = info.pbsi_comm.iter().take_while(|c| **c != 0);
+        let name: Vec<u8> = name.map(|c| *c as u8).collect();
+        let name = String::from_utf8_lossy(&name).into_owned();
+        (n == size).then_some((name, info.pbsi_ppid as libc::pid_t))
+    }
+    let mut ssh = false;
+    for _ in 0..64 {
+        let Some((name, parent)) = look(pid) else {
+            break;
+        };
+        ssh |= name.starts_with("sshd");
+        if ssh && name.starts_with("retaild") {
+            return true;
+        }
+        pid = parent;
+    }
+    false
+}
+
+/// There a terminal cannot be opened by another device
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn through_retail() -> bool {
+    false
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn whose_child_a_process_is() {
+        assert_eq!(parent("12 (a) b) c) S 7 12 12 0 -1"), Some(7));
+        assert_eq!(parent("12 (cut off"), None);
+        // SAFETY: a plain system call
+        let me = unsafe { libc::getpid() };
+        // Whatever it says of this one, which may be in such a terminal, it
+        // must end
+        let _ = in_terminal(me);
+        assert!(!in_terminal(1) && !in_terminal(-1));
+    }
 
     #[test]
     fn links_replace_old_files() {

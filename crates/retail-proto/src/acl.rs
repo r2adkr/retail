@@ -1,6 +1,7 @@
-//! Access between devices. Without a policy every device reaches every other.
-//! With one, a device reaches another only where a rule allows it; replies to
-//! traffic a device started itself always come back.
+//! Access rules between devices. Groups (`group.rs`) decide who reaches whom;
+//! a policy, where there is one, narrows that: a device then reaches another
+//! only where a rule allows it too. Replies to traffic a device started itself
+//! always come back.
 //!
 //! A rule names sources and destinations with selectors: `*` (every device),
 //! `tag:NAME` (devices with that tag) or `id:N` (one device), and optionally

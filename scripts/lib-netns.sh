@@ -127,7 +127,8 @@ server_start() {
     srv server start --no-join --port "$port" "$@" >/dev/null
 }
 
-server_invite() { srv server invite --reusable 2>/dev/null; }
+# For the owner's own devices, which all reach each other
+server_invite() { srv server invite --reusable --group mine --yes 2>/dev/null; }
 
 server_kill() {
     [ -n "$SERVER_PID" ] && kill "$SERVER_PID" 2>/dev/null

@@ -29,7 +29,7 @@ pub const TLS_BUFFER: usize = 16 * 1024;
 /// - BBR where the system has it (Linux): CUBIC fills the slowest link's
 ///   queue, which on a 10 Mbit/s link added over 100 ms to every packet
 /// - at most 32 KiB unsent in the kernel, which otherwise grows to half a
-///   second and more on Linux (on Windows, `paced`)
+///   second and more on Linux (on macOS and Windows, `paced` sees to it)
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
 pub fn tune(socket: &impl std::os::fd::AsRawFd) {
     #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -65,10 +65,101 @@ pub fn tune<T>(_socket: &T) {}
 /// A relay connection's socket. On Windows, which has no limit on unsent
 /// data, the send buffer follows the ideal send backlog (what keeps the path
 /// busy) plus 32 KiB instead of growing by itself to seconds of a download.
-/// Elsewhere `tune` did it already and this is the socket itself.
-#[cfg(not(windows))]
+/// macOS says that a socket takes no more once `tune`'s limit is reached, but
+/// takes it all the same, so it is asked before each write. Elsewhere `tune`
+/// did it already and this is the socket itself.
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn paced<T>(socket: T) -> T {
     socket
+}
+
+#[cfg(target_os = "macos")]
+pub fn paced(socket: tokio::net::TcpStream) -> Paced {
+    Paced { inner: socket }
+}
+
+#[cfg(target_os = "macos")]
+pub struct Paced {
+    inner: tokio::net::TcpStream,
+}
+
+#[cfg(target_os = "macos")]
+impl Paced {
+    /// Waits for the kernel to have less than the limit unsent
+    fn poll_room(&self, cx: &mut std::task::Context<'_>) -> std::task::Poll<std::io::Result<()>> {
+        use std::os::fd::AsRawFd;
+        let room = || {
+            let mut fd = libc::pollfd {
+                fd: self.inner.as_raw_fd(),
+                events: libc::POLLOUT,
+                revents: 0,
+            };
+            // SAFETY: one valid entry; it does not wait
+            match unsafe { libc::poll(&mut fd, 1, 0) } {
+                0 => Err(std::io::ErrorKind::WouldBlock.into()),
+                // Also after an error, which the write then tells
+                _ => Ok(()),
+            }
+        };
+        loop {
+            std::task::ready!(self.inner.poll_write_ready(cx))?;
+            // This makes the runtime forget that the socket was ready
+            match self.inner.try_io(tokio::io::Interest::WRITABLE, room) {
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                _ => return std::task::Poll::Ready(Ok(())),
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl tokio::io::AsyncRead for Paced {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl tokio::io::AsyncWrite for Paced {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::task::ready!(self.poll_room(cx))?;
+        std::pin::Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_write_vectored(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::task::ready!(self.poll_room(cx))?;
+        std::pin::Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
 }
 
 #[cfg(windows)]
@@ -208,6 +299,61 @@ mod paced_tests {
         }
         reader.await.unwrap();
         assert!(p.sndbuf() >= super::Paced::<()>::UNSENT as i32);
+    }
+}
+
+#[cfg(all(test, target_os = "macos"))]
+mod paced_tests {
+    /// While the other end reads nothing, little is taken; afterwards it goes
+    /// on and all of it arrives
+    #[tokio::test]
+    async fn little_waits_in_the_kernel() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        const ALL: usize = 8 << 20;
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        let (client, accepted) = tokio::join!(tokio::net::TcpStream::connect(addr), l.accept());
+        let (client, (mut server, _)) = (client.unwrap(), accepted.unwrap());
+        super::tune(&client);
+        let mut p = super::paced(client);
+        let (some, wait) = ([7; 1 << 14], std::time::Duration::from_millis(300));
+        let mut sent = 0;
+        while let Ok(n) = tokio::time::timeout(wait, p.write(&some)).await {
+            sent += n.unwrap();
+        }
+        // What the limit allows, and the last write
+        let left = unsent(&p.inner);
+        assert!(left > 0 && left <= (32 + 16) << 10, "{left} of {sent}");
+        let reader = tokio::spawn(async move {
+            let (mut buf, mut n) = (vec![0; 1 << 16], 0);
+            while n < ALL {
+                n += server.read(&mut buf).await.unwrap();
+            }
+        });
+        while sent < ALL {
+            sent += p.write(&some).await.unwrap();
+        }
+        tokio::time::timeout(wait * 10, reader)
+            .await
+            .unwrap()
+            .unwrap();
+    }
+
+    /// The other end's window is full, so nothing is on its way
+    fn unsent(socket: &impl std::os::fd::AsRawFd) -> libc::c_int {
+        let (mut n, mut len) = (0, size_of::<libc::c_int>() as libc::socklen_t);
+        // SAFETY: a valid descriptor and an option of the stated size
+        let got = unsafe {
+            libc::getsockopt(
+                socket.as_raw_fd(),
+                libc::SOL_SOCKET,
+                libc::SO_NWRITE,
+                (&raw mut n).cast(),
+                &mut len,
+            )
+        };
+        assert_eq!(got, 0);
+        n
     }
 }
 const HEADER: usize = 32;

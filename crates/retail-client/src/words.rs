@@ -1,7 +1,8 @@
 //! What a status says, in words and in the user's language.
 
 use retail_proto::api::{
-    BackendState, FailReason, PathReason, PeerStatus, StatusResponse, UpdateStage, UpdateStatus,
+    BackendState, FailReason, PathReason, PeerStatus, SshKnown, SshStatus, SshUnavailable,
+    StatusResponse, UpdateStage, UpdateStatus,
 };
 
 use crate::i18n::{tr, trf};
@@ -130,6 +131,42 @@ pub fn fail_reason(r: FailReason) -> Option<(&'static str, &'static str)> {
     Some((tr(what), tr(hint)))
 }
 
+/// Under the switch that saves their files without asking: the devices it is
+/// about, so that one in the wrong group is noticed
+pub fn own_devices(s: &StatusResponse) -> String {
+    let own = s.peers.iter().filter(|p| p.own && !p.wireguard);
+    let names: Vec<&str> = own.map(|p| p.hostname.as_str()).collect();
+    if names.is_empty() {
+        return tr("Saved in Downloads without asking.").into();
+    }
+    names.join(", ")
+}
+
+/// Under the switch for terminals on this device
+pub fn ssh(s: &SshStatus) -> String {
+    match (s.unavailable, s.on, &s.account) {
+        (Some(SshUnavailable::NoSshd), ..) => {
+            tr("Install the package openssh-server first.").into()
+        }
+        (Some(_), ..) => tr("This needs systemd.").into(),
+        (None, true, Some(account)) => trf(
+            // With one blocked, new ones are asked about all the same
+            if s.always_own && !blocks(s) {
+                "They open as {account}. My devices are not asked about."
+            } else {
+                "They open as {account}. New devices are asked about."
+            },
+            &[("account", account)],
+        ),
+        _ => tr("Other devices can then ask for one here.").into(),
+    }
+}
+
+/// Whether a device is blocked from opening terminals here
+pub fn blocks(s: &SshStatus) -> bool {
+    (s.devices.iter()).any(|d| d.state == SshKnown::Blocked)
+}
+
 /// The exit node in use (hostname) and whether it is unreachable
 pub fn exit_in_use(s: &StatusResponse) -> Option<(String, bool)> {
     let key = s.active_exit_node()?;
@@ -159,7 +196,8 @@ pub fn ago(secs: u64) -> String {
     match secs {
         0..=59 => trf("{n} s ago", &[("n", &secs)]),
         60..=3599 => trf("{n} min ago", &[("n", &(secs / 60))]),
-        _ => trf("{n} h ago", &[("n", &(secs / 3600))]),
+        3600..=86_399 => trf("{n} h ago", &[("n", &(secs / 3600))]),
+        _ => trf("{n} d ago", &[("n", &(secs / 86_400))]),
     }
 }
 
@@ -300,5 +338,32 @@ pub fn stage_fraction(stage: UpdateStage, done: u64, total: Option<u64>) -> f32 
         UpdateStage::Checking => 0.85,
         UpdateStage::Replacing => 0.9,
         UpdateStage::Restarting => 0.95,
+    }
+}
+
+/// A file's name to show: the middle of a long one is left out, so what kind
+/// of file it is can be seen in any case
+pub fn file_name(name: &str) -> String {
+    let chars: Vec<char> = name.chars().collect();
+    if chars.len() <= 64 {
+        return name.to_string();
+    }
+    let (start, end) = (&chars[..40], &chars[chars.len() - 20..]);
+    start.iter().chain(&['…']).chain(end).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_long_file_name_keeps_its_ending() {
+        assert_eq!(file_name("사진 1.jpg"), "사진 1.jpg");
+        let long = format!("photo.jpg{}.exe", " ".repeat(180));
+        let shown = file_name(&long);
+        assert!(shown.starts_with("photo.jpg ") && shown.ends_with(" .exe"));
+        assert_eq!(shown.chars().count(), 61);
+        let wide = format!("{}.app", "가".repeat(190));
+        assert!(file_name(&wide).ends_with("가.app"));
     }
 }

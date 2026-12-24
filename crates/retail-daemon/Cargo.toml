@@ -23,6 +23,8 @@ boringtun = { version = "0.7.1", default-features = false }
 clap.workspace = true
 futures-util.workspace = true
 gethostname = "1"
+hyper = { version = "1", default-features = false }
+hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
 if-addrs = "0.13"
 quinn-udp = "0.6.3"
 rand.workspace = true
@@ -41,6 +43,7 @@ ring = "0.17"
 webpki = { package = "rustls-webpki", version = "0.103", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
+retail-client.workspace = true
 rcgen = { version = "0.13", default-features = false, features = ["crypto", "pem", "ring"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]

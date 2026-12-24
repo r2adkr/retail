@@ -22,6 +22,15 @@ pub fn address() -> SocketAddr {
         })
 }
 
+/// The account this program runs as, where terminals open in one
+pub fn user_id() -> Option<u32> {
+    #[cfg(unix)]
+    // SAFETY: geteuid has no preconditions
+    return Some(unsafe { libc::geteuid() });
+    #[cfg(not(unix))]
+    None
+}
+
 /// A connection to the daemon: TCP, or on macOS its socket
 pub trait Stream: Read + Write {}
 impl<T: Read + Write> Stream for T {}
@@ -169,7 +178,7 @@ pub fn api_error(body: &[u8], code: u16) -> String {
 }
 
 fn friendly(msg: String) -> String {
-    let known: [(&str, &'static str); 9] = [
+    let known: [(&str, &'static str); 20] = [
         (
             "invalid, used or expired auth key",
             "The invite code or auth key is wrong, already used, or expired.",
@@ -203,6 +212,44 @@ fn friendly(msg: String) -> String {
             "Permission denied. Run as administrator (on Linux, join the retail group).",
         ),
         ("the server is not running", "The server is not running."),
+        ("the request is no longer there", "That request is over."),
+        (
+            "receiving terminals is off",
+            "SSH is off on this computer. Turn it on first.",
+        ),
+        (
+            "turned off or blocked in the meantime",
+            "Something was turned off or blocked just now. Try again.",
+        ),
+        (
+            "so SSH is off after a restart",
+            "This holds now, but could not be saved. After a restart SSH is off. Is the disk full?",
+        ),
+        (
+            "so it is undone after a restart",
+            "This holds now, but could not be saved. After a restart it is as before. Is the disk full?",
+        ),
+        (
+            "only that account can allow this",
+            "Terminals open in another account, and only that account can allow this.",
+        ),
+        (
+            "turn that off first",
+            "Terminals open in another account now. Turn that off first.",
+        ),
+        (
+            "no SSH server is installed",
+            "Install the package openssh-server first.",
+        ),
+        ("receiving terminals needs systemd", "This needs systemd."),
+        (
+            "terminals need the token",
+            "Sign in to this computer again first, then this works.",
+        ),
+        (
+            "the service here is an older one",
+            "Run this once in a terminal, then turn it on again: sudo retaild service register",
+        ),
     ];
     known
         .iter()
