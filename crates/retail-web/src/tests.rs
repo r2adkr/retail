@@ -11,6 +11,7 @@ struct Fake {
     removed: Mutex<Vec<(i64, Vec<i64>)>>,
     /// Changes to groups, in the order asked for
     grouped: Mutex<Vec<String>>,
+    uploads: Option<PathBuf>,
 }
 
 impl Fake {
@@ -144,7 +145,7 @@ impl Backend for Fake {
         Vec::new()
     }
     fn upload_dir(&self, _: &str) -> Option<PathBuf> {
-        None
+        self.uploads.clone()
     }
     fn set_acl(&self, _: Option<retail_proto::acl::AclPolicy>) -> BoxFut<'_, Result<(), String>> {
         Box::pin(async { Ok(()) })
@@ -653,4 +654,29 @@ fn uploads_must_be_programs_for_that_system() {
     assert!(executable_for("macos", &[0xca, 0xfe, 0xba, 0xbe]));
     assert!(!executable_for("macos", b"\x7fELF"));
     assert!(!executable_for("windows", b"#!/b"));
+}
+
+/// Nothing is left of one that is too large, sent in pieces as it comes
+#[tokio::test]
+async fn an_upload_ends_at_the_limit() {
+    let dir = std::env::temp_dir().join(format!("retail-upload-{}", std::process::id()));
+    let b = Fake {
+        uploads: Some(dir.clone()),
+        ..Default::default()
+    };
+    let send = async |size: usize| {
+        let mut program = vec![0; size];
+        program[..4].copy_from_slice(b"\x7fELF");
+        let pieces = program.chunks(64 << 10).map(<[u8]>::to_vec);
+        let pieces: Vec<_> = pieces.map(Ok::<_, std::io::Error>).collect();
+        let body = axum::body::Body::from_stream(futures_util::stream::iter(pieces));
+        store(&b, "linux-x86_64", "retail", body, true)
+            .await
+            .status()
+    };
+    assert_eq!(send(MAX_UPLOAD + 1).await, StatusCode::BAD_REQUEST);
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
+    assert_eq!(send(MAX_UPLOAD).await, StatusCode::OK);
+    assert!(dir.join("retail").exists());
+    let _ = std::fs::remove_dir_all(dir);
 }

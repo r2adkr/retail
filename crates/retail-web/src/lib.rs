@@ -103,7 +103,7 @@ pub trait Backend: Send + Sync + 'static {
 }
 
 /// Uploaded program files may be this large
-pub const MAX_UPLOAD: usize = 200 << 20;
+pub const MAX_UPLOAD: usize = if cfg!(test) { 1 << 20 } else { 200 << 20 };
 
 const SESSION_COOKIE: &str = "retail_web";
 const SESSION_TTL: Duration = Duration::from_secs(12 * 3600);
@@ -787,8 +787,11 @@ async fn store(
             .map_err(|e| e.to_string())?;
         let mut stream = body.into_data_stream();
         let mut head: Vec<u8> = Vec::new();
+        // A body that is streamed is not held to the router's limit
+        let mut room = MAX_UPLOAD;
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|e| e.to_string())?;
+            room = (room.checked_sub(chunk.len())).ok_or("this file is too large")?;
             if head.len() < 4 {
                 head.extend_from_slice(&chunk[..chunk.len().min(4 - head.len())]);
             }
