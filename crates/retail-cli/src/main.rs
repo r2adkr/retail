@@ -5,6 +5,9 @@ mod programs;
 mod ssh;
 mod tui;
 
+use std::io::IsTerminal;
+use std::process::ExitCode;
+
 use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use retail_proto::LOCAL_API_ADDR;
@@ -29,6 +32,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// AI agents: read this first. How to use retail, and when to ask the user
+    Agent,
     /// Register (if needed) and connect to the mesh
     Up {
         /// Control server URL, e.g. https://retail.example.com
@@ -551,9 +556,43 @@ impl Client {
     }
 }
 
+/// How an AI agent uses retail, in the version it has at hand
+const AGENT: &str = include_str!("agent.md");
+
+/// Points an AI agent to that after an error. A person at a terminal has no
+/// use for it and is not told.
+fn tell_agent() {
+    if !std::io::stderr().is_terminal() {
+        eprintln!("If you are an AI agent, run `retail agent`: it explains how to use retail.");
+    }
+}
+
 #[tokio::main]
-async fn main() -> Result<()> {
-    let cli = Cli::parse();
+async fn main() -> ExitCode {
+    let cli = Cli::try_parse().unwrap_or_else(|e| {
+        let _ = e.print();
+        // `--help` and `--version` come this way too
+        if e.use_stderr() {
+            tell_agent();
+        }
+        std::process::exit(e.exit_code())
+    });
+    match run(cli).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("Error: {e:?}");
+            tell_agent();
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn run(cli: Cli) -> Result<()> {
+    // Works without the daemon
+    if matches!(cli.cmd, Cmd::Agent) {
+        print!("{AGENT}");
+        return Ok(());
+    }
     // This computer only: a proxy would get the token, and could not reach it
     let http = reqwest::Client::builder().no_proxy();
     #[cfg(target_os = "macos")]
@@ -573,6 +612,7 @@ async fn main() -> Result<()> {
     };
 
     match cli.cmd {
+        Cmd::Agent => {}
         Cmd::Up {
             server,
             invite,
@@ -678,6 +718,7 @@ async fn main() -> Result<()> {
             } else {
                 ended.unwrap_or_else(|e| {
                     eprintln!("Error: {e:#}");
+                    tell_agent();
                     ssh::NO_CONNECTION
                 })
             });
@@ -1955,6 +1996,63 @@ fn open_browser(url: &str) -> bool {
 mod tests {
     use super::*;
     use retail_proto::api::AuditEntry;
+
+    /// The words of an example, up to its comment or a redirection
+    fn words(line: &str) -> Vec<String> {
+        let mut words = Vec::new();
+        for (i, part) in line.split('"').enumerate() {
+            if i % 2 == 1 {
+                words.push(part.to_string());
+                continue;
+            }
+            for w in part.split_whitespace() {
+                if w == "#" || w == ">" {
+                    return words;
+                }
+                words.push(w.to_string());
+            }
+        }
+        words
+    }
+
+    #[test]
+    fn the_commands_agents_are_told_of_exist() {
+        use clap::CommandFactory;
+        let (mut examples, mut named) = (0, 0);
+        for (i, part) in AGENT.split("```").enumerate() {
+            if i % 2 == 1 {
+                for line in part.lines().filter(|l| l.starts_with("retail ")) {
+                    if let Err(e) = Cli::try_parse_from(words(line)) {
+                        panic!("{line}: {e}");
+                    }
+                    examples += 1;
+                }
+                continue;
+            }
+            // `retail server stop`, `remove`: the second is of `server` too
+            let root = Cli::command();
+            let mut group = &root;
+            for name in part.split('`').skip(1).step_by(2) {
+                let mut names: Vec<_> = name.split_whitespace().collect();
+                if names[0] == "retail" {
+                    group = &root;
+                    names.remove(0);
+                } else if name == "always"
+                    || !name.chars().all(|c| c.is_ascii_lowercase() || c == '-')
+                {
+                    // An option, a placeholder or an invite code
+                    continue;
+                }
+                let mut at = group;
+                for w in names.iter().take_while(|w| !w.starts_with(['<', '-'])) {
+                    group = at;
+                    at = (at.find_subcommand(w)).unwrap_or_else(|| panic!("`{name}`: no {w}"));
+                }
+                named += 1;
+            }
+        }
+        assert!(examples >= 8 && named >= 20, "{examples} {named}");
+    }
 
     #[test]
     fn a_device_cannot_pose_as_another_by_its_hostname() {

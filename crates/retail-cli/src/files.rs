@@ -177,6 +177,7 @@ pub async fn send(client: &Client, device: String, paths: Vec<PathBuf>) -> Resul
     })
     .await?;
     if failed > 0 {
+        crate::tell_agent();
         std::process::exit(1);
     }
     Ok(())
@@ -274,6 +275,7 @@ pub async fn run(client: &Client, api: &str, cmd: Option<FilesCmd>) -> Result<()
                 }
                 let all = move || offers.iter().filter(|o| !take(api, o, &dir)).count();
                 if tokio::task::spawn_blocking(all).await? > 0 {
+                    crate::tell_agent();
                     std::process::exit(1);
                 }
                 return Ok(());

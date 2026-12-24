@@ -110,6 +110,8 @@ retail server web                                                     # open the
 
 `retail --help` lists every command. Commands that change things need the local API token: on Windows any signed-in user, on Linux root or the `retail` group, on macOS administrators.
 
+**AI agents** such as Claude Code or Codex can use retail too: `retail agent` prints a short guide for them, and `retail --help` and error messages point to it. Mention retail once ("build this on my PC with retail"). They act with your permissions.
+
 ## Documentation
 
 - [Self-hosting](docs/SELF-HOSTING.md): servers, helper nodes, CDN and REALITY, groups and access rules, subnet routes, backups, updates
