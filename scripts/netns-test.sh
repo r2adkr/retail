@@ -93,7 +93,7 @@
 #                 A and B join it with a new invite and keep their addresses
 #   ssh           B runs as its systemd unit, with all that this forbids it:
 #                 A may not open a terminal on B before B turns this on and
-#                 allows A; then commands run as the account, exit codes and
+#                 allows A, once or always; then commands run as the account, exit codes and
 #                 1 MB come through, a blocked A is cut off at once, and
 #                 killing the daemon leaves nothing running. Needs systemd,
 #                 sshd and an account: SSH_ACCOUNT, or who ran sudo
@@ -203,6 +203,14 @@ ssh_checks() {
     say $((rc == 0)) "allowed: exit $rc"
     [ "$out" = "$acct" ]; say $(($? == 0)) "runs as '$out'"
     [ "$rc" = 0 ] || { cat "$WORK/ssh3e"; journalctl -u retaild-netns -n 40 --no-pager; return 1; }
+    # That was for one time; the next one is asked about, too
+    term true >"$WORK/ssh5" 2>&1 & p=$!
+    rc=1
+    for _ in $(seq 100); do cli B ssh-access | grep -q '^Asking now: a' && { rc=0; break; }; sleep 0.1; done
+    say $((rc == 0)) "the next terminal is asked about again"
+    cli B ssh-access allow a --always >/dev/null
+    wait $p; rc=$?
+    say $((rc == 0)) "always allowed: exit $rc"
     term sh -c "'exit 7'"; rc=$?
     say $((rc == 7)) "exit code $rc"
     n=$(term head -c 1000000 /dev/zero | wc -c)
@@ -228,7 +236,7 @@ ssh_checks() {
     wait $p
     term true >"$WORK/ssh4" 2>&1; rc=$?
     say $((rc != 0)) "and A stays out: $(tail -1 "$WORK/ssh4")"
-    cli B ssh-access allow a >/dev/null
+    cli B ssh-access allow a --always >/dev/null
     term sleep 1000 >/dev/null 2>&1 & p=$!
     for _ in $(seq 50); do [ "$(units)" = 1 ] && break; sleep 0.1; done
     systemctl kill -s KILL retaild-netns

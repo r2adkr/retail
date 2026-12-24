@@ -817,15 +817,32 @@ fn numbers(version: &str) -> Option<Vec<u64>> {
     n.filter(|n| n.len() == 3)
 }
 
+/// Starts a program that may have been written just now. Linux refuses to while
+/// anything has the file open for writing, as does for a moment any process
+/// started from here in the meantime.
+fn unless_busy<T>(mut start: impl FnMut() -> std::io::Result<T>) -> std::io::Result<T> {
+    for _ in 0..50 {
+        match start() {
+            Err(e) if e.kind() == std::io::ErrorKind::ExecutableFileBusy => {
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            r => return r,
+        }
+    }
+    start()
+}
+
 /// The version of the programs in `dir`, if all those of `m` are there
 fn version_in(dir: &Path, m: &Manifest) -> Option<String> {
     let whole = dir.join(exe("retail-tray")).is_file()
         && m.files.iter().all(|f| dir.join(&f.name).is_file());
     let out = whole
         .then(|| {
-            no_window(dir.join(exe("retaild")))
-                .arg("--version")
-                .output()
+            unless_busy(|| {
+                no_window(dir.join(exe("retaild")))
+                    .arg("--version")
+                    .output()
+            })
         })?
         .ok()?;
     let said = String::from_utf8_lossy(&out.stdout).into_owned();
@@ -875,16 +892,15 @@ fn fetch_newer(
     let asks = new.join(exe("ask"));
     copy_out(src, packed, &asks)?;
     let files = m.files.iter().map(|f| f.name.as_str());
-    let mut child = no_window(&asks)
-        .args(["newest", than])
+    let mut ask = no_window(&asks);
+    ask.args(["newest", than])
         .arg(new)
         .arg(exe("retail-tray"))
         .args(files.filter(|f| !f.ends_with(".dll")))
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .map_err(|e| e.to_string())?;
+        .stderr(std::process::Stdio::null());
+    let mut child = unless_busy(|| ask.spawn()).map_err(|e| e.to_string())?;
     let (mut version, mut error) = (None, None);
     let out = child.stdout.take().ok_or("no output")?;
     for line in std::io::BufRead::lines(std::io::BufReader::new(out)).map_while(Result::ok) {
