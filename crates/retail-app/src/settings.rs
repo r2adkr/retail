@@ -40,8 +40,9 @@ use crate::view::{Colors, api, dot, prose, side_button};
 /// Joining asks the server, and looking for updates GitHub, which may be slow
 const WAIT: Duration = Duration::from_secs(70);
 /// How long the answers to a request do nothing after the page has moved: a
-/// click under way then was meant for something else
-const SETTLE: Duration = Duration::from_millis(700);
+/// click under way then was meant for something else.
+/// In tests, which end it themselves, longer than any machine takes to draw.
+const SETTLE: Duration = Duration::from_millis(if cfg!(test) { 600_000 } else { 700 });
 /// The upload limits offered, in Mbit/s (0: none)
 const UPLOAD: [u32; 9] = [0, 5, 10, 20, 50, 100, 200, 500, 1000];
 

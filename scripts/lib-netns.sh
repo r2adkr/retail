@@ -131,7 +131,10 @@ server_start() {
     local port=${1:-443}
     shift || true
     server_run
-    srv server start --no-join --port "$port" "$@" >/dev/null
+    srv server start --no-join --port "$port" "$@" >/dev/null && return
+    echo "  on port $port:"
+    ss -tanp "sport = :$port"
+    return 1
 }
 
 # For the owner's own devices, which all reach each other
