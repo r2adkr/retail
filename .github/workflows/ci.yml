@@ -122,7 +122,11 @@ jobs:
         with:
           workspaces: crates/retail-app
       - run: cargo clippy --all-targets --locked -- -D warnings
-      - run: cargo test --locked --no-fail-fast
+      - run: cargo test --locked --no-fail-fast 2>&1 | tee test.log
+        shell: bash
+      - if: failure()
+        shell: bash
+        run: ../../scripts/what-failed.sh test.log
 
   # The small-machine builds the release ships: 64-bit ARM natively, 32-bit ARM
   # cross-compiled; all three programs, since the installer is the tray app

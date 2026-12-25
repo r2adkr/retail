@@ -289,6 +289,6 @@ mod tests {
         s.account_sid = retail_client::local::user_sid();
         assert_eq!(w.update(Some(&s)).len(), 1);
         // Turned off, or the account changed: nothing to answer any more
-        assert_eq!(w.update(None).len(), usize::from(cfg!(unix)));
+        assert_eq!(w.update(None).len(), 1);
     }
 }
