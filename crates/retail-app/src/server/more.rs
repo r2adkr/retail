@@ -495,11 +495,12 @@ impl Server {
             acts.push((label, Act::Renew { never: false }));
         }
         if !host && !me {
-            acts.push(if s.admins.contains(&n.id) {
-                (tr("Stop allowing management"), Act::Admin(false))
-            } else {
-                (tr("Allow managing from this device"), Act::Admin(true))
-            });
+            if s.admins.contains(&n.id) {
+                acts.push((tr("Stop allowing management"), Act::Admin(false)));
+            } else if matches!(self.at(), At::Here(_)) {
+                // Only there: see retail-web's `set_admin`
+                acts.push((tr("Allow managing from this device"), Act::Admin(true)));
+            }
         }
         if s.helper_device == Some(n.id) {
             acts.push((tr("Stop using as helper node"), Act::Helper(false)));
@@ -1099,10 +1100,12 @@ impl Server {
                     )),
                 )
             })
-            .child(
-                button("supply", tr("Add files…"), &p.id)
-                    .on_click(cx.listener(move |this, _, _, cx| this.supply(add.clone(), cx))),
-            )
+            .when(matches!(self.at(), At::Here(_)), |d| {
+                d.child(
+                    button("supply", tr("Add files…"), &p.id)
+                        .on_click(cx.listener(move |this, _, _, cx| this.supply(add.clone(), cx))),
+                )
+            })
             .into_any_element()
     }
 }

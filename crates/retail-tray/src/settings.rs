@@ -1503,7 +1503,7 @@ impl Settings {
             let on = self.ssh().is_some_and(|s| s.always_own);
             let own = (
                 tr("Always allow SSH from my devices"),
-                tr("Turn this on only if you trust the server."),
+                tr("Each is asked about only the first time."),
             );
             self.switch_row(c, t, y, own, on, SettingsAction::SshAlwaysOwn(!on));
             y += 64.0;
@@ -1957,12 +1957,8 @@ mod tests {
             ("Receive terminals (SSH)", 13.5),
             ("Other devices can then ask for one here.", 11.5),
             ("They open as {account}. New devices are asked about.", 11.5),
-            (
-                "They open as {account}. My devices are not asked about.",
-                11.5,
-            ),
             ("Always allow SSH from my devices", 13.5),
-            ("Turn this on only if you trust the server.", 11.5),
+            ("Each is asked about only the first time.", 11.5),
         ] {
             for text in crate::i18n::in_all(en) {
                 let text = text.replace("{account}", "server-c");

@@ -197,7 +197,14 @@ ssh_checks() {
     for _ in $(seq 100); do cli B ssh-access | grep -q '^Asking now: a' && break; sleep 0.1; done
     sleep 1
     [ ! -s "$WORK/ssh3" ]; say $(($? == 0)) "nothing runs before B allows it"
-    cli B ssh-access allow a >/dev/null
+    # A shows it, too, and B lets nobody in without it
+    n=$(sed -n 's/.*same code: //p' "$WORK/ssh3e")
+    cli B ssh-access allow a </dev/null >/dev/null 2>&1
+    say $(($? != 0)) "not allowed without the code"
+    cli B ssh-access allow a 0000000 </dev/null >/dev/null 2>&1
+    say $(($? != 0)) "nor with another"
+    cli B ssh-access allow a "$n" >/dev/null
+    say $(($? == 0)) "allowed with the code A shows: $n"
     wait $p; rc=$?
     out=$(cat "$WORK/ssh3")
     say $((rc == 0)) "allowed: exit $rc"
@@ -820,6 +827,12 @@ subnet_checks() {  # ip_b
     sleep 1
     [ -z "$(whoami)" ] && echo "  not reachable before approval" || { echo "  B's LAN reachable before approval"; ok=0; }
     srv server routes b >/dev/null || { echo "  approving failed"; return 1; }
+    # What the server says is not enough: A has to agree
+    for _ in $(seq 50); do cli A trust | grep -q 192.168.2.0/24 && break; sleep 0.1; done
+    if nsx hA ip route get 192.168.2.10 2>/dev/null | grep -q retail; then
+        echo "  A took the route without its user"; ok=0
+    fi
+    cli A trust route b 192.168.2.0/24 >/dev/null || { echo "  A could not allow the route"; return 1; }
     if got=$(wait_whoami 192.168.2.10 10); then
         echo "  approved: A reaches B's router, which sees B's address 192.168.2.10"
     else
@@ -1407,6 +1420,7 @@ run_scenario() {
         nsx rB iptables -D FORWARD -i wanB -p tcp -d 192.168.2.10 --dport 443 -j ACCEPT
         echo "  C joined; B's server is unreachable from outside again"
         cli B server helper-device c >/dev/null || { echo "  making C the helper failed"; return 1; }
+        cc trust helper >/dev/null || { echo "  C could not agree to it"; return 1; }
         local linked=
         for _ in $(seq 150); do
             linked=$(cli B server status --json | jq -r '.helper_device_linked')

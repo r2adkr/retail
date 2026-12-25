@@ -559,7 +559,17 @@ impl Main {
                         )
                     }),
             )
-            // Also in a notice of the tray app, which may have been missed
+            // Also in notices of the tray app, which may have been missed
+            .when(status.is_some_and(|s| retail_client::trust::asks(s)), |d| {
+                d.child(
+                    Button::new("trust-asking")
+                        .debug_selector(|| "trust-asking".into())
+                        .outline()
+                        .icon(IconName::CircleCheck)
+                        .label(tr("Server changes"))
+                        .on_click(cx.listener(|this, _, window, cx| this.show_trust(window, cx))),
+                )
+            })
             .when(
                 status.is_some_and(|s| settings::asks_for_terminal(s)),
                 |d| {
@@ -587,6 +597,14 @@ impl Main {
                         this.turn(*on, server.clone(), cx);
                     })),
             )
+    }
+
+    /// To what the server changed and waits for the user
+    fn show_trust(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.page != Page::Settings {
+            self.open(Page::Settings, window, cx);
+        }
+        self.settings.update(cx, |s, cx| s.show_trust(cx));
     }
 
     fn sidebar(
@@ -761,7 +779,17 @@ impl Main {
                     .on_click(cx.listener(move |this, _, _, cx| this.choose(&send_to, cx))),
             );
         }
-        if p.takes_ssh {
+        if p.held {
+            actions = actions.child(
+                Button::new("trust")
+                    .debug_selector(|| "trust".into())
+                    .primary()
+                    .icon(IconName::CircleCheck)
+                    .label(tr("Server changes"))
+                    .on_click(cx.listener(|this, _, window, cx| this.show_trust(window, cx))),
+            );
+        }
+        if p.takes_ssh && !p.held {
             let device = p.node_key;
             actions = actions.child(
                 Button::new("terminal")
@@ -776,7 +804,7 @@ impl Main {
                     })),
             );
         }
-        if used || (p.exit_node && p.online) {
+        if used || (p.exit_node && p.online && !p.held) {
             let label = if used {
                 tr("Stop using exit node")
             } else {
@@ -801,7 +829,7 @@ impl Main {
                     })),
             );
         }
-        if !p.online && p.can_wake {
+        if !p.online && p.can_wake && !p.held {
             actions = actions.child(
                 Button::new("wake")
                     .icon(IconName::Sun)
@@ -1794,6 +1822,31 @@ mod tests {
     }
 
     #[gpui::test]
+    fn what_the_server_changed_waits_on_its_page(cx: &mut TestAppContext) {
+        let (main, cx) = window(cx);
+        let has = |cx: &mut VisualTestContext, what| cx.debug_bounds(what).is_some();
+        let page = |cx: &mut VisualTestContext, trust: serde_json::Value| {
+            let mut s = devices();
+            s.trust = serde_json::from_value(trust).unwrap();
+            main.update(cx, |m, cx| m.on_status(Ok(s), cx));
+            cx.run_until_parked();
+        };
+        page(cx, serde_json::json!({}));
+        assert!(!has(cx, "trust-asking"));
+        let one = serde_json::json!([{"node_key": Key([7; 32]), "name": "phone", "ask": "device"}]);
+        page(cx, serde_json::json!({"requests": one}));
+        click(cx, "trust-asking");
+        page(cx, serde_json::json!({"requests": one}));
+        assert!(has(cx, "trust-phone-Device-true") && has(cx, "trust-phone-Device-false"));
+        // It has just moved here
+        let settings = main.read_with(cx, |m, _| m.settings.clone());
+        assert!(settings.read_with(cx, |s, _| s.waits().0));
+        page(cx, serde_json::json!({"refused": one}));
+        assert!(has(cx, "trust-phone-Device-true") && !has(cx, "trust-phone-Device-false"));
+        assert!(!has(cx, "trust-asking"), "nothing waits");
+    }
+
+    #[gpui::test]
     fn terminals_are_on_a_page_of_their_own(cx: &mut TestAppContext) {
         let (main, cx) = window(cx);
         let page = |cx: &mut VisualTestContext, ssh: serde_json::Value| {
@@ -1820,8 +1873,9 @@ mod tests {
         let status = |account: Option<u32>, request: u64| {
             serde_json::json!({
                 "on": true, "account": "me", "account_id": account,
+                "account_sid": local::user_sid().filter(|_| account.is_none()),
                 "devices": [{"node_key": key, "name": "laptop", "state": "allowed", "last_used": 1_797_000_000}],
-                "requests": [{"id": request, "node_key": key, "name": "phone"}],
+                "requests": [{"id": request, "node_key": key, "name": "phone", "code": "7K3 M9P"}],
                 "sessions": [{"id": 9, "node_key": key, "name": "laptop", "secs": 70}]
             })
         };
@@ -1829,6 +1883,7 @@ mod tests {
         page(cx, status(me, 5));
         for what in [
             "ssh-own",
+            "ssh-code",
             "ssh-answer-true",
             "ssh-always-true",
             "ssh-answer-false",
@@ -1936,11 +1991,17 @@ mod tests {
         assert!(!has(cx, "asking") && !has(cx, "ssh-answer-true"));
         assert!(!has(cx, "ssh-always-true"));
         assert!(has(cx, "ssh-answer-false") && has(cx, "ssh-block"));
+        let mut old = status(me, 7);
+        old["requests"][0]["code"] = serde_json::Value::Null;
+        old["requests"][0]["outdated"] = true.into();
+        page(cx, old);
+        assert!(!has(cx, "ssh-answer-true") && !has(cx, "ssh-always-true"));
+        assert!(!has(cx, "ssh-code") && has(cx, "ssh-answer-false"));
         let mut off = status(me, 7);
         off["on"] = false.into();
         page(cx, off);
         assert!(!has(cx, "ssh-answer-true") && has(cx, "ssh-answer-false"));
-        // Windows opens none, so it has no such page
+        // Some systems open none, and have no such page
         page(
             cx,
             serde_json::json!({"on": false, "unavailable": "system"}),

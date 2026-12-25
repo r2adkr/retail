@@ -654,6 +654,14 @@ async fn set_admin(
     Path(id): Path<i64>,
     Json(req): Json<retail_proto::api::AdminRequest>,
 ) -> Response {
+    // Else a device that somebody got into could let in others, which stay
+    // when it is found and shut out
+    if req.allowed && ctx.listener != Listener::Local {
+        return deny(
+            StatusCode::FORBIDDEN,
+            "devices are allowed to manage on the server's own device",
+        );
+    }
     done(ctx.web.backend.set_admin(id, req.allowed))
 }
 
@@ -725,21 +733,20 @@ async fn upload(
     Path((variant, name)): Path<(String, String)>,
     body: axum::body::Body,
 ) -> Response {
-    let here = ctx.listener == Listener::Local;
-    store(ctx.web.backend.as_ref(), &variant, &name, body, here).await
+    // These go into the installers that everyone gets
+    if ctx.listener != Listener::Local {
+        return deny(
+            StatusCode::FORBIDDEN,
+            "program files are added on the server's own device",
+        );
+    }
+    store(ctx.web.backend.as_ref(), &variant, &name, body).await
 }
 
 /// Stores one program file for a client variant (a macOS build, say), so
 /// the page can hand that client out. Only the files a client needs are
-/// accepted, and only if they are executables for that system. `here`: from
-/// this device, not another one.
-async fn store(
-    b: &dyn Backend,
-    variant: &str,
-    name: &str,
-    body: axum::body::Body,
-    here: bool,
-) -> Response {
+/// accepted, and only if they are executables for that system.
+async fn store(b: &dyn Backend, variant: &str, name: &str, body: axum::body::Body) -> Response {
     use futures_util::StreamExt;
     use tokio::io::AsyncWriteExt;
     let Some(dir) = b.upload_dir(variant) else {
@@ -766,15 +773,6 @@ async fn store(
         return deny(
             StatusCode::BAD_REQUEST,
             &format!("expected one of: {}", wanted.join(", ")),
-        );
-    }
-    // From another device, only missing files may be supplied: the files
-    // present (an official set checked against its checksums, or ones the
-    // owner put there) go into every installer and are replaced only here
-    if !here && tokio::fs::try_exists(dir.join(name)).await.unwrap_or(true) {
-        return deny(
-            StatusCode::CONFLICT,
-            "this file is already there; it can only be replaced on the server's own device",
         );
     }
     if let Err(e) = tokio::fs::create_dir_all(&dir).await {
@@ -906,7 +904,7 @@ impl WebAdmin {
 
     /// Takes a program file from this device's user
     pub async fn supply(&self, variant: &str, name: &str, body: axum::body::Body) -> Response {
-        store(self.backend.as_ref(), variant, name, body, true).await
+        store(self.backend.as_ref(), variant, name, body).await
     }
 }
 

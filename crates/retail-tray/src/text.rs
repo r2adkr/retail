@@ -360,6 +360,10 @@ pub fn wrap(fonts: &Fonts, text: &str, px: f32, w: f32) -> Vec<String> {
     let mut lines = Vec::new();
     let mut cur = String::new();
     for ch in text.chars() {
+        if ch == '\n' {
+            lines.push(std::mem::take(&mut cur));
+            continue;
+        }
         cur.push(ch);
         if fits(&cur) {
             continue;

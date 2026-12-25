@@ -982,7 +982,11 @@ fn heard(
             Ok(ClientMessage::HelperCode { code }) => {
                 // A device whose key expired is no longer the helper
                 let code = if blocked { None } else { code };
-                tracing::info!(node_id, ready = code.is_some(), "helper device reported");
+                // Any device can say this, as often as it likes: only the
+                // chosen one's is worth a line in the log
+                if state.db.helper_device() == Some(node_id) {
+                    tracing::info!(node_id, ready = code.is_some(), "helper device reported");
+                }
                 {
                     let mut codes = state.helper_codes.lock().unwrap();
                     match code {
@@ -992,7 +996,8 @@ fn heard(
                 }
                 state.refresh_helper_code();
             }
-            Err(e) => tracing::warn!(node_id, "bad client message: {e}"),
+            // Quoted, since it can hold what the device wrote
+            Err(e) => tracing::debug!(node_id, error = ?e.to_string(), "bad client message"),
         },
         Some(Ok(Message::Binary(frame))) if !blocked => state.forward(key, frame),
         Some(Ok(Message::Pong(p))) => {

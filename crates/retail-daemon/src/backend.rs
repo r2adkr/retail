@@ -9,7 +9,7 @@ use futures_util::FutureExt;
 use retail_proto::api::{
     BackendState, InviteRequest, InviteResponse, Prefs, PrefsRequest, RegisterRequest, SelfStatus,
     ServerStartRequest, ServerStatus, SshAccess, SshAnswer, SshDeviceRequest, SshOpen, SshOpening,
-    StatusResponse, UpRequest,
+    StatusResponse, TrustAction, UpRequest,
 };
 use retail_proto::route::Ipv4Net;
 use retail_proto::{Key, MESH_PREFIX_LEN};
@@ -110,6 +110,7 @@ pub struct Backend {
     usage: crate::usage::Usage,
     files: Arc<crate::files::Files>,
     ssh: Arc<crate::ssh::Ssh>,
+    trust: Arc<crate::trust::Trust>,
     #[cfg(target_os = "macos")]
     steady_wifi: std::sync::Mutex<crate::awdl::Steady<crate::awdl::System>>,
     /// An administrator asked the daemon to exit (`POST /shutdown`)
@@ -147,6 +148,7 @@ impl Backend {
         let device_port = crate::device_port::DevicePort::default();
         device_port.set_wanted(persisted.prefs.open_router_port);
         let ssh = Arc::new(crate::ssh::Ssh::new(&opts.state_dir));
+        let trust = Arc::new(crate::trust::Trust::new(&opts.state_dir));
         let (events, events_rx) = mpsc::unbounded_channel();
         Ok(Backend {
             #[cfg(target_os = "macos")]
@@ -170,6 +172,7 @@ impl Backend {
             usage,
             files: Arc::default(),
             ssh,
+            trust,
             stop_requested: tokio::sync::Notify::new(),
             teardown: Mutex::new(()),
             last_status: std::sync::Mutex::default(),
@@ -544,6 +547,7 @@ impl Backend {
         p.save(&self.state_path)?;
         if own {
             self.ssh.keep(&p.public_keys());
+            self.trust.keep(&p.public_keys());
         }
         Ok(())
     }
@@ -569,6 +573,7 @@ impl Backend {
         self.show(&p, None);
         p.save(&self.state_path)?;
         self.ssh.keep(&p.public_keys());
+        self.trust.keep(&p.public_keys());
         self.set_error(None);
         Ok(())
     }
@@ -620,6 +625,7 @@ impl Backend {
         }
         p.save(&self.state_path)?;
         self.ssh.keep(&p.public_keys());
+        self.trust.keep(&p.public_keys());
         Ok(())
     }
 
@@ -676,6 +682,16 @@ impl Backend {
     pub async fn ssh_answer(&self, caller: Caller, id: u64, answer: SshAnswer) -> Result<()> {
         let (me, _) = self.ssh_deciding().await?;
         self.ssh.answer(&me, caller, id, answer)
+    }
+
+    /// What the user decides about changes by the server
+    pub async fn trust(&self, action: TrustAction) -> Result<()> {
+        let (me, engine) = self.ssh_deciding().await?;
+        self.trust.act(&me, action)?;
+        if let Some(engine) = engine {
+            crate::waiting(|| engine.judge_again());
+        }
+        Ok(())
     }
 
     pub fn ssh_end(&self, id: u64) {
@@ -873,9 +889,13 @@ impl Backend {
 
     /// The offer, and the file's bytes as they come
     pub fn accept_file(&self, id: u64) -> Result<(retail_proto::api::FileOffer, axum::body::Body)> {
-        self.files
-            .accept(id)
-            .context("that file is no longer offered")
+        let from = self.files.from(id);
+        let accepted = self.files.accept(id);
+        let accepted = accepted.context("that file is no longer offered")?;
+        if let Some(from) = from {
+            self.trust.took_file(from);
+        }
+        Ok(accepted)
     }
 
     /// The accepted file is where it belongs, whole
@@ -1005,6 +1025,15 @@ impl Backend {
         (running && hosted.is(p.server.as_deref(), p.server_pin.as_deref()))
             .then_some(p.ip)
             .flatten()
+    }
+
+    /// Removes a device, but not this one: else a device allowed to manage
+    /// could cut the server's own off
+    pub async fn server_delete_other(&self, id: i64, revoke_invite: bool) -> Result<bool> {
+        if self.own_node().await.is_some_and(|(own, ..)| own == id) {
+            anyhow::bail!("the server's own device stays");
+        }
+        self.host.delete_node(id, revoke_invite).await
     }
 
     /// Revokes an invite and removes the devices that joined with it, but for
@@ -1207,6 +1236,7 @@ impl Backend {
             })
             .await?,
         );
+        engine.set_trust(self.trust.clone());
         // A hosted network's router ports follow the port the engine really got
         let port = engine.listen_port();
         self.host
@@ -1548,6 +1578,7 @@ impl Backend {
                         return StatusResponse {
                             control_connected: false,
                             ssh: me.map(|me| self.ssh.status(&me)),
+                            trust: me.map(|me| self.trust.status(&me)),
                             ..last
                         };
                     }
@@ -1578,17 +1609,26 @@ impl Backend {
             }),
             _ => None,
         };
+        let peers = engine.map_or_else(Vec::new, |e| {
+            let mut peers = e.peer_status();
+            self.usage.record(&peers);
+            self.usage.fill(&mut peers);
+            peers
+        });
+        let mut ssh =
+            (p.token.as_ref().and_then(|_| p.public_key())).map(|me| self.ssh.status(&me));
+        for r in ssh.iter_mut().flat_map(|s| &mut s.requests) {
+            let peer = peers.iter().find(|p| p.node_key == r.node_key);
+            r.path = peer.and_then(|p| p.path_reason);
+        }
+        let trust =
+            (p.token.as_ref().and_then(|_| p.public_key())).map(|me| self.trust.status(&me));
         StatusResponse {
             state,
             server: p.server.clone(),
             control_connected: engine.is_some_and(|e| e.control_connected.load(Ordering::Relaxed)),
             self_node,
-            peers: engine.map_or_else(Vec::new, |e| {
-                let mut peers = e.peer_status();
-                self.usage.record(&peers);
-                self.usage.fill(&mut peers);
-                peers
-            }),
+            peers,
             last_error: self.last_error.lock().unwrap().clone(),
             conflict: engine.and_then(|_| self.conflict.lock().unwrap().clone()),
             exit_routes_active: Some(session.is_some_and(|s| s.exit_routes.is_some())),
@@ -1615,10 +1655,12 @@ impl Backend {
             usage_total: Some(self.usage.total()),
             connected_secs: session.map(|s| s.started.elapsed().as_secs()),
             file_offers: engine.map_or_else(Vec::new, |e| {
-                self.files
-                    .offers(e.self_own() == Some(true), |ip| e.is_own(ip))
+                let we_own = e.self_own() == Some(true);
+                let known = |ip| self.trust.takes_files(ip);
+                self.files.offers(we_own, |ip| e.is_own(ip), known)
             }),
-            ssh: (p.token.as_ref().and_then(|_| p.public_key())).map(|me| self.ssh.status(&me)),
+            ssh,
+            trust,
             manage: engine.and_then(|e| e.manage()),
         }
     }

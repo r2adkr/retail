@@ -646,9 +646,60 @@ pub struct StatusResponse {
     /// Terminals other devices open on this one. `None` while in no network.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ssh: Option<SshStatus>,
+    /// What the server changed and the user has to allow. `None` while in no
+    /// network.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trust: Option<TrustStatus>,
     /// Another device hosts the network and lets this one manage it, there
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manage: Option<std::net::SocketAddrV4>,
+}
+
+/// What the network's server changed and only the user can make so
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustStatus {
+    /// Whatever the server says holds, without asking
+    #[serde(default)]
+    pub open: bool,
+    /// Waiting for the user
+    #[serde(default)]
+    pub requests: Vec<TrustRequest>,
+    /// What the user said no to
+    #[serde(default)]
+    pub refused: Vec<TrustRequest>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TrustAsk {
+    /// To connect to a device that has the name or address of another
+    Device,
+    /// To reach this network through it
+    Route(crate::route::Ipv4Net),
+    /// That this very device passes connections on for the network, for which
+    /// it opens ports on the router
+    Helper,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrustRequest {
+    /// This device's own for `Helper`
+    pub node_key: Key,
+    pub name: String,
+    pub ask: TrustAsk,
+}
+
+/// `POST /trust`
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum TrustAction {
+    Answer {
+        device: Key,
+        ask: TrustAsk,
+        on: bool,
+    },
+    /// Believe the server from now on, or no longer
+    Open { on: bool },
 }
 
 /// Receiving terminals (SSH) in the current network. All of it is this
@@ -665,7 +716,10 @@ pub struct SshStatus {
     pub account: Option<String>,
     #[serde(default)]
     pub account_id: Option<u32>,
-    /// The administrator's own devices are not asked about
+    /// In place of its number, on Windows
+    #[serde(default)]
+    pub account_sid: Option<String>,
+    /// The administrator's own devices are asked about only once each
     #[serde(default)]
     pub always_own: bool,
     /// Devices decided about before, or let in as one's own
@@ -697,6 +751,9 @@ pub struct SshDevice {
     pub node_key: Key,
     pub name: String,
     pub state: SshKnown,
+    /// It was let in before. Only then can it be allowed without asking first.
+    #[serde(default)]
+    pub confirmed: bool,
     /// Unix time
     #[serde(default)]
     pub last_used: Option<i64>,
@@ -726,6 +783,17 @@ pub struct SshRequest {
     /// It is not in 'My devices', and this one is. It chose its name itself.
     #[serde(default)]
     pub guest: bool,
+    /// How it is reached now, which tells whether it is near
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<PathReason>,
+    /// The device shows the same one ("7K3 M9P") if it is the one that the
+    /// user has at hand. Missing for one that was let in before.
+    #[serde(default)]
+    pub code: Option<String>,
+    /// It was never let in, and its version of retail shows no code: it
+    /// cannot be allowed
+    #[serde(default)]
+    pub outdated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -794,6 +862,9 @@ pub enum SshOpening {
     /// Someone must allow it on that device first
     Waiting {
         name: String,
+        /// To compare with the one shown there
+        #[serde(default)]
+        code: Option<String>,
     },
     Ready(SshReady),
     /// For a reason the user can do something about
@@ -1264,12 +1335,16 @@ pub struct PeerStatus {
     /// it. Whether it receives any only shows when asked.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub takes_ssh: bool,
+    /// The user has not let it in here (`TrustStatus`): nothing goes to it or
+    /// comes from it
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub held: bool,
 }
 
 impl PeerStatus {
     /// Whether to offer sending it files
     pub fn takes_files(&self) -> bool {
-        !self.wireguard && !self.refuses_files
+        !self.wireguard && !self.refuses_files && !self.held
     }
 }
 
@@ -1282,7 +1357,8 @@ pub struct FileOffer {
     /// A plain file name, already made safe
     pub name: String,
     pub size: u64,
-    /// From another of the administrator's own devices, as this one is
+    /// From another of the administrator's own devices, as this one is, whose
+    /// files the user has taken before
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub own: bool,
     /// This device is one of the administrator's own, and the sender is not

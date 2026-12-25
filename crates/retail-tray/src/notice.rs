@@ -14,8 +14,12 @@ use crate::draw::{Canvas, Theme, contains, shade, with_alpha};
 use crate::i18n::{tr, trf};
 use crate::ssh::Answer;
 use crate::text::{Fonts, Weight};
+use retail_client::trust::{Do, Question};
 use retail_client::words::{bytes, file_name};
 use retail_proto::Key;
+#[cfg(test)]
+use retail_proto::api::PathReason;
+use retail_proto::api::SshRequest;
 
 pub const WIDTH: f32 = 360.0;
 const PAD: f32 = 16.0;
@@ -23,6 +27,8 @@ const LOGO: f32 = 32.0;
 const TEXT_X: f32 = PAD + LOGO + 12.0;
 const TEXT_PX: f32 = 13.0;
 const LINE_H: f32 = 18.0;
+/// The code to compare
+const CODE_H: f32 = 40.0;
 const BUTTON_H: f32 = 32.0;
 /// How long the notice of a transfer that worked stays
 const DONE_FOR: Duration = Duration::from_secs(8);
@@ -65,14 +71,12 @@ pub enum Body {
     Advice { title: String, text: String },
     /// Another device wants to open a terminal here
     Request {
-        id: u64,
-        device: Key,
-        name: String,
-        /// The name is one that was allowed or blocked, the device is not
-        renamed: bool,
-        /// Not one of the user's own devices
-        guest: bool,
+        request: SshRequest,
+        /// One's own devices are asked about only once
+        always_own: bool,
     },
+    /// About which devices this one connects to
+    Trust(Question),
     /// Another device opened one
     Terminal {
         name: String,
@@ -87,6 +91,7 @@ pub enum Action {
     Accept(u64, String, bool),
     Decline(u64),
     Answer(u64, Key, Answer),
+    Trust(Do),
     /// Those the notice told of
     EndTerminals(Vec<u64>),
     Show(PathBuf),
@@ -137,14 +142,23 @@ impl Notice {
         }
     }
 
+    /// To compare with the one on the other device
+    fn code(&self) -> Option<&str> {
+        match &self.body {
+            Body::Request { request, .. } => request.code.as_deref(),
+            _ => None,
+        }
+    }
+
     /// What its buttons are about
     fn about(&self) -> (String, String, Option<Key>, Option<u64>) {
         let (device, file) = match &self.body {
-            Body::Request { device, .. } => (Some(*device), None),
+            Body::Request { request, .. } => (Some(request.node_key), None),
             Body::Offer { id, .. } => (None, Some(*id)),
             _ => (None, None),
         };
-        (self.title(), self.text(), device, file)
+        let text = self.text() + self.code().unwrap_or_default();
+        (self.title(), text, device, file)
     }
 
     pub fn set(&mut self, mut body: Body) {
@@ -229,6 +243,7 @@ impl Notice {
             Body::Path { device, .. } => trf("Connection to {device}", &[("device", device)]),
             Body::Advice { title, .. } => title.clone(),
             Body::Request { .. } => tr("Terminal request (SSH)").into(),
+            Body::Trust(q) => q.title.into(),
             Body::Terminal { ids, .. } if !ids.is_empty() => tr("Terminal open (SSH)").into(),
             Body::Terminal { .. } => tr("Terminal closed (SSH)").into(),
             _ => "retail".into(),
@@ -250,27 +265,12 @@ impl Notice {
             Body::Busy { text, .. }
             | Body::Done { text, .. }
             | Body::Path { text, .. }
-            | Body::Advice { text, .. } => text.clone(),
+            | Body::Advice { text, .. }
+            | Body::Trust(Question { text, .. }) => text.clone(),
             Body::Request {
-                name,
-                renamed,
-                guest,
-                ..
-            } => {
-                let mut text = trf(
-                    if *renamed {
-                        "{device} wants to open a terminal here. It has the name of a device you allowed or blocked before, but is a different one. Allow it only if you set it up anew."
-                    } else {
-                        "{device} wants to open a terminal here, in which it can do all that you can on this computer. \"Allow\" is for this one time."
-                    },
-                    &[("device", name)],
-                );
-                if *guest {
-                    text += " ";
-                    text += tr("It is not one of your own devices.");
-                }
-                text
-            }
+                request,
+                always_own,
+            } => retail_client::words::terminal_request(request, *always_own),
             Body::Terminal { name, ids } => trf(
                 if ids.is_empty() {
                     "{device} had a terminal open on this computer. It is closed now."
@@ -287,19 +287,23 @@ impl Notice {
             .into_iter()
             // Enough for the longest request with the longest name, whose last
             // words matter
-            .take(12)
+            .take(16)
             .collect()
     }
 
     /// Whether it waits for an answer
     pub fn asks(&self) -> bool {
-        matches!(self.body, Body::Offer { .. } | Body::Request { .. })
+        matches!(
+            self.body,
+            Body::Offer { .. } | Body::Request { .. } | Body::Trust(_)
+        )
     }
 
     fn has_buttons(&self) -> bool {
         match &self.body {
             Body::Done { file, .. } => file.is_some(),
             Body::Terminal { ids, .. } => !ids.is_empty(),
+            Body::Trust(q) => !q.choices.is_empty(),
             _ => self.asks(),
         }
     }
@@ -316,8 +320,15 @@ impl Notice {
         if self.has_buttons() {
             h += 12.0 + BUTTON_H;
         }
-        if let Body::Request { .. } = self.body {
-            // Two rows
+        if self.code().is_some() {
+            h += CODE_H;
+        }
+        let second_row = match &self.body {
+            Body::Request { request, .. } => !request.outdated,
+            Body::Trust(q) => q.choices.len() > 2,
+            _ => false,
+        };
+        if second_row {
             h += 8.0 + BUTTON_H;
         }
         (h + PAD).max(PAD * 2.0 + LOGO)
@@ -383,6 +394,11 @@ impl Notice {
                 None,
             );
             y += LINE_H;
+        }
+        if let Some(code) = self.code() {
+            let (px, w) = (26.0, Weight::Semibold);
+            c.text(code, TEXT_X, y + 31.0, px, w, t.text, None);
+            y += CODE_H;
         }
 
         match &self.body {
@@ -456,8 +472,9 @@ impl Notice {
                     Action::Show(file),
                 );
             }
-            Body::Request { id, device, .. } => {
-                let (id, device) = (*id, *device);
+            Body::Request { request, .. } => {
+                let (id, device) = (request.id, request.node_key);
+                let shown = if request.outdated { 2 } else { 4 };
                 let answers = [
                     (tr("Block"), Answer::Block),
                     (tr("Don't allow"), Answer::No),
@@ -465,12 +482,27 @@ impl Notice {
                     (tr("Allow"), Answer::Allow),
                 ];
                 let bw = (WIDTH - TEXT_X - PAD - 8.0) / 2.0;
-                for (i, (label, answer)) in answers.into_iter().enumerate() {
+                for (i, (label, answer)) in answers.into_iter().take(shown).enumerate() {
                     let x = TEXT_X + (i % 2) as f32 * (bw + 8.0);
                     let y = y + (i / 2) as f32 * (BUTTON_H + 8.0);
                     let (main, what) =
                         (answer == Answer::Allow, Action::Answer(id, device, answer));
                     self.button(&mut c, &t, label, x, y + 12.0, bw, main, what);
+                }
+            }
+            Body::Trust(q) => {
+                let choices = q.choices.clone();
+                let half = (WIDTH - TEXT_X - PAD - 8.0) / 2.0;
+                let odd = choices.len() % 2;
+                for (i, choice) in choices.into_iter().enumerate() {
+                    // One left over takes the whole of the first row
+                    let (x, bw) = match (i, odd) {
+                        (0, 1) => (TEXT_X, 2.0 * half + 8.0),
+                        _ => (TEXT_X + ((i + odd) % 2) as f32 * (half + 8.0), half),
+                    };
+                    let y = y + 12.0 + ((i + odd) / 2) as f32 * (BUTTON_H + 8.0);
+                    let what = Action::Trust(choice.then);
+                    self.button(&mut c, &t, choice.label, x, y, bw, choice.main, what);
                 }
             }
             Body::Terminal { ids, .. } if !ids.is_empty() => {
@@ -599,21 +631,27 @@ mod tests {
         assert!(n.expires.is_some());
     }
 
+    fn asks(id: u64, node_key: Key, code: Option<&str>) -> Body {
+        Body::Request {
+            request: SshRequest {
+                id,
+                node_key,
+                name: "laptop".into(),
+                renamed: true,
+                guest: false,
+                path: None,
+                code: code.map(str::to_string),
+                outdated: false,
+            },
+            always_own: false,
+        }
+    }
+
     #[test]
     fn a_request_for_a_terminal_has_four_answers() {
         let fonts = Fonts::load().unwrap();
         let device = Key([5; 32]);
-        let mut n = Notice::new(
-            "ssh-request-3".into(),
-            Body::Request {
-                id: 3,
-                device,
-                name: "laptop".into(),
-                renamed: true,
-                guest: false,
-            },
-            false,
-        );
+        let mut n = Notice::new("ssh-request-3".into(), asks(3, device, None), false);
         assert!(n.asks() && n.expires.is_none());
         let h = n.height(&fonts);
         let mut pix = Pixmap::new(WIDTH as u32, h as u32).unwrap();
@@ -636,41 +674,66 @@ mod tests {
         n.placed(1.0, 9.0, 3.0);
         assert!(allow(&n).is_none() && n.settles().is_some());
         // The same device asks again, or another one does
-        let asks = |id, device| Body::Request {
-            id,
-            device,
-            name: "laptop".into(),
-            renamed: true,
-            guest: false,
-        };
         n.settled = Instant::now();
-        n.set(asks(4, device));
+        n.set(asks(4, device, None));
         assert!(n.settles().is_none(), "nothing has changed");
-        n.set(asks(5, Key([6; 32])));
+        n.set(asks(5, Key([6; 32]), None));
         assert!(n.settles().is_some());
+        // Another code is to be compared anew
+        n.set(asks(5, Key([6; 32]), Some("7K3 M9P")));
+        n.settled = Instant::now();
+        n.set(asks(6, Key([6; 32]), Some("7K3 M9Q")));
+        assert!(n.settles().is_some());
+        assert!(n.height(&fonts) > h);
+    }
+
+    #[test]
+    fn without_a_code_there_is_nothing_to_allow() {
+        let fonts = Fonts::load().unwrap();
+        let mut body = asks(3, Key([5; 32]), None);
+        if let Body::Request { request, .. } = &mut body {
+            request.outdated = true;
+        }
+        let mut n = Notice::new("ssh-request-3".into(), body, false);
+        let h = n.height(&fonts);
+        let mut pix = Pixmap::new(WIDTH as u32, h as u32).unwrap();
+        n.render(&fonts, &mut pix, 1.0);
+        let answers = n.regions.iter().filter_map(|(_, a)| match a {
+            Action::Answer(.., a) => Some(*a),
+            _ => None,
+        });
+        assert!(answers.eq([Answer::Block, Answer::No]));
     }
 
     /// What it says of a guest's device comes last, and is not cut off
     #[test]
     fn a_request_says_that_the_device_is_a_guest_s() {
         let fonts = Fonts::load().unwrap();
-        let last = |renamed, guest| {
+        let last = |renamed, guest, code: Option<&str>, outdated| {
             let body = Body::Request {
-                id: 1,
-                device: Key([5; 32]),
-                name: "a-name-as-long-as-a-name-can-be-in-this-network-63-characters-x".into(),
-                renamed,
-                guest,
+                request: SshRequest {
+                    id: 1,
+                    node_key: Key([5; 32]),
+                    name: "a-name-as-long-as-a-name-can-be-in-this-network-63-characters-x".into(),
+                    renamed,
+                    guest,
+                    path: Some(PathReason::PunchFailed),
+                    code: code.map(str::to_string),
+                    outdated,
+                },
+                always_own: true,
             };
             let n = Notice::new("ssh-request-1".into(), body, false);
             let said = tr("It is not one of your own devices.");
-            assert_eq!(n.text().ends_with(said), guest);
+            assert_eq!(n.text().contains(said), guest);
             // All of it, wherever this system's font breaks the lines
-            let whole = |t: &str| t.replace(' ', "");
+            let whole = |t: &str| t.replace([' ', '\n'], "");
             assert_eq!(whole(&n.lines(&fonts).concat()), whole(&n.text()));
         };
         for (renamed, guest) in [(false, false), (false, true), (true, false), (true, true)] {
-            last(renamed, guest);
+            last(renamed, guest, None, false);
+            last(renamed, guest, Some("7K3 M9P"), false);
+            last(renamed, guest, None, true);
         }
     }
 

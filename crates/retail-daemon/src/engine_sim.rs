@@ -98,6 +98,16 @@ impl Side {
         self.netmap(me, &[peer]);
     }
 
+    /// An app on this device sends the packet
+    pub fn sends(&self, from: u8, to: u8, seq: u64) {
+        self.app.send(&packet(from, to, seq, 100)).unwrap();
+    }
+
+    /// Whether the packet arrives at this device's system
+    pub fn gets(&self, seq: u64, within: Duration) -> bool {
+        tokio::task::block_in_place(|| wait_for(&self.app, seq, within))
+    }
+
     /// A netmap without anyone else
     fn leave(&self, me: Node) {
         self.netmap(me, &[]);
@@ -203,6 +213,10 @@ async fn long_junk_stops_nothing() {
     }));
 }
 
+/// How much longer the server's relay takes than the UDP line, as it does for
+/// devices near each other
+const RELAY_DETOUR: Duration = Duration::from_millis(30);
+
 /// Joins two devices by what can fail: a UDP line that can be cut in either
 /// direction, and the server's relay
 struct Line {
@@ -253,12 +267,22 @@ impl Line {
         let mut out = from.engine.take_relay_out().unwrap();
         from.engine.control_connected.store(true, Ordering::Relaxed);
         let (key, to) = (from.engine.public.to_bytes(), to.engine.clone());
+        let (tx, mut detour) = mpsc::unbounded_channel();
         tokio::spawn(async move {
-            let mut rx = RelayRx::new();
-            while let Some(mut frame) = out.recv().await {
-                frame[..32].copy_from_slice(&key);
-                to.receive_relay(&frame, &mut rx).await;
-            }
+            let send = async {
+                while let Some(frame) = out.recv().await {
+                    let _ = tx.send((Instant::now() + RELAY_DETOUR, frame));
+                }
+            };
+            let deliver = async {
+                let mut rx = RelayRx::new();
+                while let Some((at, mut frame)) = detour.recv().await {
+                    tokio::time::sleep_until(at.into()).await;
+                    frame[..32].copy_from_slice(&key);
+                    to.receive_relay(&frame, &mut rx).await;
+                }
+            };
+            tokio::join!(send, deliver);
         })
     }
 

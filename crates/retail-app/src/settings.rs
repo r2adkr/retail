@@ -23,12 +23,13 @@ use retail_client::config::{Config, ThemePref};
 use retail_client::i18n::{LangPref, tr, trf};
 use retail_client::local;
 use retail_client::single::{self, Ask};
+use retail_client::trust;
 use retail_client::words::{self, bytes, duration};
 use retail_proto::Key;
 use retail_proto::api::{
     BackendState, PortState, PrefsRequest, SavedServer, ServerSelect, SshAccess, SshAction,
     SshAnswer, SshDevice, SshDeviceRequest, SshKnown, SshRequest, SshSession, SshStatus,
-    SshUnavailable, StatusResponse, UpRequest,
+    SshUnavailable, StatusResponse, TrustAction, TrustAsk, TrustRequest, TrustStatus, UpRequest,
 };
 
 use crate::server::{
@@ -54,6 +55,7 @@ pub struct Changed(pub StatusResponse);
 enum Part {
     Connection,
     Device,
+    Trust,
     Ssh,
     General,
     Usage,
@@ -97,20 +99,24 @@ struct Shape {
     on: bool,
     mine: bool,
     failed: bool,
-    hint: bool,
+    /// Requests say something else with it
+    own: bool,
     /// The requests: one that comes again looks the same
-    asking: Vec<(Key, String, bool, bool)>,
+    asking: Vec<(Key, String, bool, Option<String>)>,
     open: Vec<u64>,
     devices: Vec<Key>,
+    /// What the server changed and waits, or was refused
+    trust: Vec<(Key, TrustAsk)>,
 }
 
 impl Shape {
     /// Whether any button may be where another was. With less on it a page
     /// that is scrolled to its end moves down as a whole.
     fn moved(&self, before: &Shape) -> bool {
-        let others = |s: &Shape| (s.on, s.mine, s.failed, s.hint);
+        let others = |s: &Shape| (s.on, s.mine, s.failed, s.own);
         others(self) != others(before)
             || self.asking != before.asking
+            || self.trust != before.trust
             || self.open.len() < before.open.len()
             || self.devices.len() < before.devices.len()
     }
@@ -222,17 +228,26 @@ impl Settings {
 
     /// After anything that may have moved the buttons on the terminals' page
     fn settle(&mut self, moved: bool, cx: &mut Context<Self>) {
-        let shape = self.ssh().map_or(Shape::default(), |s| Shape {
+        let mut shape = self.ssh().map_or(Shape::default(), |s| Shape {
             on: s.on,
             mine: Self::is_mine(s),
             failed: self.ssh_failed.is_some(),
-            hint: s.always_own && words::blocks(s),
+            own: s.always_own,
             asking: (s.requests.iter())
-                .map(|r| (r.node_key, r.name.clone(), r.renamed, r.guest))
+                .map(|r| {
+                    let more = r.renamed || r.guest;
+                    (r.node_key, r.name.clone(), more, r.code.clone())
+                })
                 .collect(),
             open: s.sessions.iter().map(|t| t.id).collect(),
             devices: s.devices.iter().map(|d| d.node_key).collect(),
+            ..Shape::default()
         });
+        if let Some(t) = self.trust() {
+            let all = t.requests.iter().chain(&t.refused);
+            shape.trust = all.map(|r| (r.node_key, r.ask)).collect();
+            shape.failed = self.ssh_failed.is_some();
+        }
         let before = std::mem::replace(&mut self.shape, shape);
         if !self.settled.moved(&self.shape, &before, moved) {
             return;
@@ -253,10 +268,19 @@ impl Settings {
         }
     }
 
+    /// To what the server changed
+    pub fn show_trust(&mut self, cx: &mut Context<Self>) {
+        if self.has(Part::Trust) {
+            self.part = Part::Trust;
+            self.settle(true, cx);
+            cx.notify();
+        }
+    }
+
     /// Whether terminals open in the account this app runs in, which is then
     /// the one that may allow them
     fn is_mine(ssh: &SshStatus) -> bool {
-        ssh.account_id == local::user_id()
+        local::is_mine(ssh)
     }
 
     /// The page opens: with the form in place while this device is in no
@@ -310,9 +334,19 @@ impl Settings {
     fn has(&self, part: Part) -> bool {
         match part {
             Part::Device => self.logged_in(),
+            // Only while there is something to decide, or to change one's
+            // mind about
+            Part::Trust => {
+                self.logged_in()
+                    && (self.trust()).is_some_and(|t| t.requests.len() + t.refused.len() > 0)
+            }
             Part::Ssh => self.logged_in() && self.ssh().is_some(),
             _ => true,
         }
+    }
+
+    fn trust(&self) -> Option<&TrustStatus> {
+        self.status.as_ref()?.trust.as_ref()
     }
 
     fn ssh(&self) -> Option<&SshStatus> {
@@ -355,6 +389,9 @@ impl Settings {
             let answer = cx
                 .background_executor()
                 .spawn(async move {
+                    if path.starts_with("/ssh/") {
+                        return retail_client::access::post(api(), &path, &body, WAIT);
+                    }
                     local::call::<StatusResponse>(api(), "POST", &path, Some(&body), WAIT)
                 })
                 .await;
@@ -396,6 +433,28 @@ impl Settings {
                     this.settle(false, cx);
                 }
                 r => said(r, None, cx),
+            }
+        });
+    }
+
+    /// Decides about something the server changed
+    fn tell_trust(&mut self, action: TrustAction, cx: &mut Context<Self>) {
+        let allows = matches!(action, TrustAction::Answer { on: true, .. });
+        if allows && std::mem::replace(&mut self.allowing, true) {
+            return;
+        }
+        self.ssh_failed = None;
+        self.settle(false, cx);
+        self.post("/trust".into(), action, cx, move |this, r, cx| {
+            if allows {
+                this.allowing = false;
+            }
+            if let Err(e) = r {
+                if this.part != Part::Trust {
+                    return cx.emit(Said(e, true));
+                }
+                this.ssh_failed = Some(e);
+                this.settle(false, cx);
             }
         });
     }
@@ -584,9 +643,11 @@ impl Settings {
     fn sidebar(&self, c: Colors, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let update = self.status.as_ref().is_some_and(|s| s.update.available);
         let asking = self.status.as_ref().is_some_and(asks_for_terminal);
+        let waiting = self.status.as_ref().is_some_and(trust::asks);
         let parts = [
             (Part::Connection, IconName::Globe, tr("Connection")),
             (Part::Device, IconName::HardDrive, tr("This device")),
+            (Part::Trust, IconName::CircleCheck, tr("Server changes")),
             (Part::Ssh, IconName::SquareTerminal, "SSH"),
             (Part::General, IconName::Palette, tr("General")),
             (Part::Usage, IconName::ChartPie, tr("Usage")),
@@ -600,7 +661,12 @@ impl Settings {
                     .debug_selector(move || format!("set-{part:?}"))
                     .when(self.part == part, |d| d.bg(c.accent.opacity(0.14)))
                     .when(
-                        part == Part::About && update || part == Part::Ssh && asking,
+                        match part {
+                            Part::About => update,
+                            Part::Ssh => asking,
+                            Part::Trust => waiting,
+                            _ => false,
+                        },
                         |d| d.child(div().flex_1()).child(dot(c.accent)),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -949,6 +1015,77 @@ impl Settings {
         rows
     }
 
+    /// What the network's server changed
+    fn changes(&self, c: Colors, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let Some(t) = self.trust() else {
+            return Vec::new();
+        };
+        let about =
+            (!t.requests.is_empty()).then(|| tr("This holds only once you allow it.").to_string());
+        let mut out = vec![title(tr("Server changes"), about, c).into_any_element()];
+        if let Some(e) = &self.ssh_failed {
+            let shown = notice(e.clone(), c.red).debug_selector(|| "trust-failed".into());
+            out.push(shown.into_any_element());
+        }
+        if !t.requests.is_empty() {
+            let rows = t.requests.iter().map(|r| self.change(r, cx)).collect();
+            out.push(table([], rows, c).into_any_element());
+        }
+        if !t.refused.is_empty() {
+            let rows = t.refused.iter().map(|r| {
+                let (name, what) = trust::refused(r);
+                let allow = self
+                    .trust_button(r, tr("Allow"), true, cx)
+                    .small()
+                    .outline();
+                row(c)
+                    .child(two_lines(name, what, c))
+                    .child(allow)
+                    .into_any_element()
+            });
+            let part = div()
+                .mt_2()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(div().font_weight(FontWeight::SEMIBOLD).child(tr("Refused")))
+                .child(table([], rows.collect(), c));
+            out.push(part.into_any_element());
+        }
+        out
+    }
+
+    fn trust_button(
+        &self,
+        r: &TrustRequest,
+        label: &'static str,
+        on: bool,
+        cx: &mut Context<Self>,
+    ) -> Button {
+        let id = format!("trust-{}-{:?}-{on}", r.name, r.ask);
+        let action = trust::answer(r, on);
+        Button::new(SharedString::from(id.clone()))
+            .debug_selector(move || id.clone())
+            .label(label)
+            .disabled(self.settled.waits() || self.allowing)
+            .on_click(cx.listener(move |this, _, _, cx| this.tell_trust(action.clone(), cx)))
+    }
+
+    /// Also in a notice of the tray app
+    fn change(&self, r: &TrustRequest, cx: &mut Context<Self>) -> AnyElement {
+        let q = trust::question(r);
+        let no = self.trust_button(r, tr("Don't allow"), false, cx).outline();
+        let yes = self.trust_button(r, tr("Allow"), true, cx).primary();
+        div()
+            .p_4()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(prose(q.text).text_sm())
+            .child(div().flex().justify_end().gap_2().child(no).child(yes))
+            .into_any_element()
+    }
+
     /// Terminals other devices open on this one
     fn terminals(&self, s: &StatusResponse, c: Colors, cx: &mut Context<Self>) -> Vec<AnyElement> {
         let head = title("SSH", None, c).into_any_element();
@@ -996,11 +1133,7 @@ impl Settings {
             out.push(Self::switch_row(
                 "ssh-own",
                 tr("Always allow SSH from my devices"),
-                div()
-                    .child(prose(tr("Devices you add later are not asked about either. The network's server says which ones are yours, so turn this on only if you trust it.")))
-                    .when(ssh.always_own && words::blocks(ssh), |d| {
-                        d.child(prose(tr("A device is blocked, so new ones are still asked about.")).mt_1())
-                    })
+                prose(tr("Each is asked about on this computer the first time, and not after that. What the network's server says is not enough to let one in."))
                     .into_any_element(),
                 Switch::new("ssh-own")
                     .checked(ssh.always_own)
@@ -1060,16 +1193,8 @@ impl Settings {
         c: Colors,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let text = if r.renamed {
-            "{device} wants to open a terminal here. It has the name of a device you allowed or blocked before, but is a different one. Allow it only if you set it up anew."
-        } else {
-            "{device} wants to open a terminal here, in which it can do all that you can on this computer. \"Allow\" is for this one time."
-        };
-        let mut text = trf(text, &[("device", &r.name)]);
-        if r.guest {
-            text += " ";
-            text += tr("It is not one of your own devices.");
-        }
+        let always_own = self.ssh().is_some_and(|s| s.always_own);
+        let text = words::terminal_request(r, always_own);
         let (id, node_key) = (r.id, r.node_key);
         let moved = self.settled.waits();
         let answer = |allow: bool, always: bool, label: &'static str, cx: &mut Context<Self>| {
@@ -1102,6 +1227,15 @@ impl Settings {
             .flex_col()
             .gap_3()
             .child(prose(text).text_sm())
+            .when_some(r.code.clone(), |d, code| {
+                d.child(
+                    div()
+                        .debug_selector(|| "ssh-code".into())
+                        .text_2xl()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(code),
+                )
+            })
             .when(!mine, |d| {
                 let text =
                     "Terminals open in another account, and only that account can allow this.";
@@ -1114,7 +1248,7 @@ impl Settings {
                     .gap_2()
                     .child(block)
                     .child(answer(false, false, tr("Don't allow"), cx).outline())
-                    .when(mine && on, |d| {
+                    .when(mine && on && !r.outdated, |d| {
                         d.child(answer(true, true, tr("Always allow"), cx).outline())
                             .child(answer(true, false, tr("Allow"), cx).primary())
                     }),
@@ -1168,7 +1302,7 @@ impl Settings {
         let (state, color) = match d.state {
             SshKnown::Allowed => (tr("Allowed"), c.accent),
             SshKnown::Blocked => (tr("Blocked"), c.red),
-            SshKnown::Own => (tr("Let in as one of my devices"), c.accent),
+            SshKnown::Own => (tr("Allowed as one of my devices"), c.accent),
             SshKnown::Ask => (tr("Asked about the next time"), c.gray),
         };
         let about = match d.last_used {
@@ -1181,14 +1315,21 @@ impl Settings {
             None => state.into(),
         };
         // Allowing, or no longer refusing, is for that account only
+        let again = match d.state {
+            SshKnown::Ask => tr("Remove from this list"),
+            _ => tr("Ask again next time"),
+        };
         let actions = [
             (tr("Always allow"), SshAction::Allow),
-            (tr("Ask again next time"), SshAction::Forget),
+            (again, SshAction::Forget),
             (tr("Block"), SshAction::Block),
         ];
         let actions = actions.into_iter().filter(|(_, action)| match action {
-            SshAction::Allow => mine && on && matches!(d.state, SshKnown::Blocked | SshKnown::Ask),
-            SshAction::Forget => d.state != SshKnown::Ask && (mine || d.state != SshKnown::Blocked),
+            SshAction::Allow => {
+                let not_yet = matches!(d.state, SshKnown::Blocked | SshKnown::Ask);
+                mine && on && d.confirmed && not_yet
+            }
+            SshAction::Forget => mine || d.state != SshKnown::Blocked,
             _ => d.state != SshKnown::Blocked,
         });
         let actions: Vec<_> = actions.collect();
@@ -1444,6 +1585,7 @@ impl Render for Settings {
             Some(s) => match self.part {
                 Part::Connection => self.connection(c, cx),
                 Part::Device => self.device(&s, c, cx),
+                Part::Trust => self.changes(c, cx),
                 Part::Ssh => self.terminals(&s, c, cx),
                 Part::General => self.general(c, cx),
                 Part::Usage => self.usage(&s, c),

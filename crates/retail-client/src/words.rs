@@ -1,7 +1,7 @@
 //! What a status says, in words and in the user's language.
 
 use retail_proto::api::{
-    BackendState, FailReason, PathReason, PeerStatus, SshKnown, SshStatus, SshUnavailable,
+    BackendState, FailReason, PathReason, PeerStatus, SshRequest, SshStatus, SshUnavailable,
     StatusResponse, UpdateStage, UpdateStatus,
 };
 
@@ -38,6 +38,13 @@ pub fn status_line(s: &StatusResponse) -> (&'static str, Tone) {
 
 /// How another device is reached
 pub fn path_line(s: &StatusResponse, p: &PeerStatus) -> (String, Tone) {
+    if p.held {
+        return match crate::trust::blocked(s, &p.node_key) {
+            true => (tr("Blocked").to_string(), Tone::Off),
+            false if p.online => (tr("Not allowed yet").to_string(), Tone::Fair),
+            false => (tr("Not allowed yet").to_string(), Tone::Off),
+        };
+    }
     let relayed = p.path.as_deref() == Some("relay");
     match (p.online, p.endpoint) {
         (_, Some(_)) => (tr("Direct").to_string(), Tone::Good),
@@ -176,21 +183,66 @@ pub fn ssh(s: &SshStatus) -> String {
         }
         (Some(_), ..) => tr("This needs systemd.").into(),
         (None, true, Some(account)) => trf(
-            // With one blocked, new ones are asked about all the same
-            if s.always_own && !blocks(s) {
-                "They open as {account}. My devices are not asked about."
-            } else {
-                "They open as {account}. New devices are asked about."
-            },
+            "They open as {account}. New devices are asked about.",
             &[("account", account)],
         ),
         _ => tr("Other devices can then ask for one here.").into(),
     }
 }
 
-/// Whether a device is blocked from opening terminals here
-pub fn blocks(s: &SshStatus) -> bool {
-    (s.devices.iter()).any(|d| d.state == SshKnown::Blocked)
+/// Where a device is, as far as this one can tell by itself: to be
+/// translated. Through a relay it could be anywhere.
+pub fn place(path: Option<PathReason>) -> Option<&'static str> {
+    Some(match path? {
+        PathReason::Lan => "same network",
+        PathReason::Internet => "another network",
+        PathReason::PeerOffline | PathReason::Connecting => return None,
+        PathReason::DirectLost
+        | PathReason::OneWay
+        | PathReason::UdpBlockedHere
+        | PathReason::PeerNoAddress
+        | PathReason::PunchFailed => "through a relay",
+    })
+}
+
+/// A device's name, with where it is if that is known
+pub fn located(name: &str, path: Option<PathReason>) -> String {
+    match place(path) {
+        Some(p) => trf(
+            "{device} ({place})",
+            &[("device", &name), ("place", &tr(p))],
+        ),
+        None => name.into(),
+    }
+}
+
+/// What a device that wants a terminal here is told of with. The code, if
+/// there is one, is to be shown right after it. `always_own`: the user's own
+/// devices are asked about only once.
+pub fn terminal_request(r: &SshRequest, always_own: bool) -> String {
+    let device = located(&r.name, r.path);
+    let text = if r.outdated {
+        "{device} wants to open a terminal here, but shows no code to compare, so it cannot be allowed. Update retail on that device first."
+    } else if r.renamed {
+        "{device} wants to open a terminal here. It has the name of a device you allowed or blocked before, but is a different one. Allow it only if you set it up anew."
+    } else {
+        "{device} wants to open a terminal on this computer."
+    };
+    let mut text = trf(text, &[("device", &device)]);
+    if always_own && !r.guest && !r.outdated {
+        text += " ";
+        text += tr("Once allowed, it is not asked about again, as one of your devices.");
+    }
+    if r.guest {
+        text += " ";
+        text += tr("It is not one of your own devices.");
+    }
+    if r.code.is_some() {
+        text += "\n";
+        let same = "Allow it only if the code on {device} is the same:";
+        text += &trf(same, &[("device", &r.name)]);
+    }
+    text
 }
 
 /// The exit node in use (hostname) and whether it is unreachable
@@ -391,5 +443,32 @@ mod tests {
         assert_eq!(shown.chars().count(), 61);
         let wide = format!("{}.app", "가".repeat(190));
         assert!(file_name(&wide).ends_with("가.app"));
+    }
+
+    #[test]
+    fn a_request_says_where_the_device_is() {
+        let mut r = SshRequest {
+            id: 1,
+            node_key: retail_proto::Key([1; 32]),
+            name: "laptop".into(),
+            renamed: false,
+            guest: false,
+            path: Some(PathReason::Lan),
+            code: Some("7K3 M9P".into()),
+            outdated: false,
+        };
+        assert_eq!(
+            terminal_request(&r, false),
+            "laptop (same network) wants to open a terminal on this computer.\n\
+             Allow it only if the code on laptop is the same:"
+        );
+        r.path = Some(PathReason::PunchFailed);
+        assert!(terminal_request(&r, false).starts_with("laptop (through a relay) wants"));
+        // Not known, or let in before: nothing is made up
+        (r.path, r.code) = (Some(PathReason::Connecting), None);
+        assert_eq!(
+            terminal_request(&r, false),
+            "laptop wants to open a terminal on this computer."
+        );
     }
 }

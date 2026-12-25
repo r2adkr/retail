@@ -34,7 +34,22 @@ pub struct Net {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Account {
     pub name: String,
+    /// Not on Windows
     pub uid: u32,
+    /// What Windows knows it by
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sid: Option<String>,
+}
+
+impl Account {
+    /// The name to log in with. One that is not plain, as Windows allows,
+    /// stays here: the server knows only one account, whatever it is called.
+    pub fn login(&self) -> &str {
+        match super::wire::plain_account(&self.name) {
+            true => &self.name,
+            false => "user",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -46,6 +61,10 @@ pub struct Known {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub decided_as: Option<String>,
     pub state: SshKnown,
+    /// The user has let this key in, having compared the code that both
+    /// devices showed. Until then its name is only what the server says.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub confirmed: bool,
     #[serde(default)]
     pub last_used: Option<i64>,
 }
@@ -86,14 +105,12 @@ impl Net {
         if !self.on || !peer.may_ask || known == Some(SshKnown::Blocked) {
             return Verdict::Refuse;
         }
+        // Whose a device is, only the server says. So that alone lets nobody
+        // in: the user has said so once, for this key.
         let own = self.always_own && peer.own;
-        // A blocked device could join the network again and be a new own one.
-        // So while one is blocked, those not seen here before are asked about.
-        let blocks = || (self.devices.iter()).any(|d| d.state == SshKnown::Blocked);
         match known {
             Some(SshKnown::Allowed) => Verdict::Open,
             Some(SshKnown::Own) if own => Verdict::Open,
-            None if own && !blocks() => Verdict::Open,
             _ => Verdict::Ask,
         }
     }
@@ -112,6 +129,8 @@ impl Net {
             name: name.to_string(),
             decided_as,
             state,
+            confirmed: before.as_ref().is_some_and(|d| d.confirmed)
+                || matches!(state, SshKnown::Allowed | SshKnown::Own),
             last_used: before.and_then(|d| d.last_used),
         });
     }
@@ -124,31 +143,52 @@ impl Net {
         self.set(key, name, SshKnown::Allowed);
     }
 
+    /// Whether letting this one in once is enough
+    pub fn once_for_all(&self, peer: &SshPeer) -> bool {
+        self.always_own && peer.own
+    }
+
+    /// The user has let it in, and does so with all of their own devices
+    pub fn allow_own(&mut self, key: Key, name: &str) {
+        self.set(key, name, SshKnown::Own);
+    }
+
     pub fn block(&mut self, key: Key, name: &str) {
         self.set(key, name, SshKnown::Blocked);
     }
 
-    /// The next time it is asked about, also as one of the own devices
+    /// The next time it is asked about, as if it had never been here
     pub fn forget(&mut self, key: &Key) {
-        match self.known(key).cloned() {
-            Some(d) if self.always_own => self.set(*key, &d.name, SshKnown::Ask),
-            _ => self.devices.retain(|d| d.key != *key),
+        self.devices.retain(|d| d.key != *key);
+    }
+
+    pub fn confirmed(&self, key: &Key) -> bool {
+        self.known(key).is_some_and(|d| d.confirmed)
+    }
+
+    /// Let in for once: it is asked about again, but without a code
+    pub fn confirm(&mut self, key: Key, name: &str) {
+        if self.known(&key).is_none() {
+            self.set(key, name, SshKnown::Ask);
+        }
+        if let Some(d) = self.devices.iter_mut().find(|d| d.key == key) {
+            d.confirmed = true;
         }
     }
 
     pub fn always_own(&mut self, on: bool) {
         self.always_own = on;
         if !on {
-            self.devices
-                .retain(|d| matches!(d.state, SshKnown::Allowed | SshKnown::Blocked));
+            for d in &mut self.devices {
+                if d.state == SshKnown::Own {
+                    d.state = SshKnown::Ask;
+                }
+            }
         }
     }
 
     /// It opens a terminal now
     pub fn used(&mut self, peer: &SshPeer, at: i64) {
-        if self.known(&peer.key).is_none() && self.verdict(peer) == Verdict::Open {
-            self.set(peer.key, &peer.name, SshKnown::Own);
-        }
         if let Some(d) = self.devices.iter_mut().find(|d| d.key == peer.key) {
             d.last_used = Some(at);
             if d.name != peer.name {
@@ -165,7 +205,7 @@ impl Net {
         let far = |n: &Net, key: &Key| match n.known(key).map(|d| d.state) {
             Some(SshKnown::Blocked) => 0,
             Some(SshKnown::Allowed) => 3,
-            Some(SshKnown::Own) | None if n.always_own => 2,
+            Some(SshKnown::Own) if n.always_own => 2,
             _ => 1,
         };
         let devices = self.devices.iter().chain(&before.devices);
@@ -224,7 +264,7 @@ pub struct Store {
 impl Store {
     /// A file that cannot be read allows nobody
     pub fn load(path: PathBuf) -> Self {
-        let nets = match std::fs::read(&path) {
+        let mut nets: BTreeMap<String, Net> = match std::fs::read(&path) {
             Ok(b) => serde_json::from_slice(&b).unwrap_or_else(|e| {
                 tracing::warn!(
                     "reading {}: {e}; nobody may open a terminal",
@@ -234,6 +274,15 @@ impl Store {
             }),
             Err(_) => BTreeMap::new(),
         };
+        for n in nets.values_mut() {
+            // Up to 1.6 there was no code. Whom the user had allowed stays
+            // allowed; an own one may have got in without a question.
+            n.devices
+                .retain(|d: &Known| d.confirmed || d.state != SshKnown::Own);
+            for d in &mut n.devices {
+                d.confirmed |= d.state == SshKnown::Allowed;
+            }
+        }
         Store { path, nets }
     }
 
@@ -307,6 +356,7 @@ mod tests {
         Account {
             name: format!("user{uid}"),
             uid,
+            sid: None,
         }
     }
 
@@ -326,6 +376,7 @@ mod tests {
         };
         assert_eq!(n.verdict(&renewed), Verdict::Ask, "the key counts");
         assert!(n.renamed(&renewed) && !n.renamed(&mine));
+        assert!(!n.once_for_all(&mine));
         // Also once the first is here under another name, which the server
         // could give it for a moment
         let mut moved = n.clone();
@@ -340,6 +391,8 @@ mod tests {
         assert_eq!(moved.known(&mine.key).unwrap().decided_as, None);
 
         n.always_own(true);
+        assert_eq!(n.verdict(&renewed), Verdict::Ask, "the server's word");
+        n.allow_own(renewed.key, &renewed.name);
         assert_eq!(n.verdict(&renewed), Verdict::Open);
         let friend = peer(4, false, true);
         assert_eq!(n.verdict(&friend), Verdict::Ask, "only the own ones");
@@ -353,33 +406,52 @@ mod tests {
         assert_eq!(n.verdict(&peer(2, false, false)), Verdict::Refuse);
     }
 
-    /// Lost and blocked, it could join the network once more with the invite
-    /// it still has
+    /// Which devices are the user's own, the server says. One that is taken
+    /// over, or lies, could add a device and call it that.
     #[test]
-    fn a_blocked_device_does_not_come_back_as_a_new_one() {
-        let (seen, lost, new) = (
-            peer(2, true, true),
-            peer(3, true, true),
-            peer(4, true, true),
-        );
+    fn the_servers_word_lets_nobody_in() {
+        let (seen, new) = (peer(2, true, true), peer(4, true, true));
         let mut n = Net::default();
         n.turn_on(account(501));
         n.always_own(true);
+        assert_eq!(n.verdict(&seen), Verdict::Ask);
         n.used(&seen, 1);
-        n.used(&lost, 2);
-        assert_eq!(n.known(&seen.key).unwrap().state, SshKnown::Own);
-        assert_eq!(n.verdict(&new), Verdict::Open);
-        n.block(lost.key, &lost.name);
+        assert_eq!(n.verdict(&seen), Verdict::Ask, "nor having been here");
+        assert!(n.once_for_all(&seen));
+        n.allow_own(seen.key, &seen.name);
+        assert_eq!(n.verdict(&seen), Verdict::Open);
         assert_eq!(n.verdict(&new), Verdict::Ask);
-        assert_eq!(n.verdict(&seen), Verdict::Open, "nothing new about it");
-        n.used(&new, 3);
-        assert!(n.known(&new.key).is_none(), "only what was let in");
-        n.allow(new.key, &new.name);
-        assert_eq!(n.verdict(&new), Verdict::Open);
+        let left = peer(2, false, true);
+        assert_eq!(n.verdict(&left), Verdict::Ask, "no longer an own one");
+        assert!(!n.once_for_all(&left));
         // What was let in as an own one goes with the switch
         n.always_own(false);
         assert_eq!(n.verdict(&seen), Verdict::Ask);
-        assert_eq!(n.devices.len(), 2);
+        assert!(n.confirmed(&seen.key), "without a code, though");
+        n.always_own(true);
+        assert_eq!(n.verdict(&seen), Verdict::Ask, "nor back with it");
+    }
+
+    /// Up to 1.6 a device was remembered as an own one without a question
+    #[test]
+    fn those_nobody_was_asked_about_are_asked_about_now() {
+        let (me, a, b) = (Key([1; 32]), peer(2, true, true), peer(3, true, true));
+        let mut n = Net::default();
+        n.turn_on(account(501));
+        n.always_own(true);
+        n.allow_own(a.key, &a.name);
+        n.allow_own(b.key, &b.name);
+        let path = std::env::temp_dir().join(format!("retail-ssh-own-{}", std::process::id()));
+        let mut s = Store::load(path.clone());
+        s.set(&me, n);
+        s.save().unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        // As the earlier version wrote the first of them
+        std::fs::write(&path, text.replacen("\"confirmed\": true,", "", 1)).unwrap();
+        let n = Store::load(path.clone()).net(&me);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(n.verdict(&a), Verdict::Ask);
+        assert_eq!(n.verdict(&b), Verdict::Open);
     }
 
     #[test]
@@ -396,9 +468,30 @@ mod tests {
             }
             n.forget(&mine.key);
             assert_eq!(n.verdict(&mine), Verdict::Ask, "{block}");
+            assert!(!n.confirmed(&mine.key));
         }
-        n.always_own(false);
         assert!(n.devices.is_empty());
+    }
+
+    #[test]
+    fn a_code_is_compared_once_for_each_key() {
+        let (once, blocked) = (peer(2, true, true), peer(3, true, true));
+        let mut n = Net::default();
+        n.turn_on(account(501));
+        n.confirm(once.key, &once.name);
+        assert_eq!(n.verdict(&once), Verdict::Ask);
+        n.block(blocked.key, &blocked.name);
+        assert!(!n.confirmed(&blocked.key), "nobody has compared anything");
+        let before = n.clone();
+        n.confirm(blocked.key, &blocked.name);
+        assert!(n.blocks(&blocked.key) && !n.gives_more_than(&before));
+        n.allow(once.key, &once.name);
+        n.block(once.key, &once.name);
+        assert!(n.confirmed(&once.key));
+        // In another account nothing of this counts
+        n.on = false;
+        n.turn_on(account(502));
+        assert_eq!(n.verdict(&once), Verdict::Refuse);
     }
 
     #[test]
@@ -470,6 +563,7 @@ mod tests {
             name: "own".into(),
             decided_as: None,
             state: SshKnown::Own,
+            confirmed: true,
             last_used: None,
         });
         let more: [Change; 3] = [

@@ -3,6 +3,7 @@ mod files;
 mod groups;
 mod programs;
 mod ssh;
+mod trust;
 mod tui;
 
 use std::io::IsTerminal;
@@ -166,8 +167,16 @@ enum Cmd {
     },
     /// Decide which devices may open a terminal on this one
     SshAccess {
+        /// Windows has asked the user
+        #[arg(long, hide = true)]
+        confirmed: bool,
         #[command(subcommand)]
         cmd: Option<ssh::AccessCmd>,
+    },
+    /// What the network's server changed and you have to allow
+    Trust {
+        #[command(subcommand)]
+        cmd: Option<trust::TrustCmd>,
     },
     /// Joins the `ssh` that `retail ssh` starts to its connection
     #[command(hide = true)]
@@ -725,7 +734,8 @@ async fn run(cli: Cli) -> Result<()> {
         }
         Cmd::Send { device, files } => files::send(&client, device, files).await?,
         Cmd::Files { cmd } => files::run(&client, &cli.api, cmd).await?,
-        Cmd::SshAccess { cmd } => ssh::access(&client, cmd).await?,
+        Cmd::SshAccess { cmd, confirmed } => ssh::access(&client, cmd, confirmed).await?,
+        Cmd::Trust { cmd } => trust::trust(&client, cmd).await?,
         Cmd::SshProxy => ssh::proxy(&client).await?,
         Cmd::Update { check } => {
             let st: StatusResponse = client.post::<(), _>("/update/check", None).await?;
@@ -1814,6 +1824,9 @@ fn print_status(st: &StatusResponse) {
             "exit:    {} configured (tunnel routes inactive)",
             key.short()
         );
+    }
+    if let Some(line) = st.trust.as_ref().and_then(trust::waiting) {
+        println!("{line}");
     }
     if st.prefs.advertise_exit_node {
         println!("offer:   this device is an exit node for the others");

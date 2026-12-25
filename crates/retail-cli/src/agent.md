@@ -44,6 +44,10 @@ The other device may ask its user before it opens a terminal or takes a file,
 and waits up to 2 minutes. Tell the user before you start, and give the command
 at least 3 minutes.
 
+The first time, `retail ssh` also prints a code, on stderr. Tell the user
+that code at once: they allow the request only if the other computer shows
+the same one.
+
 If it was refused or nobody answered, stop and tell the user. Do not try again
 in a loop. Never answer such a request yourself or turn on `always` to avoid
 it, unless the user asked you to.
@@ -55,7 +59,8 @@ the user asked for exactly this, ask before you:
 
 - disconnect this device: `retail down`, `logout`, `switch`, `forget`
 - change who may get in: `retail ssh-access`, `retail files always`,
-  `retail server invite`, `phone`, `admin`, `groups`, `acl`, `tag`
+  `retail trust`, `retail server invite`, `phone`, `admin`, `groups`, `acl`,
+  `tag`
 - change the network for everyone: `retail server stop`, `remove`,
   `remove-invited`, `revoke`, `restore`, `range`, `routes`, `expiry`
 - change settings or install updates: `retail set`, `retail update`

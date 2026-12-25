@@ -31,6 +31,68 @@ pub fn user_id() -> Option<u32> {
     None
 }
 
+/// Whether terminals open in the account this program runs as, which is then
+/// the one that may allow them
+pub fn is_mine(ssh: &retail_proto::api::SshStatus) -> bool {
+    match &ssh.account_sid {
+        Some(sid) => user_sid().as_ref() == Some(sid),
+        None => ssh.account_id.is_some() && ssh.account_id == user_id(),
+    }
+}
+
+/// The same as `user_id` on Windows
+pub fn user_sid() -> Option<String> {
+    #[cfg(windows)]
+    {
+        static SID: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        SID.get_or_init(|| own_sid().ok()).clone()
+    }
+    #[cfg(not(windows))]
+    None
+}
+
+/// The account this runs as, `S-1-5-…`: names are not unique
+#[cfg(windows)]
+pub fn own_sid() -> std::io::Result<String> {
+    use std::io::Error;
+    use windows_sys::Win32::Foundation::{CloseHandle, LocalFree};
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    // SAFETY: the buffer is aligned for TOKEN_USER and larger than one with
+    // the longest SID (68 bytes); the text is read up to its zero, then freed
+    unsafe {
+        let mut token = std::ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return Err(Error::last_os_error());
+        }
+        let mut buf = [0u64; 32];
+        let mut len = 0;
+        let got = GetTokenInformation(
+            token,
+            TokenUser,
+            buf.as_mut_ptr().cast(),
+            size_of_val(&buf) as u32,
+            &mut len,
+        );
+        let failed = Error::last_os_error();
+        CloseHandle(token);
+        if got == 0 {
+            return Err(failed);
+        }
+        let user = &*buf.as_ptr().cast::<TOKEN_USER>();
+        let mut text = std::ptr::null_mut();
+        if ConvertSidToStringSidW(user.User.Sid, &mut text) == 0 {
+            return Err(Error::last_os_error());
+        }
+        let len = (0..).take_while(|&i| *text.add(i) != 0).count();
+        let sid = String::from_utf16_lossy(std::slice::from_raw_parts(text, len));
+        LocalFree(text.cast());
+        Ok(sid)
+    }
+}
+
 /// A connection to the daemon: TCP, or on macOS its socket
 pub trait Stream: Read + Write {}
 impl<T: Read + Write> Stream for T {}

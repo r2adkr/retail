@@ -2,6 +2,7 @@
 //! programs for computers.
 
 use retail_client::i18n::{tr, trf};
+use retail_client::trust::{self, Do};
 use retail_client::words::{self, Tone};
 use retail_proto::api::{BackendState, StatusResponse};
 use serde_json::{Value, json};
@@ -134,6 +135,26 @@ fn server_name(url: &str) -> &str {
         .trim_start_matches("http://")
 }
 
+/// What the server changed, with the answers to it
+fn asks(s: &StatusResponse) -> Vec<Value> {
+    let Some(t) = &s.trust else {
+        return Vec::new();
+    };
+    let all = t.requests.iter().map(trust::question);
+    all.map(|q| {
+        // The devices are on this very screen
+        let answers = q.choices.iter().filter_map(|c| match &c.then {
+            Do::Tell(action) => Some(json!({"label": c.label, "action": action, "main": c.main})),
+            Do::Look => None,
+        });
+        json!({
+            "title": q.title, "text": q.text,
+            "answers": answers.collect::<Vec<_>>(),
+        })
+    })
+    .collect()
+}
+
 pub fn state(s: &StatusResponse, transfers: &[Transfer]) -> Value {
     let (line, line_tone) = words::status_line(s);
     let exit = s.active_exit_node();
@@ -235,6 +256,7 @@ pub fn state(s: &StatusResponse, transfers: &[Transfer]) -> Value {
             &[("online", &online), ("total", &s.peers.len())],
         ),
         "peers": peers,
+        "asks": asks(s),
         "exitUsed": exit.is_some(),
         "servers": servers,
         "offers": offers,
@@ -278,6 +300,23 @@ mod tests {
         assert_eq!(p["received"], "2.0 KB");
         assert_eq!((&p["files"], &p["canWake"]), (&json!(true), &json!(false)));
         assert_eq!(p["key"], key);
+    }
+
+    #[test]
+    fn what_the_server_changed_comes_with_its_answers() {
+        use retail_proto::api::TrustAction;
+        let mut s = status(json!([]));
+        let key = retail_proto::Key([7; 32]);
+        s.trust = serde_json::from_value(json!({"requests": [
+            {"node_key": key, "name": "desk", "ask": {"route": "192.168.0.0/24"}},
+        ]}))
+        .unwrap();
+        let v = &state(&s, &[])["asks"][0];
+        let allow = &v["answers"][1];
+        assert_eq!(allow["main"], true);
+        // As it comes back from the app
+        let action: TrustAction = serde_json::from_value(allow["action"].clone()).unwrap();
+        assert!(matches!(action, TrustAction::Answer { device, on: true, .. } if device == key));
     }
 
     #[test]

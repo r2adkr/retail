@@ -14,7 +14,9 @@ use futures_util::StreamExt;
 use jni_sys::{JNIEnv, jboolean, jbyteArray, jclass, jint, jlong};
 use retail_client::i18n::{self, tr, trf};
 use retail_client::send::{self, Step};
-use retail_proto::api::{ApiError, FailReason, PrefsRequest, StatusResponse, UpRequest};
+use retail_proto::api::{
+    ApiError, FailReason, PrefsRequest, StatusResponse, TrustAction, UpRequest,
+};
 use serde_json::{Value, json};
 
 use crate::android::{App, Wanted};
@@ -198,6 +200,11 @@ async fn call(b: &Arc<Backend>, request: &Value) -> Result<()> {
         "decline" => {
             b.decline_file(request["id"].as_u64().unwrap_or_default());
             Ok(())
+        }
+        "trust" => {
+            let action: TrustAction =
+                serde_json::from_value(request["action"].clone()).context("unknown answer")?;
+            b.trust(action).await
         }
         "clear" => {
             transfers().retain(|t| !t.finished);

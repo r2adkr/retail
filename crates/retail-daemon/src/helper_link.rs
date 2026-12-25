@@ -118,16 +118,50 @@ async fn link(code: &HelperCode, inject: &Injector, linked: &AtomicBool) -> Resu
     }
 }
 
+/// Whose connection it is, as far as the helper is believed. Connections from
+/// this machine itself have no limits on their number and may name the device
+/// behind them (`retail_control`'s `Slots` and `real_peer`), so the helper
+/// cannot claim that: such a one counts as the helper's own.
+fn from(claimed: SocketAddr, helper: SocketAddr) -> SocketAddr {
+    let ip = claimed.ip().to_canonical();
+    if ip.is_loopback() || ip.is_unspecified() {
+        SocketAddr::new(helper.ip(), claimed.port())
+    } else {
+        claimed
+    }
+}
+
 async fn pick_up(code: &HelperCode, inject: &Injector, id: u64, client: SocketAddr) -> Result<()> {
     let mut tls = tokio::time::timeout(Duration::from_secs(10), connect(code))
         .await
         .context("timed out")??;
     tls.write_all(format!("WORK {} {id}\n", code.secret).as_bytes())
         .await?;
+    let client = from(client, tls.get_ref().0.peer_addr()?);
     inject
         .send((Box::new(tls), client))
         .await
         .ok()
         .context("the server stopped")?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_helper_cannot_pass_a_client_off_as_this_machine() {
+        let helper: SocketAddr = "203.0.113.5:443".parse().unwrap();
+        let seen = |claimed: &str| from(claimed.parse().unwrap(), helper).to_string();
+        assert_eq!(seen("198.51.100.7:1000"), "198.51.100.7:1000");
+        for claimed in [
+            "127.0.0.1:1000",
+            "[::1]:1000",
+            "[::ffff:127.0.0.1]:1000",
+            "0.0.0.0:1000",
+        ] {
+            assert_eq!(seen(claimed), "203.0.113.5:1000", "{claimed}");
+        }
+    }
 }

@@ -680,7 +680,7 @@ function render(){
     }
     const dl=clients.map(c=>!c.missing.length?`<button onclick="closeMenus();saveClient(${i.id},'${esc(c.id)}')">${esc(t("For {os}",{os:c.label}))}</button>`
       :c.fetchable?`<button onclick="getClient(${i.id},'${esc(c.id)}')">${esc(t("For {os}",{os:c.label}))}</button>`
-      :`<button class="sub" onclick="openUpload('${esc(c.id)}')">${esc(t("{os}: upload files…",{os:c.label}))}</button>`).join("");
+      :!view.local?"":`<button class="sub" onclick="openUpload('${esc(c.id)}')">${esc(t("{os}: upload files…",{os:c.label}))}</button>`).join("");
     return`<div class="row"><div class="name-cell"><div class="name">${esc(i.name)}</div><div class="meta">${esc(t("Multi-device"))} · ${esc(t("{n} joined",{n:i.uses}))}</div></div><div>${chips}</div><div class="small muted">${esc(expires(i.expires_at))}</div>
     <div class="side">${menu(t("Download ▾"),dl)}${menu("⋯",`<button onclick="codeOf(${k},'qr')">${esc(t("Show code and QR"))}</button><button onclick="codeOf(${k},'copy')">${esc(t("Copy code"))}</button><button onclick="regen(${k})">${esc(t("New code"))}</button>${change}<button class="danger" onclick="revoke(${k})">${esc(t("Expire"))}</button>${joined(i).length?`<button class="danger" onclick="openRemoveInvited(${k})">${esc(t("Remove its devices…"))}</button>`:""}`,"icon")}</div></div>`}).join(""):`<div class="empty">${withButton("No invites yet. Start with {button}.","Create invite")}</div>`;
 
@@ -703,7 +703,7 @@ function render(){
     <div class="meta">${esc(OS[n.os]||n.os)}${waiting.length||kept?` · <span class="attention">${esc(t(waiting.length?"Routes to approve":"Can't manage yet"))}</span>`:""}</div>
     </div><div>${groupChips(n.groups,open)}</div><div class="small">${esc(n.ip)}</div>
     <div class="small${n.online?"":" muted"}">${esc(n.online?t("Connected"):ago(n.last_seen))}${soon?`<div class="meta">${esc(keyExpires(n.expires_at))}</div>`:""}</div>
-    <div class="side">${menu("⋯",`<button onclick="${open}">${esc(t("Change groups…"))}</button><button onclick="editTags(${k})">${esc(t("Edit tags…"))}</button>${routeMenu}${keyMenu}${self?"":`<button onclick="setAdmin(${k},${!allowed})">${esc(t(allowed?"Stop allowing management":"Allow managing from this device"))}</button><button onclick="setHelper(${k},${!helper})">${esc(t(helper?"Stop using as helper node":"Use as helper node"))}</button><button class="danger" onclick="removeNode(${k})">${esc(t("Remove device"))}</button>`}`,"icon")}</div>${unfolded.has("n"+n.id)?more():""}</div>`}).join(""):`<div class="empty">${esc(t("No devices have joined yet."))}</div>`;
+    <div class="side">${menu("⋯",`<button onclick="${open}">${esc(t("Change groups…"))}</button><button onclick="editTags(${k})">${esc(t("Edit tags…"))}</button>${routeMenu}${keyMenu}${self?"":`${allowed||view.local?`<button onclick="setAdmin(${k},${!allowed})">${esc(t(allowed?"Stop allowing management":"Allow managing from this device"))}</button>`:""}<button onclick="setHelper(${k},${!helper})">${esc(t(helper?"Stop using as helper node":"Use as helper node"))}</button><button class="danger" onclick="removeNode(${k})">${esc(t("Remove device"))}</button>`}`,"icon")}</div>${unfolded.has("n"+n.id)?more():""}</div>`}).join(""):`<div class="empty">${esc(t("No devices have joined yet."))}</div>`;
   const late=nodes.filter(n=>n.removal_pending).map(device);
   $("#pendingNote").hidden=!late.length;
   $("#pendingNote").textContent=late.length?t("Not told of the last removal yet: {hosts}. They will be as soon as they reach the server; until then they may still talk to the removed device directly.",{hosts:late.join(", ")}):"";
@@ -968,7 +968,7 @@ async function saveClient(invite,id){
 async function getClient(invite,id){
   closeMenus();toast(t("Fetching the official client from GitHub. Only the first time takes a while…"),120000);
   try{await api(`/api/clients/${encodeURIComponent(id)}/fetch`,{});await saveClient(invite,id);load(true)}
-  catch(e){toast(t("Couldn't fetch from GitHub: {error}",{error:e.message}),6000);openUpload(id)}
+  catch(e){toast(t("Couldn't fetch from GitHub: {error}",{error:e.message}),6000);if(view.local)openUpload(id)}
 }
 
 // Program files for a client this server lacks (a macOS build, say)

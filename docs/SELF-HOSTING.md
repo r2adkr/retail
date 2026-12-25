@@ -34,7 +34,7 @@ Other devices join with `retail up --invite retail1.…`.
 
 **Manage on the web** in the server window (or `retail server web`) opens the admin page in the browser. It turns the server on and off and manages invites and devices. It follows the browser's language (English, Korean, Japanese, Simplified Chinese or Spanish).
 
-- **Where it opens**: only on the server PC, and on devices given **Allow managing from this device** in the ⋯ menu of the device list (while connected to retail, at `http://<the server's VPN address>:41180`). It is never open to the internet. One of the device's groups must let it connect to the server PC.
+- **Where it opens**: only on the server PC, and on devices given **Allow managing from this device** in the ⋯ menu of the device list (while connected to retail, at `http://<the server's VPN address>:41180`). It is never open to the internet. One of the device's groups must let it connect to the server PC. Such a device can manage everything but backups, letting in more devices to manage, and the program files for installers: those are done on the server PC.
   - On the server PC you get in with a sign-in link that works once, within 2 minutes (other programs on the same PC cannot get in without one).
   - Allowed devices need no sign-in, since retail (WireGuard) vouches for their address.
   - They can also manage the network in the main app: **Manage server** there shows it. A device that hosts a network of its own chooses between the two at the top left.
@@ -136,7 +136,7 @@ retail then runs Cloudflare's `cloudflared` beside the server, which opens a fre
 
 At a home behind carrier-grade NAT (the provider shares one public address among customers), opening router ports does not let anyone in from outside; the server window and web admin page say so. A **helper node** that other networks can reach solves this. It only passes connections through to the server: it cannot read them and stores no network data.
 
-- **A member device**: if a device already in the network can be reached from the internet (one with a public address, or behind a router that opens ports automatically), open the device list in the main app or on the web admin page, then that device's ⋯ menu → **Use as helper node** (or `retail server helper-device <device>`). The server asks the device over its control connection; the device listens, opens its router's ports, and sends back its helper code. Invite codes made afterwards lead with its address. It stops when you turn it off or the device goes offline.
+- **A member device**: if a device already in the network can be reached from the internet (one with a public address, or behind a router that opens ports automatically), open the device list in the main app or on the web admin page, then that device's ⋯ menu → **Use as helper node** (or `retail server helper-device <device>`). The server asks the device over its control connection; once its user allows it there, the device listens, opens its router's ports, and sends back its helper code. Invite codes made afterwards lead with its address. It stops when you turn it off or the device goes offline.
 - **A VPS** (below), when no member can be reached.
 - **IPv6**: if the server has a global IPv6 address, invites carry it ahead of the local addresses, so devices with IPv6 often connect directly. The router must let inbound IPv6 through to the server.
 
@@ -177,6 +177,26 @@ Proxies that open up TLS are no obstacle either. Such proxies usually refuse sel
 ## Names
 
 Every device gets a name, `<device name>.retail.internal`, answered by every device's own daemon at 100.100.100.100. The system sends only that domain there (Windows: a name resolution policy rule, macOS: `/etc/resolver/retail.internal`, Linux: systemd-resolved), so other lookups are untouched. Two devices with the same name get `-2`, `-3`, and so on.
+
+## If someone gets into the server
+
+New devices join with an invite alone. But each device remembers those it knows, and asks its user, in a notice and in the main app under **Settings → Server changes**, when the server
+
+- puts another device under a name or address you know. Allow it only if you set that device up anew, or gave a phone a new QR code;
+- wants to lead traffic for a network through a device ([subnet routes](#reaching-a-whole-lan-subnet-routes));
+- wants to make this device the helper node.
+
+Nothing changes until you allow it. On a computer without a screen:
+
+```sh
+retail trust                        # what waits, and what you refused
+retail trust allow laptop           # it is my laptop, set up anew
+retail trust route nas 192.168.1.0/24
+retail trust helper
+retail trust open                   # nobody is ever at this one: believe the server
+```
+
+It cannot turn on terminals, and none opens without your **Allow** and the code. It can still cut connections and add a device under a new name, which then reaches what your devices offer to the network. So look at the device list now and then, and give shared folders and remote desktops a password. Get installers from GitHub while you are not sure of the server.
 
 ## Groups: what each device may do
 
@@ -219,7 +239,7 @@ Rules are enforced by each receiving device; the server only tells each device w
 
 ## Terminals on other devices (SSH)
 
-A Mac or a Linux computer can let your other devices open a terminal on it. There is no password to send and no key to copy.
+A computer can let your other devices open a terminal on it. There is no password to send and no key to copy.
 
 **On the computer to reach**, once: turn on **Receive terminals (SSH)** in Settings, or run
 
@@ -227,7 +247,9 @@ A Mac or a Linux computer can let your other devices open a terminal on it. Ther
 retail ssh-access on
 ```
 
-Terminals open in the account of whoever turned this on, never as root. Nothing of the system's own SSH is read or changed.
+Terminals open in the account of whoever turned this on, never as root. Nothing of the system's own SSH is read or changed. It is off until someone turns it on at that computer: the network's server cannot turn it on, nor allow a device.
+
+On Windows, whatever lets a device in without a question has to be confirmed as administrator on that computer: turning this on, **Always allow**, and **Always allow SSH from my devices**. A terminal there is PowerShell with your account's normal rights, not an administrator's, and opens only while you are signed in.
 
 **On any other device**, Windows included: choose the computer and click **Open terminal**, or run
 
@@ -236,26 +258,32 @@ retail ssh nas                 # a shell
 retail ssh nas -- df -h        # one command
 ```
 
-The first time, the computer asks its user: in a notice, and in the main app under **Settings → SSH**. **Allow** opens this one terminal, and the next one is asked about again. **Always allow** lets that device in from then on without asking. On a computer without a screen, `retail ssh-access` shows who is asking and which devices may get in:
+The first time, the computer asks its user: in a notice, and in the main app under **Settings → SSH**. **Allow** opens this one terminal, and the next one is asked about again. **Always allow** lets that device in from then on without asking.
+
+The request says where the device is, as far as this computer can tell by itself: on the **same network**, on **another network**, or **through a relay**, when it could be anywhere.
+
+The first time a device asks, both screens show the same code of six letters and digits: the computer in its request, the device in the terminal that waits. Allow it only if they are the same. The names come from the network's server, so a familiar name alone does not prove which device it is; the code does. Once you have let a device in, also if only once, its next requests come without a code. On a computer without a screen, `retail ssh-access` shows who is asking and which devices may get in:
 
 ```sh
-retail ssh-access allow laptop             # it asks now: this time only
-retail ssh-access allow laptop --always    # from now on without asking
+retail ssh-access allow laptop             # it asks now: this time only; the first time it asks you about the code
+retail ssh-access allow laptop 7K3M9P      # the same, with the code that the laptop shows
+retail ssh-access allow laptop --always    # from now on without asking (while it asks, or once it was let in)
 retail ssh-access block laptop    # refuses it, and closes its terminals at once
-retail ssh-access forget laptop   # asks again the next time
+retail ssh-access forget laptop   # asks again the next time, with a code
 retail ssh-access off             # refuses everyone, and closes all terminals
 ```
 
 - Who may ask is up to [groups](#groups-what-each-device-may-do): your own devices may, guests may not. The computer decides after that, and what it blocks stays out whatever the groups say.
-- **Always allow SSH from my devices** (`retail ssh-access always`) skips the question for every device in **My devices**, those you add later too. The network's server says which ones these are, so whoever controls the server could get in as well. Without it, a device you have not allowed cannot get in even then. While a device is blocked, those that have not been here before are asked about all the same.
+- A device that was never let in needs retail 1.7 or newer to show its code, so update it first. Devices you had chosen **Always allow** for go on as before.
+- **Always allow SSH from my devices** (`retail ssh-access always`) asks about each device in **My devices** only once: **Allow** then holds from then on. Which devices are yours is what the network's server says, and that alone lets none in, so check that a request comes when you are the one connecting. Devices that got in through this setting before 1.7 without a question are asked about once more.
 - A device that is allowed can do all that your account can, also if only this once. If you lose it, block it here, which closes its terminals at once, and remove it on the server together with its invite: `retail server remove laptop --revoke-invite`. A block alone does not stop whoever has the invite from joining again as a new device.
 - If a name belongs to another device than last time, opening a terminal stops and says so, in the app and in `retail ssh`. That is expected after setting a device up anew.
 - A terminal closes when retail restarts, so automatic updates wait while one is open. If you install retail from inside such a terminal, it restarts about 15 seconds later, once the installation is done, and you can connect again after that. Retail cannot be removed from inside one.
-- When a terminal closes or its connection is lost, what runs in it ends. On a Mac, `nohup` and `tmux` keep a program running, as usual; what `tmux` runs goes on even after you block the device, so end it yourself then. On Linux everything started in the terminal ends with it, `tmux` included, except what was started as root (`sudo`, `su`): that can go on, also after a block. If you stop `retail ssh` itself with Ctrl+Z, the other device gives it up after about a minute.
+- When a terminal closes or its connection is lost, what runs in it ends. On Windows everything started in it ends. On a Mac, `nohup` and `tmux` keep a program running, as usual; what `tmux` runs goes on even after you block the device, so end it yourself then. On Linux everything started in the terminal ends with it, `tmux` included, except what was started as root (`sudo`, `su`): that can go on, also after a block. If you stop `retail ssh` itself with Ctrl+Z, the other device gives it up after about a minute.
 - Only the account that terminals open in, and root, can turn this on or allow a device. Another account is chosen as root: `sudo retail ssh-access on --account NAME`. Anyone who may use retail on that computer can turn it off or block a device.
 - On Linux, someone just added to the `retail` group has to sign in to the computer again before using terminals. An account that has expired opens none, where retail can tell: on Fedora and RHEL its service may not read that date.
 - Port forwarding, `scp`, `git` and editors that work over SSH are not supported yet.
-- Linux needs systemd and the package `openssh-server`. If retail was installed before 1.4 and has updated itself since, run `sudo retaild service register` once. Windows can open terminals elsewhere but receives none.
+- Linux needs systemd and the package `openssh-server`. If retail was installed before 1.4 and has updated itself since, run `sudo retaild service register` once.
 
 ## Reaching a whole LAN: subnet routes
 
@@ -265,7 +293,7 @@ A device can route its LAN for the others, so printers, NAS boxes and other thin
 retail set --advertise-routes 192.168.1.0/24      # several: 192.168.1.0/24,10.0.0.0/24; none stops
 ```
 
-Nothing changes until the server's administrator approves it, since a route sends other devices' traffic through that device: in the main app and on the web admin page the device shows the networks it offers, and ⋯ → **Approve routes** turns them on (or `retail server routes <device>`; `--off` stops them). Then the other devices send traffic for those networks through it. The router masquerades it, so hosts on the LAN need no route back.
+Nothing changes until the server's administrator approves it, since a route sends other devices' traffic through that device: in the main app and on the web admin page the device shows the networks it offers, and ⋯ → **Approve routes** turns them on (or `retail server routes <device>`; `--off` stops them). Each of the other devices then asks its user once, and sends traffic for those networks through it. The router masquerades it, so hosts on the LAN need no route back.
 
 - A device on the routed LAN itself keeps using its own LAN directly.
 - Groups and access rules: a device reaches routed networks only if it may connect to the router device, on all ports.

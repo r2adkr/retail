@@ -23,6 +23,66 @@ pub struct Ask {
     pub nonce: Key,
     /// The public half of the key made for this connection
     pub key: Key,
+    /// `commit` of the code this one adds to what both show. Missing before
+    /// 1.7.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub commit: Option<Key>,
+}
+
+/// Follows `Reply::Compare`: what the `commit` was made from
+#[derive(Serialize, Deserialize)]
+pub struct Reveal {
+    pub part: Key,
+}
+
+/// What a code is made of: without the letters I, L, O and U, which look like
+/// another sign
+const SIGNS: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+
+/// The two devices, as one of them sees it, for the code both show.
+///
+/// The server hands out the keys, so it could stand between two devices, or
+/// have one of its own ask under a familiar name. The codes are then made
+/// from other keys, and differ. Who asks is bound to its part before it sees
+/// the other's, and shows its own only after that: neither can try parts until
+/// a code fits.
+pub struct Both<'a> {
+    pub from: Key,
+    pub to: Key,
+    pub ask: &'a Ask,
+}
+
+impl Both<'_> {
+    pub fn code(&self, mine: &Key, theirs: &Key) -> String {
+        let (nonce, key) = (&self.ask.nonce, &self.ask.key);
+        let all = [&self.from, &self.to, nonce, key, mine, theirs];
+        signs(b"retail ssh code 1", &all)
+    }
+}
+
+/// A code made from all of these
+pub fn signs(what: &[u8], parts: &[&Key]) -> String {
+    let d = digest(what, parts);
+    // 5 bits of a byte for each
+    let mut code: String = (d.0[..6].iter())
+        .map(|b| char::from(SIGNS[usize::from(b % 32)]))
+        .collect();
+    code.insert(3, ' ');
+    code
+}
+
+/// Says nothing about `part`, and fits no other
+pub fn commit(from: &Key, to: &Key, part: &Key) -> Key {
+    digest(b"retail ssh commit 1", &[from, to, part])
+}
+
+fn digest(what: &[u8], parts: &[&Key]) -> Key {
+    let mut d = ring::digest::Context::new(&ring::digest::SHA256);
+    d.update(what);
+    parts.iter().for_each(|p| d.update(&p.0));
+    let mut out = [0; 32];
+    out.copy_from_slice(d.finish().as_ref());
+    Key(out)
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -30,6 +90,10 @@ pub struct Ask {
 pub enum Reply {
     /// Someone is asked. Another line follows.
     Wait,
+    /// Both are to show a code, made with this part of the receiver's. A
+    /// `Reveal` is expected, and `Wait` follows. Only for an `Ask` with a
+    /// `commit`.
+    Compare { part: Key },
     /// The connection is `sshd`'s from here on
     Open { account: String, host_key: Key },
     /// Not allowed: said the same whether by the user, a block or a group
@@ -156,6 +220,12 @@ impl OneKey {
         })
     }
 
+    /// What the private key is made from
+    #[cfg(any(windows, test))]
+    pub fn seed(&self) -> Key {
+        Key(self.seed)
+    }
+
     /// The private key as OpenSSH writes it, with no passphrase
     pub fn private(&self) -> String {
         let mut keys = Vec::new();
@@ -231,6 +301,7 @@ mod tests {
         let body = Ask {
             nonce: random(),
             key: random(),
+            commit: None,
         };
         let line = ask.line(&body).unwrap();
         assert_eq!(sender(&line).unwrap(), a);
@@ -260,6 +331,50 @@ mod tests {
             ..ask
         };
         assert!(later.open::<Reply>(&yes).is_err());
+    }
+
+    #[test]
+    fn the_code_is_of_both_devices_and_their_parts() {
+        let ask = Ask {
+            nonce: random(),
+            key: random(),
+            commit: None,
+        };
+        let (from, to, a, b) = (random(), random(), random(), random());
+        let of = |from, to| Both {
+            from,
+            to,
+            ask: &ask,
+        };
+        let code = of(from, to).code(&a, &b);
+        assert_eq!(code, of(from, to).code(&a, &b));
+        assert!(code.len() == 7 && code.as_bytes()[3] == b' ');
+        // One in between has a key of its own towards each. All six the same
+        // by chance is as good as impossible.
+        let others = [
+            of(random(), to).code(&a, &b),
+            of(from, random()).code(&a, &b),
+            of(from, to).code(&random(), &b),
+            of(from, to).code(&a, &random()),
+            of(to, from).code(&a, &b),
+            of(from, to).code(&b, &a),
+        ];
+        assert!(others.iter().any(|n| *n != code));
+        let many: std::collections::HashSet<_> = (0..1000)
+            .map(|_| of(from, to).code(&a, &random()))
+            .collect();
+        assert!(many.len() > 950, "{}", many.len());
+        assert_ne!(commit(&from, &to, &a), commit(&to, &from, &a));
+        assert_ne!(commit(&from, &to, &a), commit(&from, &to, &b));
+    }
+
+    /// 1.6 sends none and is still understood, and understands this one
+    #[test]
+    fn an_older_version_asks_without_a_code() {
+        let old = format!(r#"{{"nonce":"{}","key":"{}"}}"#, random(), random());
+        let ask: Ask = serde_json::from_str(&old).unwrap();
+        assert_eq!(ask.commit, None);
+        assert_eq!(serde_json::to_string(&ask).unwrap(), old);
     }
 
     #[test]

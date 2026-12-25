@@ -57,7 +57,8 @@ pub fn unavailable() -> Option<SshUnavailable> {
 
 /// The account of a user of this computer. Without root there is only one
 /// that can be opened, the daemon's own.
-pub fn account(uid: Option<u32>, named: Option<&str>) -> Result<Account> {
+pub fn account(uid: &Option<u32>, named: Option<&str>) -> Result<Account> {
+    let uid = *uid;
     // SAFETY: geteuid has no preconditions
     let me = unsafe { libc::geteuid() };
     let account = match (me, uid, named) {
@@ -133,6 +134,7 @@ fn entry(
     Ok(Account {
         name: name.to_str().context("the account's name")?.to_string(),
         uid: pw.pw_uid,
+        sid: None,
     })
 }
 
@@ -1054,7 +1056,7 @@ mod tests {
         // On macOS a fork does not survive that another thread is looking up
         // an account for the first time, as another test may be: after this
         // it is not the first. The daemon itself starts nothing by forking.
-        let _ = account(None, None);
+        let _ = account(&None, None);
         // SAFETY: setsid may be called between fork and exec
         unsafe {
             c.pre_exec(|| match libc::setsid() {
@@ -1227,8 +1229,8 @@ mod tests {
 
     #[test]
     fn terminals_never_open_as_root() {
-        assert!(account(Some(0), None).is_err() || !root());
-        let me = account(None, None);
+        assert!(account(&Some(0), None).is_err() || !root());
+        let me = account(&None, None);
         // SAFETY: geteuid has no preconditions
         assert!(root() || me.unwrap().uid == unsafe { libc::geteuid() });
     }

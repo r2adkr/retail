@@ -40,11 +40,11 @@ mod roam;
 mod route_watch;
 mod service;
 mod shaper;
-#[cfg_attr(not(unix), allow(dead_code))] // Windows only asks
 mod ssh;
 mod sspi;
 mod state;
 mod transport;
+mod trust;
 mod update;
 mod usage;
 mod web;
@@ -143,6 +143,10 @@ fn main() -> Result<()> {
     #[cfg(unix)]
     if let Some(e) = ssh::login::become_account() {
         return Err(e);
+    }
+    #[cfg(windows)]
+    if let Some(done) = ssh::login::host() {
+        return done;
     }
     // Before any thread starts
     #[cfg(target_os = "macos")]

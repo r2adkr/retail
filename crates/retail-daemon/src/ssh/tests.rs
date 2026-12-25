@@ -68,7 +68,16 @@ impl Pair {
         self.takes.set_access(&self.me(2), None, on).await.unwrap();
     }
 
+    /// As if the user had compared the codes and let it in before
+    fn compared(&self) {
+        let key = self.me(1);
+        let _ = (self.takes).edit(&self.me(2), |n| n.confirm(key, "n1"));
+    }
+
     fn allow(&self, action: SshAction) {
+        if action == SshAction::Allow {
+            self.compared();
+        }
         let (me, engine) = (self.me(2), &self.b.engine);
         self.takes
             .set_device(&me, None, "n1", Some(engine), action)
@@ -210,8 +219,12 @@ async fn from_the_question_to_the_end() {
     p.turn_on().await;
     let (opening, mut steps) = p.ask().await;
     let name = "n2".to_string();
-    assert_eq!(steps.recv().await, Some(SshOpening::Waiting { name }));
-    let request = p.status().requests[0].clone();
+    let request = p.status().requests.first().cloned();
+    let step = steps.recv().await;
+    let request = request.unwrap_or_else(|| p.status().requests[0].clone());
+    let code = request.code.clone();
+    assert!(code.is_some() && !request.outdated);
+    assert_eq!(step, Some(SshOpening::Waiting { name, code }));
     assert!(request.name == "n1" && request.node_key == p.me(1));
     assert!(!request.renamed && !request.guest);
     // Answering for a device that was not the one shown does nothing
@@ -294,6 +307,7 @@ async fn as_root(name: &str) -> (Pair, String) {
         .set_access(&me, Some(0), on(Some(&user)))
         .await
         .unwrap();
+    p.compared();
     p.takes
         .set_device(&me, Some(0), "n1", Some(&p.b.engine), SshAction::Allow)
         .unwrap();
@@ -398,9 +412,14 @@ async fn whatever_takes_it_away_ends_what_runs() {
         p.allow(SshAction::Allow);
         p.grant(true, true);
         if way == NOT_OWN {
-            // Never asked about: opened because it is one
+            // Allowed as an own one
             p.allow(SshAction::Forget);
-            p.takes.edit(&p.me(2), |n| n.always_own(true)).unwrap();
+            let key = p.me(1);
+            let own = |n: &mut Net| {
+                n.always_own(true);
+                n.allow_own(key, "n1");
+            };
+            p.takes.edit(&p.me(2), own).unwrap();
         }
         let ready = p.answer().await.unwrap();
         let mark = p.dirs[1].join(format!("mark-{i}"));
@@ -865,6 +884,7 @@ async fn refused_without_a_question() {
             n.turn_on(store::Account {
                 name: "me".into(),
                 uid: 1,
+                sid: None,
             });
             n.always_own(true);
         })
@@ -902,7 +922,7 @@ fn blocked(d: &SshDevice) -> bool {
 async fn taking_away_waits_for_nothing_and_is_not_undone() {
     let p = Arc::new(Pair::new("order"));
     let (me, key) = (p.me(2), p.me(1));
-    let account = login::account(None, None).unwrap();
+    let account = login::account(&None, None).unwrap();
     let on = |n: &mut Net| n.turn_on(account.clone());
     let off = || SshAccess {
         on: Some(false),
@@ -1051,6 +1071,7 @@ async fn a_no_is_quiet_for_a_while_and_a_hang_up_takes_the_question_back() {
             n.turn_on(store::Account {
                 name: "me".into(),
                 uid: 1,
+                sid: None,
             })
         })
         .unwrap();
@@ -1113,13 +1134,16 @@ async fn allowed_once_is_asked_about_again() {
     let said = tokio::time::timeout(Duration::from_secs(60), said).await;
     assert_eq!(said.expect("ssh hangs").unwrap(), b'i');
     assert_eq!(p.status().sessions.len(), 1);
-    assert!(p.status().requests.is_empty() && p.status().devices.is_empty());
-    let kept = |p: &Pair| std::fs::read_to_string(p.dirs[1].join("ssh.json")).unwrap();
-    assert!(!kept(&p).contains(&p.me(1).to_base64()), "nothing is kept");
+    // Kept is only that its code was compared
+    let s = p.status();
+    assert!(first.code.is_some() && s.requests.is_empty() && s.devices.len() == 1);
+    assert!(s.devices[0].state == SshKnown::Ask && s.devices[0].confirmed);
 
     // While it is open, the next one is a question again
     let (next, _s2) = p.ask().await;
     p.until("asked again", |s| s.requests.len() == 1).await;
+    let again = p.status().requests[0].clone();
+    assert!(again.code.is_none() && !again.outdated, "known by now");
     assert!(once(&first).is_err(), "the answer was for the first");
     // What another decision changes does not close it
     p.takes.changed();
@@ -1144,6 +1168,156 @@ async fn allowed_once_is_asked_about_again() {
     assert!(!ok && out == "n\n", "{out:?}");
 }
 
+/// Whose a device is, the server says, and that opens nothing: the user is
+/// asked, once for each
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_own_device_is_asked_about_once() {
+    let p = Pair::new("own");
+    let mine = login::account(&None, None).unwrap();
+    p.takes
+        .edit(&p.me(2), |n| {
+            n.turn_on(mine.clone());
+            n.always_own(true);
+        })
+        .unwrap();
+    let (opening, _steps) = p.ask().await;
+    p.until("asked", |s| s.requests.len() == 1).await;
+    assert!(p.status().sessions.is_empty());
+    let r = p.status().requests[0].clone();
+    let yes = SshAnswer {
+        allow: true,
+        always: false,
+        node_key: r.node_key,
+    };
+    p.takes.answer(&p.me(2), None, r.id, yes).unwrap();
+    opening.await.unwrap().unwrap();
+    assert_eq!(p.status().devices[0].state, SshKnown::Own);
+    // `answer` asks nobody
+    p.answer().await.unwrap();
+    // Given to another device by the server, the name is worth nothing
+    let known = p.takes.state.lock().unwrap().store.net(&p.me(2));
+    let mut other = p.b.engine.ssh_peer(&p.me(1), addr(1)).unwrap();
+    assert_eq!(known.verdict(&other), Verdict::Open);
+    other.key = wire::random();
+    assert_eq!(known.verdict(&other), Verdict::Ask);
+}
+
+/// What 1.6 sent, and what a server's device could send to get around it
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn without_a_code_a_new_device_is_not_let_in() {
+    let p = Pair::new("no-code");
+    let mine = login::account(&None, None).unwrap();
+    p.takes.edit(&p.me(2), |n| n.turn_on(mine.clone())).unwrap();
+    // Named before it has ever asked: the key is only what the server says
+    let engine = Some(&*p.b.engine);
+    let allow = || (p.takes).set_device(&p.me(2), None, "n1", engine, SshAction::Allow);
+    assert!(allow().unwrap_err().to_string().contains("compared first"));
+
+    let secret = p.a.engine.secret_with(&p.me(2), wire::LABEL).unwrap();
+    let seal = Seal {
+        secret: &secret,
+        from: p.me(1),
+        to: p.me(2),
+        nonce: None,
+    };
+    let ask = Ask {
+        nonce: wire::random(),
+        key: wire::random(),
+        commit: None,
+    };
+    let mut conn = p.connect(1).await;
+    wire::say(&mut conn, &seal, &ask).await.unwrap();
+    p.until("asked", |s| s.requests.len() == 1).await;
+    let r = p.status().requests[0].clone();
+    assert!(r.outdated && r.code.is_none());
+    for always in [false, true] {
+        let yes = SshAnswer {
+            allow: true,
+            always,
+            node_key: r.node_key,
+        };
+        assert!(p.takes.answer(&p.me(2), None, r.id, yes).is_err());
+    }
+    assert!(allow().is_err() && p.status().devices.is_empty());
+    // One that was let in before goes on without an update
+    p.compared();
+    assert!(!p.status().requests[0].outdated);
+    allow().unwrap();
+    p.until("in", |s| s.requests.is_empty()).await;
+}
+
+/// Two that wait at once could be taken for each other
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn no_two_waiting_devices_show_the_same_code() {
+    let p = Pair::new("same");
+    let mine = login::account(&None, None).unwrap();
+    p.takes.edit(&p.me(2), |n| n.turn_on(mine.clone())).unwrap();
+    let (_opening, _steps) = p.ask().await;
+    p.until("asked", |s| s.requests.len() == 1).await;
+    let peer = p.b.engine.ssh_peer(&p.me(1), addr(1)).unwrap();
+    let first = p.status().requests[0].code.clone();
+    assert!(first.is_some());
+    // The one that waits is another device from here on
+    p.takes.state.lock().unwrap().requests[0].peer.key = wire::random();
+    let look = |code: &Option<String>| {
+        let mut asked = None;
+        let answer = (p.takes).look(&p.b.engine, p.me(2), &peer, code, &mut asked);
+        (answer, asked.is_some())
+    };
+    assert!(matches!(look(&first), (Some(Err(Reply::Busy)), false)));
+    assert_eq!(p.status().requests.len(), 1, "the first one still waits");
+    let other = Some("another".to_string());
+    assert!(matches!(look(&other), (None, true)));
+    // Those without a code are told apart by having none
+    p.takes.state.lock().unwrap().requests[0].code = None;
+    assert!(matches!(look(&None), (None, true)));
+}
+
+/// Who asks is held to the part it chose first, and may not try many
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_code_cannot_be_picked() {
+    let p = Pair::new("pick");
+    let mine = login::account(&None, None).unwrap();
+    p.takes.edit(&p.me(2), |n| n.turn_on(mine.clone())).unwrap();
+    let (from, to) = (p.me(1), p.me(2));
+    let secret = p.a.engine.secret_with(&to, wire::LABEL).unwrap();
+    let seal = |from, to, nonce| Seal {
+        secret: &secret,
+        from,
+        to,
+        nonce,
+    };
+    let part = wire::random();
+    let begin = async || {
+        let ask = Ask {
+            nonce: wire::random(),
+            key: wire::random(),
+            commit: Some(wire::commit(&from, &to, &part)),
+        };
+        let mut conn = p.connect(1).await;
+        wire::say(&mut conn, &seal(from, to, None), &ask)
+            .await
+            .unwrap();
+        let line = wire::read_line(&mut conn).await.unwrap();
+        let reply = seal(to, from, Some(ask.nonce)).open::<Reply>(&line);
+        (conn, ask, reply.unwrap())
+    };
+    let (mut conn, ask, reply) = begin().await;
+    assert!(matches!(reply, Reply::Compare { .. }));
+    let other = wire::Reveal {
+        part: wire::random(),
+    };
+    let mine = seal(from, to, Some(ask.nonce));
+    wire::say(&mut conn, &mine, &other).await.unwrap();
+    assert!(wire::read_line(&mut conn).await.is_err(), "hung up");
+    assert!(p.status().requests.is_empty(), "the user is not bothered");
+    // Given up as soon as the code is known, they still count
+    for _ in 1..CODES {
+        assert!(matches!(begin().await.2, Reply::Compare { .. }));
+    }
+    assert_eq!(begin().await.2, Reply::Busy);
+}
+
 /// The account terminals open in is the only one that may let anyone in
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn another_account_can_only_take_away() {
@@ -1151,6 +1325,7 @@ async fn another_account_can_only_take_away() {
     let account = store::Account {
         name: "nobody".into(),
         uid: 4_000_000_000,
+        sid: None,
     };
     p.takes
         .edit(&p.me(2), |n| n.turn_on(account.clone()))
@@ -1216,7 +1391,7 @@ async fn a_name_that_moves_lets_nobody_in() {
     let me = p.me(2);
     p.takes
         .edit(&me, |n| {
-            n.turn_on(login::account(None, None).unwrap());
+            n.turn_on(login::account(&None, None).unwrap());
         })
         .unwrap();
     let (_opening, _steps) = p.ask().await;
@@ -1262,6 +1437,10 @@ async fn a_name_that_moves_lets_nobody_in() {
     p.b.netmap(p.b.node(2), &[named(other.node(3), "n1.retail")]);
     p.allow(SshAction::Block);
     let engine = Some(&*p.b.engine);
+    let by_key = || (p.takes).set_device(&me, None, &theirs.to_base64(), engine, SshAction::Allow);
+    let e = by_key().unwrap_err().to_string();
+    assert!(e.contains("compared first"), "{e}");
+    p.takes.edit(&me, |n| n.confirm(theirs, "n1")).unwrap();
     let allowed = p
         .takes
         .set_device(&me, None, "n1", engine, SshAction::Allow);
@@ -1273,7 +1452,7 @@ async fn a_name_that_moves_lets_nobody_in() {
     assert!(allow(&addr(3).to_string()).is_err());
     assert!(p.status().devices.iter().all(blocked));
     // Its key is nobody else's
-    allow(&theirs.to_base64()).unwrap();
+    by_key().unwrap();
     let after = p.status().devices;
     assert!(after.iter().any(|d| d.node_key == real && blocked(d)));
     assert!(after.iter().any(|d| d.node_key == theirs && !blocked(d)));
@@ -1319,8 +1498,9 @@ async fn a_name_that_moves_lets_nobody_in() {
 async fn a_disk_that_takes_nothing_lets_nobody_in() {
     let p = Pair::new("disk");
     let me = p.me(2);
-    let account = login::account(None, None).unwrap();
+    let account = login::account(&None, None).unwrap();
     p.takes.edit(&me, |n| n.turn_on(account.clone())).unwrap();
+    p.compared();
     // In the way of the file it is written to
     let tmp = p.dirs[1].join("ssh.json.tmp");
     std::fs::create_dir(&tmp).unwrap();
@@ -1328,7 +1508,9 @@ async fn a_disk_that_takes_nothing_lets_nobody_in() {
     let allowed = p
         .takes
         .set_device(&me, None, "n1", engine, SshAction::Allow);
-    assert!(allowed.is_err() && p.status().devices.is_empty());
+    let e = allowed.unwrap_err().to_string();
+    assert!(!e.contains("compared"), "{e}");
+    assert_eq!(p.status().devices[0].state, SshKnown::Ask);
     let on = |on| SshAccess {
         on: Some(on),
         ..Default::default()
@@ -1398,11 +1580,11 @@ async fn a_note_that_cannot_be_written_changes_nothing() {
 /// Named because it can do less, say
 #[test]
 fn another_account_is_not_silently_ones_own() {
-    let mine = login::account(None, None);
+    let mine = login::account(&None, None);
     let Ok(mine) = mine else {
         return; // Root
     };
-    let named = |name| login::account(Some(mine.uid), Some(name));
+    let named = |name| login::account(&Some(mine.uid), Some(name));
     assert_eq!(named(&mine.name).unwrap().uid, mine.uid);
     let e = named("nobody").map(|a| a.name).unwrap_err().to_string();
     assert!(e.contains("only root"), "{e}");
@@ -1418,6 +1600,7 @@ async fn an_address_alone_opens_nothing() {
             n.turn_on(store::Account {
                 name: "me".into(),
                 uid: 1,
+                sid: None,
             });
             n.always_own(true);
         })
@@ -1434,6 +1617,7 @@ async fn an_address_alone_opens_nothing() {
     let ask = Ask {
         nonce: wire::random(),
         key: wire::random(),
+        commit: None,
     };
     let secret = p.a.engine.secret_with(&p.me(2), wire::LABEL).unwrap();
     let seal = |secret, from| Seal {

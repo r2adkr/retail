@@ -14,7 +14,6 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::net::SocketAddr;
-#[cfg(unix)]
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -28,33 +27,37 @@ use retail_proto::api::{
     SshRequest, SshSession, SshStatus, SshUnavailable,
 };
 use retail_proto::{Key, SSH_PORT};
-#[cfg(unix)]
 use tokio::net::TcpListener;
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
-#[cfg(unix)]
 use tokio::task::JoinSet;
 
 use crate::engine::{Engine, SshPeer};
-#[cfg(unix)]
 use crate::files::Callers;
-#[cfg(unix)]
 use store::Verdict;
 use store::{Net, Store};
 use wire::{Ask, Reply, Seal};
 
+#[cfg(any(windows, test))]
+pub mod host;
 #[cfg(unix)]
+pub mod login;
+#[cfg(windows)]
+#[path = "ssh/windows.rs"]
 pub mod login;
 mod store;
 #[cfg(all(test, target_os = "macos"))]
 mod tests;
-mod wire;
+pub mod wire;
 
 /// How long the receiving user has to answer
 const ASK_FOR: Duration = Duration::from_secs(120);
 /// After a "no", the same device does not get to ask again at once
 const QUIET: Duration = Duration::from_secs(60);
 const MAX_REQUESTS: usize = 8;
+/// How many codes are made in a minute. One in a thousand million fits another, so
+/// nobody may try many while the user looks at the right one.
+const CODES: usize = 10;
 const MAX_SESSIONS: usize = 32;
 const MAX_PER_DEVICE: usize = 8;
 /// How long a connection waits here for the `ssh` it was opened for, and how
@@ -96,6 +99,8 @@ struct State {
     /// Those that ended, and when
     recent: VecDeque<(Session, Instant)>,
     quiet: HashMap<Key, Instant>,
+    /// When the last codes to compare were made
+    codes: VecDeque<Instant>,
     /// Counts what the user turned off, blocked or took back, so that nothing
     /// begun before that gives it again
     taken: u64,
@@ -120,6 +125,8 @@ impl State {
 struct Request {
     id: u64,
     peer: SshPeer,
+    /// What the other device shows, too, if it was never let in before
+    code: Option<String>,
     /// The user has let it in, this one time
     once: bool,
 }
@@ -151,7 +158,10 @@ struct Ticket {
 }
 
 /// Who calls the local API, as the kernel says
+#[cfg(unix)]
 pub type Caller = Option<u32>;
+#[cfg(windows)]
+pub type Caller = Option<login::Who>;
 
 /// Why a device opens no terminal, worded where the user reads it
 #[derive(Debug)]
@@ -190,10 +200,7 @@ fn new_id() -> u64 {
 
 impl Ssh {
     pub fn new(state_dir: &Path) -> Self {
-        #[cfg(unix)]
         let dir = login::dir(state_dir);
-        #[cfg(not(unix))]
-        let dir = state_dir.join("ssh");
         Ssh {
             state: Mutex::new(State {
                 store: Store::load(state_dir.join("ssh.json")),
@@ -202,6 +209,7 @@ impl Ssh {
                 sessions: Vec::new(),
                 recent: VecDeque::new(),
                 quiet: HashMap::new(),
+                codes: VecDeque::new(),
                 taken: 0,
                 unsaved: false,
             }),
@@ -236,10 +244,7 @@ impl Ssh {
     }
 
     pub fn unavailable() -> Option<SshUnavailable> {
-        #[cfg(unix)]
-        return login::unavailable();
-        #[cfg(not(unix))]
-        Some(SshUnavailable::System)
+        login::unavailable()
     }
 
     /// `me`: this device's key in the current network
@@ -250,13 +255,17 @@ impl Ssh {
             unavailable: Self::unavailable(),
             on: net.on,
             account: net.account.as_ref().map(|a| a.name.clone()),
-            account_id: net.account.as_ref().map(|a| a.uid),
+            account_id: (net.account.as_ref())
+                .filter(|a| a.sid.is_none())
+                .map(|a| a.uid),
+            account_sid: net.account.as_ref().and_then(|a| a.sid.clone()),
             always_own: net.always_own,
             devices: (net.devices.iter())
                 .map(|d| SshDevice {
                     node_key: d.key,
                     name: d.name.clone(),
                     state: d.state,
+                    confirmed: d.confirmed,
                     last_used: d.last_used,
                 })
                 .collect(),
@@ -269,6 +278,9 @@ impl Ssh {
                     name: r.peer.name.clone(),
                     renamed: net.renamed(&r.peer),
                     guest: r.peer.guest,
+                    path: None,
+                    code: r.code.clone(),
+                    outdated: r.code.is_none() && !net.confirmed(&r.peer.key),
                 })
                 .collect(),
             sessions: s.sessions.iter().map(Session::shown).collect(),
@@ -396,24 +408,37 @@ impl Ssh {
     }
 
     /// Only the account that terminals open in may let anyone in, and root
-    fn may_allow(&self, me: &Key, caller: Caller) -> Result<()> {
+    fn may_allow(&self, me: &Key, caller: &Caller) -> Result<()> {
         let net = self.state.lock().unwrap().store.net(me);
         ensure!(net.on, "receiving terminals is off");
         Self::is_account(&net, caller)
     }
 
-    fn is_account(net: &Net, caller: Caller) -> Result<()> {
+    fn is_account(net: &Net, caller: &Caller) -> Result<()> {
         let account = net.account.as_ref();
         let account = account.context("receiving terminals is off")?;
-        #[cfg(unix)]
-        let caller = login::account(caller, Some(&account.name))
-            .ok()
-            .map(|a| a.uid);
+        let caller = login::account(caller, None).or_else(|_| {
+            // Root, who has to name one
+            login::account(caller, Some(&account.name))
+        });
         ensure!(
-            caller == Some(account.uid),
+            caller.is_ok_and(|c| (c.uid, &c.sid) == (account.uid, &account.sid)),
             "terminals open in the account {}, so only that account can allow this",
             account.name
         );
+        Ok(())
+    }
+
+    /// What lets someone in without asking needs more than a click on
+    /// Windows, where any program can click: Windows itself has asked, on
+    /// this computer's own screen, whether an administrator agrees
+    fn confirmed(caller: &Caller) -> Result<()> {
+        #[cfg(windows)]
+        ensure!(
+            caller.as_ref().is_some_and(|c| c.admin),
+            "this needs to be confirmed as administrator, on this computer"
+        );
+        let _ = caller;
         Ok(())
     }
 
@@ -423,11 +448,12 @@ impl Ssh {
             return self.change(me, since, |n| n.on = false);
         }
         if req.on == Some(true) {
-            self.turn_on(me, caller, since, req.account).await?;
+            self.turn_on(me, &caller, since, req.account).await?;
         }
         match req.always_own {
             Some(true) => {
-                self.may_allow(me, caller)?;
+                self.may_allow(me, &caller)?;
+                Self::confirmed(&caller)?;
                 self.change(me, since, |n| n.always_own(true))
             }
             Some(false) => self.change(me, since, |n| n.always_own(false)),
@@ -435,11 +461,10 @@ impl Ssh {
         }
     }
 
-    #[cfg(unix)]
     async fn turn_on(
         &self,
         me: &Key,
-        caller: Caller,
+        caller: &Caller,
         since: u64,
         named: Option<String>,
     ) -> Result<()> {
@@ -454,6 +479,7 @@ impl Ssh {
             None => {}
         }
         let account = login::account(caller, named.as_deref())?;
+        Self::confirmed(caller)?;
         let now = self.state.lock().unwrap().store.net(me);
         if let Some(other) = now.account.filter(|a| now.on && *a != account) {
             bail!(
@@ -466,11 +492,6 @@ impl Ssh {
         self.change(me, since, |n| n.turn_on(account.clone()))?;
         tracing::info!(account = %account.name, "receiving terminals is on");
         Ok(())
-    }
-
-    #[cfg(not(unix))]
-    async fn turn_on(&self, _: &Key, _: Caller, _: u64, _: Option<String>) -> Result<()> {
-        bail!("this kind of device cannot receive terminals")
     }
 
     /// `device`: its name, address or key. A name can mean several: the one
@@ -547,13 +568,24 @@ impl Ssh {
             SshAction::Forget => known,
         };
         match action {
-            SshAction::Allow => self.may_allow(me, caller)?,
+            SshAction::Allow => {
+                self.may_allow(me, &caller)?;
+                Self::confirmed(&caller)?;
+                let s = self.state.lock().unwrap();
+                for (key, name) in &which {
+                    let shown = |r: &Request| r.peer.key == *key && r.code.is_some();
+                    ensure!(
+                        net.confirmed(key) || s.requests.iter().any(shown),
+                        "{name} was never let in here, so its code has to be compared first: open a terminal from it, and allow it while it waits (if it is blocked, forget it before)"
+                    );
+                }
+            }
             // Without its block it may ask again. Nobody's account is at stake
             // if none was chosen yet.
             SshAction::Forget
                 if net.account.is_some() && which.iter().any(|(k, _)| net.blocks(k)) =>
             {
-                Self::is_account(&net, caller)?;
+                Self::is_account(&net, &caller)?;
             }
             _ => {}
         }
@@ -579,16 +611,31 @@ impl Ssh {
             return Ok(());
         }
         let since = self.begin(false);
-        let name = {
+        let found = {
             let s = self.state.lock().unwrap();
+            let confirmed = s.store.net(me).confirmed(&answer.node_key);
             (s.requests.iter().filter(|_| s.serving == Some(*me)))
                 .find(|r| r.id == id && r.peer.key == answer.node_key)
-                .map(|r| r.peer.name.clone())
+                .map(|r| (r.peer.clone(), confirmed || r.code.is_some()))
         };
-        let name = name.context("the request is no longer there")?;
-        self.may_allow(me, caller)?;
+        let (peer, known) = found.context("the request is no longer there")?;
+        self.may_allow(me, &caller)?;
+        ensure!(
+            known,
+            "{} shows no code to compare; update retail there first",
+            peer.name
+        );
         if answer.always {
-            return self.change(me, since, |n| n.allow(answer.node_key, &name));
+            Self::confirmed(&caller)?;
+            return self.change(me, since, |n| n.allow(peer.key, &peer.name));
+        }
+        if self.state.lock().unwrap().store.net(me).once_for_all(&peer) {
+            return self.change(me, since, |n| {
+                // Turned off meanwhile, it would be remembered for later
+                if n.once_for_all(&peer) {
+                    n.allow_own(peer.key, &peer.name);
+                }
+            });
         }
         let mut s = self.state.lock().unwrap();
         ensure!(s.taken == since, LATE);
@@ -607,7 +654,6 @@ impl Ssh {
     // --- Receiving ---
 
     /// Until `stop` turns true (the session ends)
-    #[cfg(unix)]
     pub async fn serve(
         self: Arc<Self>,
         engine: Arc<Engine>,
@@ -640,6 +686,8 @@ impl Ssh {
                     continue;
                 }
             };
+            // Windows lets no one in otherwise
+            let _inbound = crate::firewall::Inbound::take();
             let callers = Arc::new(Callers::default());
             while on() && !*stop.borrow() {
                 let accepted = tokio::select! {
@@ -676,18 +724,7 @@ impl Ssh {
         Ok(())
     }
 
-    #[cfg(not(unix))]
-    pub async fn serve(
-        self: Arc<Self>,
-        _engine: Arc<Engine>,
-        _me: Key,
-        _stop: watch::Receiver<bool>,
-    ) -> Result<()> {
-        Ok(())
-    }
-
     /// One connection, from its first line to the end of its terminal
-    #[cfg(unix)]
     async fn receive(
         self: &Arc<Self>,
         engine: &Engine,
@@ -721,7 +758,12 @@ impl Ssh {
             nonce: Some(ask.nonce),
         };
 
-        let id = match self.admit(engine, me, &peer, &mut conn, &reply).await? {
+        let code = match self.compare(me, &peer, &ask, &mut conn, &reply).await? {
+            Ok(n) => n,
+            Err(no) => return wire::say(&mut conn, &reply, &no).await,
+        };
+        let admitted = self.admit(engine, me, &peer, code, &mut conn, &reply);
+        let id = match admitted.await? {
             Ok(id) => id,
             Err(no) => return wire::say(&mut conn, &reply, &no).await,
         };
@@ -738,7 +780,7 @@ impl Ssh {
             }
         };
         let open = Reply::Open {
-            account: account.name.clone(),
+            account: account.login().to_string(),
             host_key: login.host,
         };
         wire::say(&mut conn, &reply, &open).await?;
@@ -746,10 +788,19 @@ impl Ssh {
         let conn = conn.into_std()?;
         let mut running = login.start(&conn)?;
         tracing::info!(from = %peer.name, account = %account.name, "a terminal is open");
+        let mut once = false;
         (self.state.lock().unwrap().sessions.iter_mut())
             .filter(|t| t.id == id)
-            .for_each(|t| t.started = true);
-        self.note(&me, |n| n.used(&peer, now()));
+            .for_each(|t| {
+                t.started = true;
+                once = t.once;
+            });
+        self.note(&me, |n| {
+            if once && n.account.as_ref() == Some(&account) {
+                n.confirm(peer.key, &peer.name);
+            }
+            n.used(&peer, now());
+        });
 
         let (mut changed, mut table) = (self.changed.subscribe(), engine.table_changed.subscribe());
         let files = tokio::time::sleep(LOGIN_WITHIN);
@@ -775,14 +826,66 @@ impl Ssh {
         Ok(())
     }
 
+    /// The code that both devices show, if the user is going to be asked
+    /// about one that was never let in: `None` if not, or if it is too old to
+    /// show one. Or what to answer instead.
+    async fn compare(
+        &self,
+        me: Key,
+        peer: &SshPeer,
+        ask: &Ask,
+        conn: &mut TcpStream,
+        reply: &Seal<'_>,
+    ) -> Result<std::result::Result<Option<String>, Reply>> {
+        let Some(commit) = ask.commit else {
+            return Ok(Ok(None));
+        };
+        {
+            let mut s = self.state.lock().unwrap();
+            let net = s.store.net(&me);
+            if net.verdict(peer) != Verdict::Ask || net.confirmed(&peer.key) {
+                return Ok(Ok(None));
+            }
+            let quiet = s.quiet.get(&peer.key);
+            if quiet.is_some_and(|at| at.elapsed() < QUIET) {
+                return Ok(Err(Reply::No));
+            }
+            // Counted before it can know its code, whether it goes on or not
+            s.codes.retain(|at| at.elapsed() < Duration::from_secs(60));
+            if s.codes.len() >= CODES {
+                return Ok(Err(Reply::Busy));
+            }
+            s.codes.push_back(Instant::now());
+        }
+        let part = wire::random();
+        wire::say(conn, reply, &Reply::Compare { part }).await?;
+        let line = tokio::time::timeout(Duration::from_secs(10), wire::read_line(conn));
+        let from = Seal {
+            from: peer.key,
+            to: me,
+            ..*reply
+        };
+        let theirs: wire::Reveal = from.open(&line.await.context("shows no code")??)?;
+        ensure!(
+            wire::commit(&peer.key, &me, &theirs.part) == commit,
+            "its code is not the one it was bound to"
+        );
+        let both = wire::Both {
+            from: peer.key,
+            to: me,
+            ask,
+        };
+        Ok(Ok(Some(both.code(&theirs.part, &part))))
+    }
+
     /// Lets the device in, asking the user if need be: the session's number,
     /// or what to answer instead
-    #[cfg(unix)]
     async fn admit(
         &self,
         engine: &Engine,
         me: Key,
         peer: &SshPeer,
+        code: Option<String>,
         conn: &mut TcpStream,
         reply: &Seal<'_>,
     ) -> Result<std::result::Result<u64, Reply>> {
@@ -791,7 +894,7 @@ impl Ssh {
         let until = tokio::time::sleep(ASK_FOR);
         tokio::pin!(until);
         loop {
-            if let Some(answer) = self.look(engine, me, peer, &mut asked) {
+            if let Some(answer) = self.look(engine, me, peer, &code, &mut asked) {
                 return Ok(answer);
             }
             if let Some(a) = asked.as_mut().filter(|a| !a.told) {
@@ -810,12 +913,12 @@ impl Ssh {
     }
 
     /// How the device stands now: `None` while the user has not answered
-    #[cfg(unix)]
     fn look<'a>(
         &'a self,
         engine: &Engine,
         me: Key,
         peer: &SshPeer,
+        code: &Option<String>,
         asked: &mut Option<Asked<'a>>,
     ) -> Option<std::result::Result<u64, Reply>> {
         // As the network has it now, not as it was when it asked
@@ -855,7 +958,10 @@ impl Ssh {
                     return Some(Err(Reply::No));
                 }
                 s.requests.retain(|r| r.peer.key != peer.key);
-                if s.requests.len() >= MAX_REQUESTS {
+                // No two that wait show the same: one could be taken for the
+                // other. The device asks anew, which makes another code.
+                let same = |r: &Request| code.is_some() && r.code == *code;
+                if s.requests.len() >= MAX_REQUESTS || s.requests.iter().any(same) {
                     return Some(Err(Reply::Busy));
                 }
                 let id = new_id();
@@ -863,6 +969,7 @@ impl Ssh {
                 s.requests.push(Request {
                     id,
                     peer,
+                    code: code.clone(),
                     once: false,
                 });
                 *asked = Some(Asked {
@@ -879,7 +986,6 @@ impl Ssh {
     }
 
     /// Whether a terminal may stay open
-    #[cfg(unix)]
     fn holds(&self, engine: &Engine, me: Key, account: &store::Account, id: u64) -> bool {
         let s = self.state.lock().unwrap();
         let Some(t) = s.sessions.iter().find(|t| t.id == id) else {
@@ -954,9 +1060,11 @@ impl Ssh {
         let secret = engine.secret_with(&peer.key, wire::LABEL);
         let secret = secret.context("bad key")?;
         let key = wire::OneKey::new()?;
+        let part = wire::random();
         let ask = Ask {
             nonce: wire::random(),
             key: key.public,
+            commit: Some(wire::commit(me, &peer.key, &part)),
         };
         let seal = Seal {
             secret: &secret,
@@ -972,22 +1080,43 @@ impl Ssh {
             nonce: Some(ask.nonce),
         };
         let no = |why| Err(refused(peer, why));
-        let mut within = Duration::from_secs(20);
+        let mut until = Instant::now() + Duration::from_secs(20);
+        let (mut code, mut waits) = (None, false);
         let (account, host_key) = loop {
             let line = tokio::select! {
                 l = wire::read_line(&mut conn) => l,
-                _ = tokio::time::sleep(within) => return no(SshRefusal::NoAnswer),
+                _ = tokio::time::sleep_until(until.into()) => return no(SshRefusal::NoAnswer),
                 _ = tell.closed() => bail!("given up"),
             };
             let Ok(line) = line else {
                 return no(SshRefusal::NoAnswer);
             };
             match theirs.open::<Reply>(&line)? {
-                Reply::Wait => {
-                    within = ASK_FOR + Duration::from_secs(10);
+                // Only once: the longer the code is shown, the more often one
+                // in between could try for the same
+                Reply::Wait if !waits => {
+                    waits = true;
+                    until = Instant::now() + ASK_FOR + Duration::from_secs(10);
                     let name = peer.name.clone();
-                    let _ = tell.send(SshOpening::Waiting { name }).await;
+                    let code = code.clone();
+                    let _ = tell.send(SshOpening::Waiting { name, code }).await;
                 }
+                Reply::Wait => {}
+                // Only once: another part would give another code
+                Reply::Compare { part: their } if code.is_none() => {
+                    let mine = Seal {
+                        nonce: Some(ask.nonce),
+                        ..seal
+                    };
+                    wire::say(&mut conn, &mine, &wire::Reveal { part }).await?;
+                    let both = wire::Both {
+                        from: *me,
+                        to: peer.key,
+                        ask: &ask,
+                    };
+                    code = Some(both.code(&part, &their));
+                }
+                Reply::Compare { .. } => bail!("{} asked for two codes", peer.name),
                 Reply::Open { account, host_key } => break (account, host_key),
                 Reply::No => return no(SshRefusal::NotAllowed),
                 Reply::Busy => return no(SshRefusal::Busy),
@@ -1066,14 +1195,12 @@ impl Ssh {
 }
 
 /// A request in the list, for as long as the device waits
-#[cfg(unix)]
 struct Asked<'a> {
     ssh: &'a Ssh,
     id: u64,
     told: bool,
 }
 
-#[cfg(unix)]
 impl Drop for Asked<'_> {
     fn drop(&mut self) {
         let mut s = self.ssh.state.lock().unwrap();
@@ -1082,20 +1209,17 @@ impl Drop for Asked<'_> {
 }
 
 /// A terminal in the list, until it has ended
-#[cfg(unix)]
 struct Listed<'a> {
     ssh: &'a Ssh,
     id: u64,
 }
 
-#[cfg(unix)]
 impl Drop for Listed<'_> {
     fn drop(&mut self) {
         self.ssh.end_session(self.id);
     }
 }
 
-#[cfg(unix)]
 fn now() -> i64 {
     let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
     since.map_or(0, |d| d.as_secs() as i64)

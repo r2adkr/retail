@@ -159,6 +159,32 @@ async fn the_host_joins_a_restored_server_that_knows_an_older_token() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+#[tokio::test]
+async fn the_page_cannot_remove_the_servers_own_device() {
+    let dir = temp_dir("own-stays");
+    let (b, port) = (device(&dir), free_port());
+    host(&b, port, true).await;
+    let own = b.own_node().await.unwrap().0;
+    assert!(b.server_delete_other(own, true).await.is_err());
+    assert!(in_own_network(&b).await);
+    b.server_stop().await.unwrap();
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// Device numbers given out after the backup are given out again, to others
+#[tokio::test]
+async fn who_may_manage_comes_from_the_backup_too() {
+    let dir = temp_dir("managers");
+    let (b, port) = (device(&dir), free_port());
+    host(&b, port, false).await;
+    b.host.set_web_admin(3, true).unwrap();
+    let backup = b.host.backup(PASSPHRASE).await.unwrap();
+    b.host.set_web_admin(9, true).unwrap();
+    restore(&b, &backup).await;
+    assert_eq!(b.host.web_admins(), [3]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// Its own server had the same address, and another certificate
 #[tokio::test]
 async fn a_device_that_hosted_before_joins_the_server_it_restored() {

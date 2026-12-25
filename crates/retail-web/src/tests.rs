@@ -485,7 +485,7 @@ async fn the_app_of_an_allowed_device_can_do_what_the_page_can() {
             ("/server/nodes/2/groups", r#"{"groups":[2]}"#),
             ("/server/nodes/2/routes", r#"{"routes":["10.1.0.0/16"]}"#),
             ("/server/nodes/2/renew", r#"{"never":true}"#),
-            ("/server/nodes/2/admin", r#"{"allowed":true}"#),
+            ("/server/nodes/2/admin", r#"{"allowed":false}"#),
             ("/server/nodes/2/delete", r#"{"revoke_invite":true}"#),
             ("/server/nodes/2/delete", "{}"),
             ("/server/groups", r#"{"id":0,"name":"Games"}"#),
@@ -503,6 +503,15 @@ async fn the_app_of_an_allowed_device_can_do_what_the_page_can() {
             let done = at.change(path, &body, soon);
             assert!(done.is_ok(), "{path}: {done:?}");
         }
+        // Whoever got into it is not to let in more, nor to put programs into
+        // the installers of others
+        let more = serde_json::json!({"allowed": true});
+        let more = at.change("/server/nodes/2/admin", &more, soon);
+        assert!(more.unwrap_err().contains("own device"));
+        let program = std::env::temp_dir().join("retail-tray");
+        std::fs::write(&program, b"\x7fELF").unwrap();
+        let given = at.supply("linux-x86_64", &program);
+        assert!(given.unwrap_err().contains("own device"));
         let invite = serde_json::json!({"reusable": false, "groups": [2]});
         let made: InviteResponse = at.post("/server/invite", &invite, soon).unwrap();
         assert_eq!(made.code, "retail1.x");
@@ -670,9 +679,7 @@ async fn an_upload_ends_at_the_limit() {
         let pieces = program.chunks(64 << 10).map(<[u8]>::to_vec);
         let pieces: Vec<_> = pieces.map(Ok::<_, std::io::Error>).collect();
         let body = axum::body::Body::from_stream(futures_util::stream::iter(pieces));
-        store(&b, "linux-x86_64", "retail", body, true)
-            .await
-            .status()
+        store(&b, "linux-x86_64", "retail", body).await.status()
     };
     assert_eq!(send(MAX_UPLOAD + 1).await, StatusCode::BAD_REQUEST);
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);

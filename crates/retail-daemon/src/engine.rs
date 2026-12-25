@@ -62,6 +62,8 @@ const PROBE_INTERVAL: Duration = Duration::from_secs(3);
 /// by the relay. The peer keeps its last 8 sessions, and each handshake makes
 /// one there even if the answer never arrives: without this, the session that
 /// the relayed traffic uses is gone after 8 (up to 35 s of silence, measured).
+/// It goes there alone at first: the peer answers only the first copy, the way
+/// that one came, so one sent directly too would win the race and be lost.
 const PROOF_BY_RELAY: u32 = 4;
 /// A peer stays on the relay through idle periods (keepalives every 25 s
 /// through the relay keep it fresh) instead of flapping back to searching.
@@ -275,26 +277,31 @@ pub struct SshPeer {
 impl SshPeer {
     /// `we_own`: this device is one of the administrator's own
     fn new(key: Key, info: &PeerInfo, we_own: bool) -> Self {
-        // Only what the server makes names of itself. Remembered names are
-        // compared with it, and it is part of commands the user is shown.
-        let name = info.dns_name.split('.').next().unwrap_or_default();
-        let name: String = (name.chars())
-            .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
-            .take(63)
-            .collect();
         SshPeer {
             key,
             ip: info.ip,
-            name: match name.trim_matches('-') {
-                "" => "device".into(),
-                name => name.to_ascii_lowercase(),
-            },
+            name: network_name(&info.dns_name),
             hostname: info.hostname.clone(),
             own: info.own,
             guest: we_own && !info.own,
             may_ask: info.ssh,
             takes: info.takes_ssh,
         }
+    }
+}
+
+/// The first part of a name in the network: only what the server makes names
+/// of itself. Remembered names are compared with it, and it is part of
+/// commands the user is shown.
+pub fn network_name(dns_name: &str) -> String {
+    let name = dns_name.split('.').next().unwrap_or_default();
+    let name: String = (name.chars())
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-')
+        .take(63)
+        .collect();
+    match name.trim_matches('-') {
+        "" => "device".into(),
+        name => name.to_ascii_lowercase(),
     }
 }
 
@@ -366,7 +373,7 @@ enum Probe {
     Keepalive,
     /// To prove both directions
     Handshake,
-    /// One by the relay instead (see `PROOF_BY_RELAY`)
+    /// One by the relay alone (see `PROOF_BY_RELAY`)
     Renewal,
 }
 
@@ -449,6 +456,12 @@ impl PeerInfo {
             .map(|(k, a, _)| (k, a))
     }
 
+    /// The last handshake that probed a lost direct path went by the relay.
+    /// `server`: the server's relay can be used.
+    fn renewing(&self, server: bool) -> bool {
+        self.proofs.is_multiple_of(PROOF_BY_RELAY) && (server || self.via_fresh().is_some())
+    }
+
     /// The direct path does not work: it is used again only after a
     /// handshake answered over UDP
     fn distrust(&mut self) {
@@ -478,6 +491,8 @@ pub struct Peer {
     is_exit: AtomicBool,
     /// What we take from it (access rules)
     filter: Arc<crate::filter::Filter>,
+    /// The user has not let it in (`trust`): nothing passes
+    held: AtomicBool,
     /// Networks we reach through it (subnet routes we accepted)
     routes: RwLock<Arc<[Ipv4Net]>>,
     /// What this device passes on from it for others
@@ -511,6 +526,7 @@ struct Behind {
     hub: Arc<Peer>,
     /// What we take from it (access rules)
     filter: Arc<crate::filter::Filter>,
+    held: bool,
 }
 
 /// What becomes of a packet from a peer
@@ -700,8 +716,9 @@ impl Peer {
     }
 
     /// While the peer is reached through the relay, says whether a direct
-    /// probe is due (and notes that one is being sent), and which.
-    fn probe_due(&self) -> Option<Probe> {
+    /// probe is due (and notes that one is being sent), and which. `server`:
+    /// see `PeerInfo::renewing`.
+    fn probe_due(&self, server: bool) -> Option<Probe> {
         let mut info = self.info.lock().unwrap();
         if !info.uses_relay()
             || info
@@ -715,7 +732,7 @@ impl Peer {
             return Some(Probe::Keepalive);
         }
         info.proofs += 1;
-        Some(if info.proofs.is_multiple_of(PROOF_BY_RELAY) {
+        Some(if info.renewing(server) {
             Probe::Renewal
         } else {
             Probe::Handshake
@@ -724,14 +741,18 @@ impl Peer {
 
     /// The handshake that last probed a lost direct path, to be sent there
     /// once more while there is data to send. It may have been lost itself,
-    /// and a peer that has seen it ignores the copy.
-    fn proof_again(&self) -> Option<(Vec<u8>, SocketAddr)> {
+    /// and a peer that has seen it ignores the copy. One that went by the relay
+    /// gets time to arrive there first.
+    fn proof_again(&self, server: bool) -> Option<(Vec<u8>, SocketAddr)> {
         let info = self.info.lock().unwrap();
         let recent = |t: Option<Instant>, d| t.is_some_and(|t| t.elapsed() < d);
         if !info.needs_proof || !recent(info.tx_at, ACTIVE_KEEPALIVE) {
             return None;
         }
         let (init, at) = info.last_init.as_ref()?;
+        if info.renewing(server) && at.elapsed() < RELAY_DELAY {
+            return None;
+        }
         (at.elapsed() < PROBE_INTERVAL).then_some((init.clone(), info.endpoint?))
     }
 
@@ -743,6 +764,10 @@ impl Peer {
 
     fn ip(&self) -> Ipv4Addr {
         self.info.lock().unwrap().ip
+    }
+
+    fn held(&self) -> bool {
+        self.held.load(Ordering::Relaxed)
     }
 
     fn routes(&self) -> Arc<[Ipv4Net]> {
@@ -811,10 +836,12 @@ impl PeerTable {
     }
 
     fn select_exit(&mut self, key: Option<Key>) {
+        // One not let in carries nothing, and nothing goes around it either
+        let exit = |p: &Arc<Peer>| Some(p.key) == key && !p.held();
         for p in self.by_key.values() {
-            p.is_exit.store(Some(p.key) == key, Ordering::Relaxed);
+            p.is_exit.store(exit(p), Ordering::Relaxed);
         }
-        self.exit = key.and_then(|k| self.by_key.get(&k).cloned());
+        self.exit = self.by_key.values().find(|p| exit(p)).cloned();
     }
 }
 
@@ -1104,6 +1131,11 @@ pub struct Engine {
     /// This is one of the administrator's own devices, as the server says.
     /// `None` until it has said.
     self_own: Mutex<Option<bool>>,
+    /// Whom the user of this device lets in
+    trust: std::sync::OnceLock<Arc<crate::trust::Trust>>,
+    /// What the server said last, to look at it again
+    last_netmap: Mutex<Option<NetMap>>,
+    applying: Mutex<()>,
     /// Counts the tables of devices, after each is in use
     pub table_changed: watch::Sender<u64>,
     /// Queries to the MagicDNS address, for `dns_loop`
@@ -1290,6 +1322,9 @@ impl Engine {
             handshake_sources: Mutex::default(),
             self_dns_name: Mutex::default(),
             self_own: Mutex::default(),
+            trust: Default::default(),
+            last_netmap: Mutex::default(),
+            applying: Mutex::default(),
             table_changed: watch::Sender::new(0),
             dns_queries,
             dns_queries_rx: Mutex::new(Some(dns_queries_rx)),
@@ -1334,6 +1369,9 @@ impl Engine {
 
     /// Sends one IP packet through a peer's tunnel
     fn send_packet(&self, peer: &Peer, packet: &[u8]) {
+        if peer.held() {
+            return;
+        }
         let mut out = vec![0u8; (packet.len() + 32).max(148)];
         let n = {
             let mut tunn = peer.tunn();
@@ -1354,6 +1392,9 @@ impl Engine {
         let Some((src, dst)) = addresses(packet) else {
             return Fate::Dropped;
         };
+        if peer.held() {
+            return Fate::Dropped;
+        }
         // The usual case first
         if dst != self.self_ip
             && self.mesh.contains(dst)
@@ -1365,7 +1406,7 @@ impl Engine {
         // From a plain WireGuard app through this peer: under its own rules
         let ours = if src != peer.ip() && self.mesh.contains(src) {
             let from = self.peers.read().unwrap().behind.get(&src).cloned();
-            from.is_some_and(|b| b.filter.inbound(packet, here))
+            from.is_some_and(|b| !b.held && b.filter.inbound(packet, here))
         } else {
             peer.filter.inbound(packet, here)
         };
@@ -1379,7 +1420,7 @@ impl Engine {
         let Some(to) = self.peers.read().unwrap().by_ip.get(&dst).cloned() else {
             return false;
         };
-        if !(from.plain || to.plain) || from.key == to.key {
+        if !(from.plain || to.plain) || from.key == to.key || to.held() {
             return false;
         }
         if from.plain {
@@ -1480,16 +1521,15 @@ impl Engine {
         table
             .by_ip
             .get(&ip)
-            .is_some_and(|p| !p.info.lock().unwrap().no_files)
+            .is_some_and(|p| !p.held() && !p.info.lock().unwrap().no_files)
     }
 
     /// The device with this key, if it is in the network at `ip` now. By key,
     /// since the server may give an address to another device at any time.
-    #[cfg(unix)]
     pub fn ssh_peer(&self, key: &Key, ip: Ipv4Addr) -> Option<SshPeer> {
         let we_own = self.self_own() == Some(true);
         let table = self.peers.read().unwrap();
-        let p = table.by_key.get(key).filter(|p| !p.plain)?;
+        let p = (table.by_key.get(key)).filter(|p| !p.plain && !p.held())?;
         let info = p.info.lock().unwrap();
         (info.ip == ip).then(|| SshPeer::new(p.key, &info, we_own))
     }
@@ -1500,7 +1540,7 @@ impl Engine {
         let we_own = self.self_own() == Some(true);
         let table = self.peers.read().unwrap();
         let mut found = Vec::new();
-        for p in table.by_key.values().filter(|p| !p.plain) {
+        for p in (table.by_key.values()).filter(|p| !p.plain && !p.held()) {
             let info = p.info.lock().unwrap();
             let peer = SshPeer::new(p.key, &info, we_own);
             if p.key.to_base64() == name {
@@ -1523,8 +1563,15 @@ impl Engine {
         let (key, ..) = self.find_peer(name)?;
         let table = self.peers.read().unwrap();
         let p = table.by_key.get(&key).context("the device just left")?;
+        anyhow::ensure!(!p.held(), "{name} is not allowed on this device yet");
         let info = p.info.lock().unwrap();
         Ok(SshPeer::new(p.key, &info, we_own))
+    }
+
+    #[cfg(all(test, target_os = "macos"))]
+    pub fn lets_in(&self, key: &Key) -> bool {
+        let table = self.peers.read().unwrap();
+        table.by_key.get(key).is_some_and(|p| !p.held())
     }
 
     /// A secret only this device and `peer` can compute, for `label`. `None`
@@ -1685,7 +1732,26 @@ impl Engine {
         self.endpoints.borrow().clone()
     }
 
+    /// The user decided about a device: the network is looked at again
+    pub fn judge_again(&self) {
+        let last = self.last_netmap.lock().unwrap().clone();
+        if let Some(nm) = last {
+            self.apply_netmap(nm);
+        }
+    }
+
+    /// Who decides which devices are let in. Before the first netmap; without
+    /// one, as in tests, the server does.
+    pub fn set_trust(&self, trust: Arc<crate::trust::Trust>) {
+        let _ = self.trust.set(trust);
+    }
+
     pub fn apply_netmap(&self, nm: NetMap) {
+        // One after the other, or an older verdict could stay
+        let _one = self.applying.lock().unwrap_or_else(PoisonError::into_inner);
+        if self.trust.get().is_some() {
+            *self.last_netmap.lock().unwrap() = Some(nm.clone());
+        }
         let own_key = Key(self.public.to_bytes());
         if nm.self_node.ip != self.self_ip {
             tracing::warn!(
@@ -1709,15 +1775,27 @@ impl Engine {
                 n.node_key != own_key && n.ip != self.self_ip && mesh::is_device_ip(self.mesh, n.ip)
             })
         };
+        let trust = self.trust.get();
+        let judged = trust.map(|t| t.judge(&own_key, &nm, valid_peers().collect()));
+        // What this device's user lets the server say about a device
+        let verdict = |k: &Key| match &judged {
+            Some(j) => j.devices.get(k).cloned().unwrap_or_default(),
+            None => crate::trust::Verdict::free(),
+        };
+        let let_in = |n: &&Node| !verdict(&n.node_key).held;
         let names = crate::magicdns::Names::new(
-            std::iter::once((nm.self_node.dns_name.as_str(), self.self_ip))
-                .chain(valid_peers().map(|n| (n.dns_name.as_str(), n.ip))),
+            std::iter::once((nm.self_node.dns_name.as_str(), self.self_ip)).chain(
+                valid_peers()
+                    .filter(let_in)
+                    .map(|n| (n.dns_name.as_str(), n.ip)),
+            ),
         );
         *self.names.write().unwrap() = names;
         *self.self_dns_name.lock().unwrap() = nm.self_node.dns_name.clone();
         *self.self_own.lock().unwrap() = Some(nm.self_node.own);
+        let helper = nm.helper && judged.as_ref().is_none_or(|j| j.helper);
         self.helper_role
-            .send_if_modified(|h| std::mem::replace(h, nm.helper) != nm.helper);
+            .send_if_modified(|h| std::mem::replace(h, helper) != helper);
         {
             let mut k = self.key_state.lock().unwrap();
             if nm.expired && !k.1 {
@@ -1730,7 +1808,7 @@ impl Engine {
         // Only another device of the mesh: anything else is not reached
         // through the tunnel
         *self.manage.lock().unwrap() =
-            (nm.manage).filter(|at| valid_peers().any(|n| n.ip == *at.ip()));
+            (nm.manage).filter(|at| valid_peers().filter(let_in).any(|n| n.ip == *at.ip()));
         let addrs: Vec<String> = nm
             .server_addrs
             .iter()
@@ -1760,8 +1838,11 @@ impl Engine {
         let local = crate::host::local_networks();
         let accepted: Vec<(Ipv4Net, Key)> = valid_peers()
             .flat_map(|n| n.routes.iter().map(move |r| (*r, n.node_key)))
-            .filter(|(r, _)| {
-                r.check_route_for(self.mesh).is_ok()
+            .filter(|(r, k)| {
+                let v = verdict(k);
+                !v.held
+                    && v.routes.is_none_or(|routes| routes.contains(r))
+                    && r.check_route_for(self.mesh).is_ok()
                     && !local.iter().any(|l| l.overlaps(r))
                     && !own_routes.iter().any(|o| o.overlaps(r))
             })
@@ -1795,6 +1876,7 @@ impl Engine {
                     .map(|(r, _)| *r)
                     .collect();
                 let plain = node.via.is_some();
+                let held = verdict(&node.node_key).held;
                 let peer = match old.by_key.get(&node.node_key) {
                     // At another address it starts anew: the filter is the address's
                     Some(p) if p.plain == plain && p.ip() == node.ip => {
@@ -1817,6 +1899,7 @@ impl Engine {
                         info.lan = node.lan.clone();
                         info.relay = node.relay;
                         drop(info);
+                        p.held.store(held, Ordering::Relaxed);
                         p.filter.set(&node.accept);
                         p.filter.set_exit(!node.no_exit);
                         *p.routes.write().unwrap() = routes.clone();
@@ -1827,6 +1910,7 @@ impl Engine {
                     }
                     _ => {
                         let p = Arc::new(self.new_peer(node, candidates));
+                        p.held.store(held, Ordering::Relaxed);
                         *p.routes.write().unwrap() = routes.clone();
                         tracing::info!(peer = %node.hostname, ip = %node.ip, "peer added");
                         // A phone connects by itself, from wherever it is
@@ -1858,6 +1942,7 @@ impl Engine {
                     online: node.online,
                     hub: hub.clone(),
                     filter,
+                    held: verdict(&node.node_key).held || hub.held(),
                 };
                 table.behind.insert(node.ip, Arc::new(behind));
             }
@@ -1936,6 +2021,8 @@ impl Engine {
             tunn: Mutex::new(tunn),
             is_exit: AtomicBool::new(false),
             filter,
+            // Until who made it has looked
+            held: AtomicBool::new(true),
             routes: RwLock::new(Arc::from(Vec::new())),
             info: Mutex::new(PeerInfo {
                 hostname: display_safe(&node.hostname),
@@ -2026,6 +2113,19 @@ impl Engine {
         }
     }
 
+    /// By the relay that carries the peer, and not to its direct addresses
+    fn send_relayed(&self, peer: &Peer, data: &[u8]) {
+        self.relay_send(&peer.key, std::iter::once(data));
+        match self.route_of(peer) {
+            Route::Via(addr) => self.send_via(addr, &peer.key, data),
+            _ => {
+                for addr in self.relaying_devices(peer) {
+                    self.send_via(addr, &peer.key, data);
+                }
+            }
+        }
+    }
+
     /// `Peer::route`, through another device when one relays it
     fn route_of(&self, peer: &Peer) -> Route {
         match peer.route() {
@@ -2046,7 +2146,7 @@ impl Engine {
         peers
             .by_key
             .values()
-            .filter(|p| p.key != peer.key)
+            .filter(|p| p.key != peer.key && !p.held())
             .filter_map(|p| {
                 let info = p.info.lock().unwrap();
                 if info.relay && info.online {
@@ -2090,7 +2190,7 @@ impl Engine {
             };
             let src = peers.by_key.values().find(|p| {
                 let info = p.info.lock().unwrap();
-                info.endpoint == Some(from) && info.fresh()
+                info.endpoint == Some(from) && info.fresh() && !p.held() && !dst.held()
             });
             let Some(src) = src.cloned() else { return };
             (src, dst)
@@ -2588,6 +2688,9 @@ impl Engine {
                 }
                 continue;
             };
+            if peer.held() || behind.as_ref().is_some_and(|b| b.held) {
+                continue;
+            }
             let filter = behind.as_ref().map_or(&peer.filter, |b| &b.filter);
             for j in range.clone() {
                 // What others send through this device is no flow of its own
@@ -3175,7 +3278,7 @@ impl Engine {
                 .ping
                 .answered(nonce, Instant::now()),
             // Only from peers that may reach this device in full, onto one of its own networks
-            Msg::Wake(mac, to) if for_me && !peer.filter.restricted() => {
+            Msg::Wake(mac, to) if for_me && !peer.held() && !peer.filter.restricted() => {
                 let mut last = self.last_wake.lock().unwrap();
                 if last.is_some_and(|t| t.elapsed() < Duration::from_millis(200)) {
                     return true;
@@ -3234,7 +3337,7 @@ impl Engine {
                     .context("sending the Wake-on-LAN packet")?;
                 sent.push("this device".to_string());
             }
-            for p in peers.iter().filter(|p| p.key != key) {
+            for p in peers.iter().filter(|p| p.key != key && !p.held()) {
                 let (online, ip, name, near) = {
                     let i = p.info.lock().unwrap();
                     (
@@ -3508,6 +3611,7 @@ impl Engine {
                 .values()
                 .cloned()
                 .collect();
+            let server = self.control_connected.load(Ordering::Relaxed);
             for p in peers {
                 let (result, established, tx, rx) = {
                     let mut tunn = p.tunn();
@@ -3551,7 +3655,7 @@ impl Engine {
                     self.send_to_peer(&p, &out[..n]);
                 } else if !established {
                     self.resend_init(&p);
-                } else if let Some(probe) = p.probe_due() {
+                } else if let Some(probe) = p.probe_due(server) {
                     let n = {
                         let mut tunn = p.tunn();
                         match probe {
@@ -3561,18 +3665,18 @@ impl Engine {
                         .len_if_network()
                     };
                     let Some(n) = n else { continue };
-                    if let Probe::Renewal = probe {
-                        self.send_to_peer(&p, &out[..n]);
-                        continue;
-                    }
-                    if let Probe::Handshake = probe {
+                    if !matches!(probe, Probe::Keepalive) {
                         let init = Some((out[..n].to_vec(), Instant::now()));
                         p.info.lock().unwrap().last_init = init;
+                    }
+                    if let Probe::Renewal = probe {
+                        self.send_relayed(&p, &out[..n]);
+                        continue;
                     }
                     for dst in p.candidates() {
                         self.send_now(&out[..n], dst);
                     }
-                } else if let Some((init, dst)) = p.proof_again() {
+                } else if let Some((init, dst)) = p.proof_again(server) {
                     self.send_now(&init, dst);
                 }
             }
@@ -3963,6 +4067,7 @@ impl Engine {
                     refuses_files: info.refuses_files,
                     own: info.own,
                     takes_ssh: info.takes_ssh && !p.plain,
+                    held: p.held(),
                 }
             })
             .collect();
@@ -4000,6 +4105,7 @@ impl Engine {
             refuses_files: true,
             own: false,
             takes_ssh: false,
+            held: b.held,
         }));
         out.sort_by_key(|p| p.ip);
         out

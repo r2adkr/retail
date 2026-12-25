@@ -124,7 +124,7 @@ pub fn ssh_access(addr: SocketAddr, req: &SshAccess) -> ApiEvent {
     ApiEvent::Action {
         origin: Origin::Settings,
         kind: ActionKind::Ssh,
-        result: call(addr, "POST", "/ssh/access", Some(&body), wait),
+        result: retail_client::access::post(addr, "/ssh/access", &body, wait),
     }
 }
 

@@ -57,6 +57,9 @@ struct Data {
     mesh_cidr: Option<Ipv4Net>,
     #[serde(default)]
     next_id: i64,
+    /// The address given out last
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_ip: Option<Ipv4Addr>,
     #[serde(default)]
     nodes: Vec<NodeRec>,
     #[serde(default)]
@@ -512,6 +515,7 @@ impl Db {
         let dns = u32::from(mesh::dns_ip(cidr));
         let mut next = s.data.clone();
         next.mesh_cidr = (cidr != DEFAULT_CIDR).then_some(cidr);
+        next.last_ip = (next.last_ip).filter(|ip| mesh::is_device_ip(cidr, *ip));
         next.nodes.sort_by_key(|n| n.id);
         let kept: HashSet<_> = next
             .nodes
@@ -745,7 +749,7 @@ impl Db {
                     s.audit_repeat(None, e);
                     return Err(error);
                 }
-                allocate_ip(cidr, &s.data.nodes)?
+                allocate_ip(&mut s.data)?
             }
         };
         let key = s
@@ -888,7 +892,7 @@ impl Db {
                 if s.data.nodes.iter().filter(|n| n.via.is_some()).count() >= MAX_WIREGUARD {
                     anyhow::bail!("a network has at most {MAX_WIREGUARD} WireGuard devices");
                 }
-                let ip = allocate_ip(s.data.mesh_cidr(), &s.data.nodes).map_err(|e| match e {
+                let ip = allocate_ip(&mut s.data).map_err(|e| match e {
                     RegisterError::Internal(e) => e,
                     _ => anyhow::anyhow!("no free address is left in the network"),
                 })?;
@@ -1577,25 +1581,29 @@ impl Db {
     }
 }
 
-fn allocate_ip(cidr: Ipv4Net, nodes: &[NodeRec]) -> Result<Ipv4Addr, RegisterError> {
+/// The next free address. One that was a removed device's is not given to the
+/// next that joins: the others would take it for somebody in its place (see
+/// `retaild` trust.rs), and who has it noted would reach the wrong one.
+fn allocate_ip(data: &mut Data) -> Result<Ipv4Addr, RegisterError> {
+    let cidr = data.mesh_cidr();
     let (first, last) = mesh::host_range(cidr);
-    let mut used: Vec<u32> = nodes.iter().map(|n| u32::from(n.ip)).collect();
+    let mut used: HashSet<u32> = data.nodes.iter().map(|n| u32::from(n.ip)).collect();
+    let highest = used.iter().max().copied();
     // The MagicDNS address is never a device's
-    used.push(u32::from(mesh::dns_ip(cidr)));
-    used.sort_unstable();
-    let mut candidate = first;
-    for ip in used {
-        if ip > candidate {
-            break;
-        }
-        if ip == candidate {
-            candidate += 1;
-        }
-    }
-    if candidate > last {
-        return Err(RegisterError::AddressSpaceExhausted);
-    }
-    Ok(Ipv4Addr::from(candidate))
+    used.insert(u32::from(mesh::dns_ip(cidr)));
+    let given = data.last_ip.map(u32::from).or(highest);
+    let next = given.map_or(first, |ip| ip.saturating_add(1));
+    let next = if (first..=last).contains(&next) {
+        next
+    } else {
+        first
+    };
+    let free = (next..=last)
+        .chain(first..next)
+        .find(|ip| !used.contains(ip));
+    let ip = Ipv4Addr::from(free.ok_or(RegisterError::AddressSpaceExhausted)?);
+    data.last_ip = Some(ip);
+    Ok(ip)
 }
 
 /// `base`, or `base-2`, `base-3`, … if another node has it
@@ -1908,8 +1916,28 @@ mod tests {
         };
         assert_eq!(db.register(&again).await.unwrap().ip, a.ip);
         assert!(db.delete_node(a.node_id, false).await.unwrap());
-        assert_eq!(db.register(&req(&key, 2)).await.unwrap().ip, a.ip);
+        assert_ne!(db.register(&req(&key, 2)).await.unwrap().ip, a.ip);
         let _ = std::fs::remove_file(path);
+    }
+
+    /// The other devices would take a new one at that address for somebody in
+    /// the removed one's place
+    #[test]
+    fn a_removed_devices_address_rests_until_the_range_is_used_up() {
+        let mut data = Data {
+            mesh_cidr: Some("10.99.0.0/29".parse().unwrap()),
+            ..Default::default()
+        };
+        // .1 to .6, of which one is MagicDNS's
+        let ips: Vec<_> = (0..5).map(|_| allocate_ip(&mut data).unwrap()).collect();
+        let mut each = ips.clone();
+        each.dedup();
+        assert_eq!(each.len(), 5);
+        assert_eq!(
+            allocate_ip(&mut data).unwrap(),
+            ips[0],
+            "from the start again"
+        );
     }
 
     /// One invite is for so many devices, however long it is valid. Those that
@@ -2050,7 +2078,7 @@ mod tests {
 
         assert!(db.delete_node(a.node_id, false).await.unwrap());
         let c = db.register(&req(&key, 3)).await.unwrap();
-        assert_eq!(c.ip, Ipv4Addr::new(100, 64, 0, 1));
+        assert_eq!(c.ip, Ipv4Addr::new(100, 64, 0, 3), "not that of a");
 
         let nodes = db.all_nodes().await.unwrap();
         assert_eq!(nodes.len(), 2);

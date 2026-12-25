@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
-use retail_client::local::user_id;
+use retail_client::local::is_mine;
 use retail_proto::Key;
 use retail_proto::api::{SshAction, SshAnswer, SshDeviceRequest, SshSession, SshStatus};
 
@@ -59,8 +59,7 @@ pub fn terminal_key(device: &Key) -> String {
 
 impl Watch {
     pub fn update(&mut self, s: Option<&SshStatus>) -> Vec<Event> {
-        // Neither has one on Windows, where no terminals open
-        let mine = s.filter(|s| s.account_id.is_some() && s.account_id == user_id());
+        let mine = s.filter(|s| is_mine(s));
         self.look(mine, Instant::now())
     }
 
@@ -83,11 +82,8 @@ impl Watch {
         for r in requests {
             if self.asked.insert(r.id) {
                 let body = Body::Request {
-                    id: r.id,
-                    device: r.node_key,
-                    name: r.name.clone(),
-                    renamed: r.renamed,
-                    guest: r.guest,
+                    request: r.clone(),
+                    always_own: s.is_some_and(|s| s.always_own),
                 };
                 events.push(Event::Show(request_key(r.id), body));
             }
@@ -118,7 +114,7 @@ impl Watch {
 
 fn post(api: SocketAddr, path: &str, body: &impl serde::Serialize) -> Option<Body> {
     let body = serde_json::to_string(body).unwrap_or_default();
-    let failed = retail_client::local::post_blocking(api, path, &body).err()?;
+    let failed = retail_client::access::post(api, path, &body, Duration::from_secs(5)).err()?;
     Some(Body::Done {
         text: failed,
         error: true,
@@ -176,6 +172,9 @@ mod tests {
                     name: name.clone(),
                     renamed: false,
                     guest: false,
+                    path: None,
+                    code: None,
+                    outdated: false,
                 })
                 .collect(),
             sessions: (open.iter())
@@ -286,8 +285,9 @@ mod tests {
         let mut s = status(&[1], &[]);
         s.account_id = Some(u32::MAX);
         assert!(w.update(Some(&s)).is_empty());
-        s.account_id = user_id();
-        assert_eq!(w.update(Some(&s)).len(), usize::from(cfg!(unix)));
+        s.account_id = retail_client::local::user_id();
+        s.account_sid = retail_client::local::user_sid();
+        assert_eq!(w.update(Some(&s)).len(), 1);
         // Turned off, or the account changed: nothing to answer any more
         assert_eq!(w.update(None).len(), usize::from(cfg!(unix)));
     }

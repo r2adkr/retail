@@ -56,7 +56,7 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       # For the tests that open a terminal the way a user does
-      - if: runner.os == 'macOS'
+      - if: runner.os != 'Linux'
         run: cargo build --locked -p retail-cli -p retail-daemon
       - run: cargo test --workspace --locked --no-fail-fast 2>&1 | tee test.log
         shell: bash

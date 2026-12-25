@@ -100,7 +100,12 @@ impl Files {
     /// Offers waiting for an answer; ones left too long are declined. Whether
     /// this device is one of the administrator's own now (`we_own`), and so is
     /// another (`own`), may have changed since it asked.
-    pub fn offers(&self, we_own: bool, own: impl Fn(Ipv4Addr) -> bool) -> Vec<FileOffer> {
+    pub fn offers(
+        &self,
+        we_own: bool,
+        own: impl Fn(Ipv4Addr) -> bool,
+        known: impl Fn(Ipv4Addr) -> bool,
+    ) -> Vec<FileOffer> {
         let mut pending = self.pending.lock().unwrap();
         let (old, keep): (Vec<_>, Vec<_>) =
             pending.drain(..).partition(|p| p.until <= Instant::now());
@@ -109,11 +114,17 @@ impl Files {
             answer(p.conn, b"no\n");
         }
         let now = |p: &Pending| FileOffer {
-            own: own(p.from),
+            own: own(p.from) && known(p.from),
             guest: we_own && !own(p.from),
             ..p.offer.clone()
         };
         pending.iter().map(now).collect()
+    }
+
+    /// The device that offers it
+    pub fn from(&self, id: u64) -> Option<Ipv4Addr> {
+        let pending = self.pending.lock().unwrap();
+        pending.iter().find(|p| p.offer.id == id).map(|p| p.from)
     }
 
     pub fn decline(&self, id: u64) -> bool {
@@ -473,7 +484,7 @@ impl Files {
         }
         let name = safe_name(&header.name).context("no usable file name")?;
         // Without a tray nobody asks for the list, which is what declines old ones
-        self.offers(true, |_| false);
+        self.offers(true, |_| false, |_| true);
         let mut pending = self.pending.lock().unwrap();
         let of_it = pending.iter().filter(|p| p.from == ip).count();
         if pending.len() >= MAX_OFFERS || of_it >= OFFERS_EACH {
@@ -553,7 +564,7 @@ mod tests {
             conn,
             until: Instant::now(),
         });
-        assert!(files.offers(true, |_| true).is_empty());
+        assert!(files.offers(true, |_| true, |_| true).is_empty());
         let mut got = String::new();
         sender.read_to_string(&mut got).await.unwrap();
         assert_eq!(got, "no\n");
@@ -579,10 +590,11 @@ mod tests {
             conn,
             until: Instant::now() + WAIT,
         });
-        assert!(files.offers(true, |ip| ip == Ipv4Addr::new(100, 64, 0, 2))[0].own);
-        let now = &files.offers(true, |_| false)[0];
+        assert!(files.offers(true, |ip| ip == Ipv4Addr::new(100, 64, 0, 2), |_| true)[0].own);
+        assert!(!files.offers(true, |_| true, |_| false)[0].own, "its first");
+        let now = &files.offers(true, |_| false, |_| true)[0];
         assert!(!now.own && now.guest, "it left the group since");
-        let now = &files.offers(false, |_| false)[0];
+        let now = &files.offers(false, |_| false, |_| true)[0];
         assert!(!now.own && !now.guest, "this one left it too");
     }
 
@@ -615,7 +627,10 @@ mod tests {
         }
         assert_eq!(line(&mut call(&files, A, offer()).await).await, "busy");
         held.push(call(&files, B, offer()).await);
-        assert_eq!(files.offers(true, |_| false).len(), OFFERS_EACH + 1);
+        assert_eq!(
+            files.offers(true, |_| false, |_| true).len(),
+            OFFERS_EACH + 1
+        );
     }
 
     async fn line(c: &mut TcpStream) -> String {
@@ -676,7 +691,7 @@ mod tests {
         let mut four = call(&files, A, again.clone()).await;
         assert_eq!(line(&mut four).await, "saved");
         assert!(
-            files.offers(true, |_| true).is_empty(),
+            files.offers(true, |_| true, |_| true).is_empty(),
             "nobody is asked again"
         );
         // And in the end it is forgotten
@@ -778,7 +793,7 @@ mod tests {
         files.saved(1);
         assert_eq!(sent.await.unwrap(), Ok(true));
         assert!(breaks.load(Ordering::Relaxed) >= 4);
-        assert!(files.offers(true, |_| true).is_empty());
+        assert!(files.offers(true, |_| true, |_| true).is_empty());
     }
 
     #[test]

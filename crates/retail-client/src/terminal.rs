@@ -23,7 +23,7 @@ pub fn open(device: &Key) -> Result<(), String> {
 }
 
 /// Next to this program, or on a Mac, where the app is a folder, in its own
-fn program() -> Option<PathBuf> {
+pub(crate) fn program() -> Option<PathBuf> {
     let me = std::env::current_exe().ok()?;
     let near = me.with_file_name(if cfg!(windows) {
         "retail.exe"

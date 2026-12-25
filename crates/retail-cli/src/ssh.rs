@@ -36,7 +36,11 @@ pub enum AccessCmd {
     /// Let in a device that asks now, for this terminal only
     Allow {
         device: String,
+        /// The code that the device shows, if it was never let in before.
+        /// Without it you are asked.
+        code: Option<String>,
         /// Let it in from now on without asking, also if it does not ask now
+        /// but was let in before
         #[arg(long)]
         always: bool,
     },
@@ -44,14 +48,60 @@ pub enum AccessCmd {
     Block { device: String },
     /// Ask again the next time a device wants a terminal
     Forget { device: String },
-    /// Let in all devices in 'My devices' without asking, those added later too
+    /// Ask about each device in 'My devices' only once
     Always {
         #[arg(value_name = "true|false", num_args = 0..=1, default_missing_value = "true", default_value = "true")]
         on: bool,
     },
 }
 
-pub async fn access(client: &Client, cmd: Option<AccessCmd>) -> Result<()> {
+/// What lets devices in without asking, as `retail` takes it. On Windows only
+/// an administrator may do that.
+fn lasting(cmd: &AccessCmd) -> Option<Vec<&str>> {
+    match cmd {
+        AccessCmd::On { account: None } => Some(vec!["on"]),
+        AccessCmd::Always { on: true } => Some(vec!["always"]),
+        AccessCmd::Allow {
+            device,
+            always: true,
+            ..
+        } => Some(vec!["allow", device, "--always"]),
+        _ => None,
+    }
+}
+
+/// `confirmed`: Windows has asked the user already
+pub async fn access(client: &Client, cmd: Option<AccessCmd>, confirmed: bool) -> Result<()> {
+    let mut cmd = cmd;
+    if let Some(AccessCmd::Allow {
+        device,
+        code,
+        always,
+    }) = &mut cmd
+        && !confirmed
+    {
+        let st: StatusResponse = client.get("/status").await?;
+        match asking(&st.ssh.context("not in a network")?, device) {
+            Ok(r) => {
+                compare(&r, code.as_deref())?;
+                // What was compared is this one's, whoever gets the name now
+                *device = r.node_key.to_base64();
+            }
+            // It may have been let in before
+            Err(_) if *always => {}
+            Err(e) => return Err(e),
+        }
+    }
+    if cfg!(windows)
+        && !confirmed
+        && retail_proto::local::read_admin_token().is_none()
+        && let Some(what) = cmd.as_ref().and_then(lasting)
+    {
+        eprintln!("Confirm this in the window that Windows opens on this computer's screen.");
+        tokio::task::block_in_place(|| retail_client::access::confirm(&what))
+            .map_err(anyhow::Error::msg)?;
+        cmd = None;
+    }
     let set = |req: SshAccess| async move {
         client
             .post::<_, Value>("/ssh/access", Some(&req))
@@ -91,6 +141,7 @@ pub async fn access(client: &Client, cmd: Option<AccessCmd>) -> Result<()> {
         AccessCmd::Allow {
             device: d,
             always: true,
+            ..
         } => device(d, SshAction::Allow).await?,
         AccessCmd::Allow { device: d, .. } => {
             let st: StatusResponse = client.get("/status").await?;
@@ -121,10 +172,56 @@ fn asking(s: &SshStatus, device: &str) -> Result<SshRequest> {
     match all[..] {
         [one] => Ok(one.clone()),
         [] => bail!(
-            "{device} does not ask for a terminal now; `retail ssh-access allow {device} --always` lets it in whenever it does"
+            "{device} does not ask for a terminal now; `retail ssh-access allow {device} --always` lets it in whenever it does, if it was let in before"
         ),
         _ => bail!("several devices ask under the name {device}; choose in the settings of retail"),
     }
+}
+
+/// As it may be typed: the signs that are never in one look like these
+pub fn same_code(given: &str, code: &str) -> bool {
+    let plain = |s: &str| -> String {
+        let signs = s.chars().filter(char::is_ascii_alphanumeric);
+        signs
+            .map(|c| match c.to_ascii_uppercase() {
+                'O' => '0',
+                'I' | 'L' => '1',
+                c => c,
+            })
+            .collect()
+    };
+    plain(given) == plain(code)
+}
+
+/// Whether the device shows the same code. `given`: the one typed.
+fn compare(r: &SshRequest, given: Option<&str>) -> Result<()> {
+    if r.outdated {
+        bail!(
+            "{} shows no code to compare, so it cannot be allowed; update retail there first",
+            r.name
+        );
+    }
+    let Some(code) = &r.code else {
+        return Ok(());
+    };
+    let same = match given {
+        Some(given) => same_code(given, code),
+        None if std::io::stdin().is_terminal() => {
+            forget_typed();
+            yes(&format!("Does {} show the code {code}? (y/n)", r.name))?
+        }
+        None => bail!(
+            "add the code that {0} shows: `retail ssh-access allow {0} 7K3M9P`",
+            r.name
+        ),
+    };
+    if !same {
+        bail!(
+            "not allowed: {0} has to show the code {code}. If it shows another, this is not that device; `retail ssh-access block {0}` keeps it out",
+            r.name
+        );
+    }
+    Ok(())
 }
 
 /// The user who runs this with `sudo`
@@ -153,11 +250,7 @@ fn describe(s: &SshStatus) -> String {
         _ => "Receiving terminals: off (`retail ssh-access on`)\n".into(),
     };
     if s.on && s.always_own {
-        out += "Devices in 'My devices' are let in without asking";
-        out += match retail_client::words::blocks(s) {
-            true => ", except new ones while a device is blocked\n",
-            false => "\n",
-        };
+        out += "Devices in 'My devices' are asked about only once each\n";
     }
     for r in &s.requests {
         let new = if r.renamed {
@@ -170,8 +263,27 @@ fn describe(s: &SshStatus) -> String {
         } else {
             ""
         };
+        let once = match s.always_own && !r.guest {
+            true => "",
+            false => " (this time)",
+        };
+        let place = match retail_client::words::place(r.path) {
+            Some(p) => format!(" ({p})"),
+            None => String::new(),
+        };
+        if r.outdated {
+            out += &format!(
+                "Asking now: {0}{place}{new}{guest}: it shows no code to compare, so update retail there first, or `block {0}`\n",
+                r.name
+            );
+            continue;
+        }
+        let code = match &r.code {
+            Some(n) => format!(", if it shows the code {n}"),
+            None => String::new(),
+        };
         out += &format!(
-            "Asking now: {0}{new}{guest}: `retail ssh-access allow {0}` (this time), `allow {0} --always` or `block {0}`\n",
+            "Asking now: {0}{place}{new}{guest}{code}: `retail ssh-access allow {0}`{once}, `allow {0} --always` or `block {0}`\n",
             r.name
         );
     }
@@ -179,7 +291,7 @@ fn describe(s: &SshStatus) -> String {
         let how = match d.state {
             SshKnown::Blocked => "blocked",
             SshKnown::Allowed => "allowed",
-            SshKnown::Own => "let in as one of 'My devices'",
+            SshKnown::Own => "allowed as one of 'My devices'",
             SshKnown::Ask => "asked about the next time",
         };
         out += &format!("  {:<24} {how}\n", d.name);
@@ -343,7 +455,7 @@ async fn open(client: &Client, mut req: SshOpen) -> Result<SshReady> {
     }
 }
 
-fn yes(question: &str) -> Result<bool> {
+pub fn yes(question: &str) -> Result<bool> {
     eprint!("{question} ");
     let mut said = String::new();
     std::io::stdin().read_line(&mut said)?;
@@ -433,9 +545,13 @@ async fn ask(client: &Client, req: &SshOpen) -> Result<SshOpening> {
         while let Some(end) = text.iter().position(|b| *b == b'\n') {
             let line: Vec<u8> = text.drain(..=end).collect();
             match serde_json::from_slice(&line)? {
-                SshOpening::Waiting { name } => {
+                SshOpening::Waiting { name, code } => {
                     let text = "Waiting for someone to allow this on {name} (Ctrl+C to stop)…";
                     eprintln!("{}", trf(text, &[("name", &name)]));
+                    if let Some(code) = code {
+                        let text = "{name} should show the same code: {code}";
+                        eprintln!("{}", trf(text, &[("name", &name), ("code", &code)]));
+                    }
                 }
                 last => return Ok(last),
             }
@@ -540,23 +656,80 @@ fn write_private(path: &Path, text: &str) -> Result<()> {
         .with_context(|| format!("writing {}", path.display()))
 }
 
+#[cfg(unix)]
+fn private_dir(path: &Path) -> std::io::Result<()> {
+    let mut b = std::fs::DirBuilder::new();
+    std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+    b.create(path)
+}
+
+/// With permissions of its own from the start. Those of the folder it is in
+/// may name other accounts (some programs add theirs to all of a user's
+/// files), and `ssh` takes no key that such an account can read.
+#[cfg(windows)]
+fn private_dir(path: &Path) -> std::io::Result<()> {
+    use std::io::Error;
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
+    };
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+    use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
+
+    // Nothing inherited; all of it, and of what is made in it, for this user
+    // and the system
+    let access = format!(
+        "D:P(A;OICI;FA;;;{})(A;OICI;FA;;;SY)",
+        retail_client::local::own_sid()?
+    );
+    let access: Vec<u16> = access.encode_utf16().chain([0]).collect();
+    let path: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    // SAFETY: both strings end in a zero, and the descriptor is freed only
+    // after its last use
+    unsafe {
+        let mut descriptor = std::ptr::null_mut();
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            access.as_ptr(),
+            SDDL_REVISION_1,
+            &mut descriptor,
+            std::ptr::null_mut(),
+        ) == 0
+        {
+            return Err(Error::last_os_error());
+        }
+        let attributes = SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: descriptor,
+            bInheritHandle: 0,
+        };
+        let made = if CreateDirectoryW(path.as_ptr(), &attributes) == 0 {
+            Err(Error::last_os_error())
+        } else {
+            Ok(())
+        };
+        LocalFree(descriptor);
+        made
+    }
+}
+
 /// A folder only this user can enter, gone at the end
 struct Folder(PathBuf);
 
 impl Folder {
     fn new() -> Result<Self> {
-        Self::sweep(&Self::base());
+        let base = Self::base();
+        Self::sweep(&base);
+        Self::create(&base)
+    }
+
+    fn create(base: &Path) -> Result<Self> {
         let id = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
-        let path = Self::base().join(format!("retail-ssh-{}-{id:x}", std::process::id()));
-        #[allow(unused_mut)]
-        let mut b = std::fs::DirBuilder::new();
-        #[cfg(unix)]
-        std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+        let path = base.join(format!("retail-ssh-{}-{id:x}", std::process::id()));
         // Fails if it is there already: someone else's
-        b.create(&path)
-            .with_context(|| format!("creating {}", path.display()))?;
+        private_dir(&path).with_context(|| format!("creating {}", path.display()))?;
         Ok(Folder(path))
     }
 
@@ -665,6 +838,55 @@ mod tests {
         );
     }
 
+    /// Some programs let accounts of their own into all of a user's files.
+    /// The system's OpenSSH then refuses a key that takes on its folder's
+    /// permissions.
+    #[cfg(windows)]
+    #[test]
+    fn ssh_takes_the_key_where_others_may_enter() {
+        let keygen = program().with_file_name("ssh-keygen.exe");
+        assert!(keygen.is_file(), "{}", keygen.display());
+        let base = std::env::temp_dir().join(format!("retail-shared-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let plain = base.join("plain");
+        std::fs::create_dir_all(&base).unwrap();
+        let run = |cmd: &mut std::process::Command| {
+            let out = cmd.stdin(std::process::Stdio::null()).output().unwrap();
+            (out.status.success(), format!("{out:?}"))
+        };
+        let (ok, out) = run(std::process::Command::new("icacls").arg(&base).args([
+            "/grant",
+            "*S-1-5-32-545:(OI)(CI)F",
+            "/Q",
+        ]));
+        assert!(ok, "{out}");
+        let made = base.join("made");
+        let (ok, out) = run(std::process::Command::new(&keygen)
+            .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+            .arg(&made));
+        assert!(ok, "{out}");
+        let text = std::fs::read_to_string(&made).unwrap();
+        let taken = |dir: &Path| {
+            let key = dir.join("key");
+            write_private(&key, &text).unwrap();
+            run(std::process::Command::new(&keygen).arg("-yf").arg(key))
+        };
+
+        // As it was: refused, or this test shows nothing
+        std::fs::create_dir(&plain).unwrap();
+        let (ok, out) = taken(&plain);
+        assert!(!ok, "{out}");
+
+        let dir = Folder::create(&base).unwrap();
+        let (ok, out) = taken(&dir.0);
+        assert!(ok, "{out}");
+        // This user can still remove it all
+        let path = dir.0.clone();
+        drop(dir);
+        assert!(!path.exists());
+        std::fs::remove_dir_all(&base).unwrap();
+    }
+
     #[test]
     fn what_others_left_is_swept_up() {
         let base = std::env::temp_dir().join(format!("retail-sweep-{}", std::process::id()));
@@ -699,30 +921,46 @@ mod tests {
                 name: "laptop".into(),
                 renamed: false,
                 guest: false,
+                path: Some(retail_proto::api::PathReason::Lan),
+                code: Some("0K1 M9P".into()),
+                outdated: false,
             }],
             ..Default::default()
         };
         let mut guest = s.clone();
         guest.requests[0].guest = true;
-        assert!(describe(&guest).contains("laptop, not one of your own devices: "));
+        assert!(describe(&guest).contains("laptop (same network), not one of your own devices"));
         assert!(!describe(&s).contains("own devices"));
-        let mut always = SshStatus {
+        assert!(describe(&s).contains("(this time)"));
+        let always = SshStatus {
             always_own: true,
             ..s.clone()
         };
-        assert!(!describe(&always).contains("except"));
-        always.devices.push(retail_proto::api::SshDevice {
-            node_key: retail_proto::Key([2; 32]),
-            name: "lost".into(),
-            state: SshKnown::Blocked,
-            last_used: None,
-        });
-        assert!(describe(&always).contains("except new ones"));
+        let text = describe(&always);
+        assert!(text.contains("only once each") && !text.contains("(this time)"));
         let text = describe(&s);
         assert!(text.contains("in the account me"), "{text}");
         assert!(text.contains("retail ssh-access allow laptop"), "{text}");
         assert!(describe(&SshStatus::default()).contains("off"));
+        assert!(text.contains("the code 0K1 M9P"), "{text}");
         assert_eq!(asking(&s, "Laptop").unwrap().id, 1);
+        let mut r = s.requests[0].clone();
+        for (given, ok) in [
+            ("0K1M9P", true),
+            ("0k1 m9p", true),
+            ("okl-m9p", true),
+            ("K1M9P", false),
+            ("", false),
+        ] {
+            assert_eq!(compare(&r, Some(given)).is_ok(), ok, "{given}");
+        }
+        r.code = None;
+        assert!(compare(&r, None).is_ok(), "let in before");
+        r.outdated = true;
+        assert!(compare(&r, Some("0K1M9P")).is_err());
+        let mut old = s.clone();
+        old.requests[0] = r;
+        assert!(!describe(&old).contains("allow laptop"));
         let none = asking(&s, "phone").unwrap_err().to_string();
         assert!(none.contains("allow phone --always"), "{none}");
         let mut two = s.clone();

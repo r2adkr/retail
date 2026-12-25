@@ -75,8 +75,7 @@ impl retail_web::Backend for Glue {
     fn delete_node(&self, id: i64, revoke_invite: bool) -> BoxFut<'_, Result<(), String>> {
         Box::pin(async move {
             self.backend
-                .host
-                .delete_node(id, revoke_invite)
+                .server_delete_other(id, revoke_invite)
                 .await
                 .map(|_| ())
                 .map_err(text)

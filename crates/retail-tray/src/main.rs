@@ -40,9 +40,11 @@ mod ssh;
 mod sysproxy;
 mod text;
 mod tray;
+mod trust;
 mod ui;
 
 use retail_client::single::{self, Ask};
+use retail_client::trust::Do;
 use retail_client::{config, i18n};
 use std::net::SocketAddr;
 use std::num::NonZeroU32;
@@ -83,6 +85,8 @@ pub enum UserEvent {
     Notice(String, notice::Body),
     /// The answer to this request for a terminal did not arrive
     AskAgain(u64),
+    /// The same for a question about the network's devices
+    TrustAgain(String),
     /// A terminal that a notice tells of was closed
     Closed,
     /// The question in the notice with this key is over: it closes if it is
@@ -169,6 +173,7 @@ struct App {
     /// Devices dropping to the relay and coming back, for notices
     path_watch: pathwatch::PathWatch,
     ssh_watch: ssh::Watch,
+    trust_watch: trust::Watch,
     /// The notice about another VPN was shown for this conflict
     conflict_told: bool,
     tray: Option<Tray>,
@@ -358,6 +363,16 @@ impl App {
                         self.close_notice(i);
                         self.answer_request(id, device, answer);
                     }
+                    Some(notice::Action::Trust(what)) => {
+                        let key = w.n.key.clone();
+                        self.close_notice(i);
+                        match what {
+                            Do::Tell(action) => self.tell_trust(key, action),
+                            Do::Look => {
+                                let _ = self.proxy.send_event(UserEvent::Asked(Ask::Show));
+                            }
+                        }
+                    }
                     Some(notice::Action::EndTerminals(ids)) => {
                         self.close_notice(i);
                         self.in_background(move || ssh::end(api, ids));
@@ -372,8 +387,8 @@ impl App {
                             notice::Body::Offer { id, .. } => {
                                 std::thread::spawn(move || files::decline(api, id));
                             }
-                            notice::Body::Request { id, device, .. } => {
-                                self.answer_request(id, device, ssh::Answer::No)
+                            notice::Body::Request { ref request, .. } => {
+                                self.answer_request(request.id, request.node_key, ssh::Answer::No)
                             }
                             _ => {}
                         }
@@ -394,6 +409,24 @@ impl App {
                 let _ = proxy.send_event(UserEvent::AskAgain(id));
             }
             failed
+        });
+    }
+
+    fn tell_trust(&self, key: String, action: retail_proto::api::TrustAction) {
+        let (api, proxy) = (self.api, self.proxy.clone());
+        self.in_background(move || match retail_client::trust::act(api, &action) {
+            Ok(s) => {
+                let _ = proxy.send_event(UserEvent::Api(ApiEvent::Status(Ok(s))));
+                None
+            }
+            Err(text) => {
+                let _ = proxy.send_event(UserEvent::TrustAgain(key));
+                Some(notice::Body::Done {
+                    text,
+                    error: true,
+                    file: None,
+                })
+            }
         });
     }
 
@@ -1253,7 +1286,8 @@ impl App {
         if let View::Status(s) = &self.ui.view {
             let take_own = self.config.takes_own_files(s.server.as_deref());
             files::on_offers(self.api, &s.file_offers, take_own);
-            for e in self.ssh_watch.update(s.ssh.as_ref()) {
+            let trust = self.trust_watch.update(s.trust.as_ref());
+            for e in (self.ssh_watch.update(s.ssh.as_ref()).into_iter()).chain(trust) {
                 match e {
                     ssh::Event::Show(key, body) => {
                         let _ = self.proxy.send_event(UserEvent::Notice(key, body));
@@ -1527,6 +1561,7 @@ impl ApplicationHandler<UserEvent> for App {
             UserEvent::Notice(key, body) => self.show_notice(el, key, body),
             UserEvent::Closed => self.place_notices(),
             UserEvent::AskAgain(id) => self.ssh_watch.ask_again(id),
+            UserEvent::TrustAgain(key) => self.trust_watch.ask_again(&key),
             UserEvent::Unasked(key) => {
                 if let Some(i) = self
                     .notices
@@ -2273,6 +2308,7 @@ fn main() {
         notices: Vec::new(),
         path_watch: Default::default(),
         ssh_watch: Default::default(),
+        trust_watch: Default::default(),
         conflict_told: false,
         tray: None,
         commands,
@@ -2382,6 +2418,7 @@ mod preview {
             rtt_history: vec![],
             can_wake: !online,
             own: true,
+            held: false,
         }
     }
 
@@ -2509,6 +2546,7 @@ mod preview {
         }
         View::Status(Box::new(StatusResponse {
             manage: None,
+            trust: None,
             ssh: (backend != BackendState::NeedsLogin).then(|| retail_proto::api::SshStatus {
                 on: state == "port",
                 always_own: state == "port",
@@ -2994,8 +3032,29 @@ mod preview {
         })
     }
 
-    /// `--state offer`, `offer-guest`, `waiting`, `sending`, `saved`, `failed`, `relayed`,
-    /// `direct`, `ssh`, `ssh-renamed`, `ssh-guest`, `ssh-open` or `ssh-closed`
+    /// `trust-again`, `-route`, `-helper` or `-many`
+    fn trust_question(state: &str) -> retail_client::trust::Question {
+        use retail_proto::api::{TrustAsk, TrustRequest, TrustStatus};
+        let request = |n: u8, name: &str| TrustRequest {
+            node_key: Key([n; 32]),
+            name: name.into(),
+            ask: match state {
+                "trust-route" => TrustAsk::Route("192.168.0.0/24".parse().unwrap()),
+                "trust-helper" => TrustAsk::Helper,
+                _ => TrustAsk::Device,
+            },
+        };
+        let mut t = TrustStatus::default();
+        t.requests.push(request(1, "work-macbook"));
+        if state == "trust-many" {
+            t.requests.push(request(2, "gaming-pc"));
+            t.requests.push(request(3, "pixel-9"));
+        }
+        retail_client::trust::questions(&t).remove(0).1
+    }
+
+    /// `--state trust-…` (above), `offer`, `offer-guest`, `waiting`, `sending`, `saved`, `failed`, `relayed`,
+    /// `direct`, `ssh`, `ssh-again`, `ssh-old`, `ssh-own`, `ssh-renamed`, `ssh-guest`, `ssh-open` or `ssh-closed`
     pub fn render_notice(out: &str, state: &str, dark: bool) -> Result<(), String> {
         use crate::notice::{Body, Notice, WIDTH};
         let fonts = crate::text::Fonts::load()?;
@@ -3019,17 +3078,31 @@ mod preview {
                 programs: vec!["Tailscale".into()],
                 range: "100.64.0.0/10".into(),
             }),
-            "ssh" | "ssh-renamed" | "ssh-guest" => Body::Request {
-                id: 1,
-                device: Key([4; 32]),
-                name: "work-macbook".into(),
-                renamed: state == "ssh-renamed",
-                guest: state == "ssh-guest",
-            },
+            "ssh" | "ssh-again" | "ssh-old" | "ssh-own" | "ssh-renamed" | "ssh-guest" => {
+                let known = matches!(state, "ssh-again" | "ssh-old");
+                Body::Request {
+                    request: retail_proto::api::SshRequest {
+                        id: 1,
+                        node_key: Key([4; 32]),
+                        name: "work-macbook".into(),
+                        renamed: state == "ssh-renamed",
+                        guest: state == "ssh-guest",
+                        path: Some(match state {
+                            "ssh-again" => retail_proto::api::PathReason::Internet,
+                            "ssh-guest" => retail_proto::api::PathReason::PunchFailed,
+                            _ => retail_proto::api::PathReason::Lan,
+                        }),
+                        code: (!known).then(|| "7K3 M9P".into()),
+                        outdated: state == "ssh-old",
+                    },
+                    always_own: state == "ssh-own",
+                }
+            }
             "ssh-open" | "ssh-closed" => Body::Terminal {
                 name: "work-macbook".into(),
                 ids: (state == "ssh-open").then_some(1).into_iter().collect(),
             },
+            _ if state.starts_with("trust") => Body::Trust(trust_question(state)),
             "app-missing" => super::main_app::missing(),
             "app-failed" => super::main_app::failed(),
             "relayed" => Body::Path {

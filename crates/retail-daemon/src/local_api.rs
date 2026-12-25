@@ -18,7 +18,7 @@ use axum::{Json, Router};
 use retail_proto::api::{
     ApiError, HelperStartRequest, HelperStatus, InviteRequest, PrefsRequest, ServerSelect,
     ServerStartRequest, SshAccess, SshAction, SshAnswer, SshDeviceRequest, SshOpen, SystemProxy,
-    UpRequest,
+    TrustAction, UpRequest,
 };
 
 use crate::backend::Backend;
@@ -88,10 +88,10 @@ impl
     }
 }
 
-/// The account a request comes from, as the kernel says. `None` where it does
-/// not (a TCP connection on macOS and Windows).
-#[derive(Clone, Copy)]
-struct Uid(Option<u32>);
+/// Who a request comes from, as the kernel says. `None` where it does not (a
+/// TCP connection on macOS), and on Windows for all but terminals.
+#[derive(Clone)]
+struct Uid(crate::ssh::Caller);
 
 /// Whether the request carried the administrator token
 #[derive(Clone, Copy)]
@@ -117,6 +117,7 @@ pub fn router(
         .route("/files/{id}/accept", post(accept_file))
         .route("/files/{id}/decline", post(decline_file))
         .route("/files/{id}/saved", post(file_saved))
+        .route("/trust", post(trust))
         .route("/ssh/access", post(ssh_access))
         .route("/ssh/devices", post(ssh_device))
         .route("/ssh/requests/{id}", post(ssh_answer))
@@ -203,11 +204,13 @@ async fn guard(
             .get(retail_proto::local::TOKEN_HEADER)
             .map(|v| v.as_bytes());
         let token = given.is_some_and(|g| same_secret(g, token.as_bytes()));
-        if !allowed(terminals, token, user.is_some()) {
+        // Nor may such a program choose which devices get in
+        let guarded = terminals || req.uri().path() == "/trust";
+        if !allowed(guarded, token, user.is_some()) {
             if user.is_some() {
                 return error(
                     StatusCode::FORBIDDEN,
-                    "terminals need the token: sign in to this computer again",
+                    "this needs the token: sign in to this computer again",
                 );
             }
             return error(
@@ -229,7 +232,9 @@ async fn guard(
         .and_then(|c| c.0.0);
     #[cfg(target_os = "linux")]
     let uid = peer.and_then(|p| retail_proto::listener::peer_uid(p, api));
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    #[cfg(windows)]
+    let uid = (peer.filter(|_| terminals)).and_then(|p| crate::ssh::login::who(p, api, is_admin));
+    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     let uid = None;
     req.extensions_mut().insert(Uid(uid));
     next.run(req).await
@@ -447,6 +452,14 @@ async fn to_the_end<T: Send + 'static>(
     work: impl Future<Output = anyhow::Result<T>> + Send + 'static,
 ) -> anyhow::Result<T> {
     tokio::spawn(work).await?
+}
+
+async fn trust(State(b): State<Arc<Backend>>, Json(req): Json<TrustAction>) -> Response {
+    let work = {
+        let b = b.clone();
+        async move { b.trust(req).await }
+    };
+    done(&b, to_the_end(work).await).await
 }
 
 async fn ssh_access(

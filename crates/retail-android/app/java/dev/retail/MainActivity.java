@@ -53,6 +53,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import org.json.JSONArray;
+import org.json.JSONException;
 import org.json.JSONObject;
 
 /**
@@ -483,6 +484,7 @@ public final class MainActivity extends Activity {
         status(busy);
         lines("error", R.color.bad);
         lines("conflict", R.color.fair);
+        asks();
         offers();
         update();
         if (!outgoing.isEmpty()) {
@@ -761,6 +763,34 @@ public final class MainActivity extends Activity {
                 text(t(running ? "Send to a device" : "Connect first to send files."), 16, R.color.text);
         what.setTypeface(Typeface.DEFAULT_BOLD);
         add(card, beside(what, no), 0);
+    }
+
+    /** What the network's server changed and the user has to allow */
+    private void asks() {
+        JSONArray a = state.optJSONArray("asks");
+        for (int i = 0; a != null && i < a.length(); i++) {
+            JSONObject q = a.optJSONObject(i);
+            LinearLayout card = card();
+            TextView title = text(q.optString("title"), 15, R.color.text);
+            title.setTypeface(Typeface.DEFAULT_BOLD);
+            add(card, title, 0);
+            add(card, text(q.optString("text"), 15, R.color.text), 6);
+            JSONArray answers = q.optJSONArray("answers");
+            // The one most will want comes last, and first here
+            for (int j = answers == null ? 0 : answers.length(); j > 0; j--) {
+                JSONObject answer = answers.optJSONObject(j - 1);
+                TextView b = button(answer.optString("label"), answer.optBoolean("main"));
+                b.setOnClickListener(
+                        v -> {
+                            try {
+                                request(Native.op("trust").put("action", answer.optJSONObject("action")));
+                            } catch (JSONException e) {
+                                throw new IllegalArgumentException(e);
+                            }
+                        });
+                add(card, b, j == answers.length() ? 12 : 8);
+            }
+        }
     }
 
     private void offers() {
