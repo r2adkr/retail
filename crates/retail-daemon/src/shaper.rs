@@ -9,7 +9,7 @@
 
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// At most this size (IP packet) counts as small
 pub const SMALL: usize = 300;
@@ -21,6 +21,8 @@ pub struct Limiter {
 }
 
 struct Bucket {
+    /// Holds at most this much
+    burst: f64,
     tokens: f64,
     last: Instant,
     /// Bytes other than TCP in about the last second
@@ -32,6 +34,7 @@ impl Default for Limiter {
         Limiter {
             rate: AtomicU64::new(0),
             bucket: Mutex::new(Bucket {
+                burst: 0.0,
                 tokens: 0.0,
                 last: Instant::now(),
                 other: 0.0,
@@ -47,10 +50,21 @@ impl Limiter {
         self.rate.store(rate, Ordering::Relaxed);
         let mut b = self.bucket.lock().unwrap();
         *b = Bucket {
+            burst: burst(rate),
             tokens: burst(rate),
             last: Instant::now(),
             other: 0.0,
         };
+    }
+
+    /// In bytes per second, for a rate that changes often (`smooth`). A burst
+    /// is shorter here: it waits in the line's queue before a stream.
+    pub fn set_rate(&self, rate: Option<u64>) {
+        let rate = rate.unwrap_or(0);
+        let mut b = self.bucket.lock().unwrap();
+        self.rate.store(rate, Ordering::Relaxed);
+        b.burst = (rate as f64 * 0.01).max(32768.0);
+        b.tokens = b.tokens.min(b.burst);
     }
 
     pub fn on(&self) -> bool {
@@ -68,13 +82,30 @@ impl Limiter {
         self.allow(p.len(), p.get(9) == Some(&6))
     }
 
-    fn allow_at(&self, len: usize, tcp: bool, now: Instant) -> bool {
+    /// The bytes that go within `time`
+    pub fn in_time(&self, time: Duration) -> usize {
+        (self.rate.load(Ordering::Relaxed) as f64 * time.as_secs_f64()) as usize
+    }
+
+    /// How long until a packet of `len` bytes may go
+    pub fn wait(&self, len: usize) -> Duration {
+        let rate = self.rate.load(Ordering::Relaxed);
+        let b = self.bucket.lock().unwrap();
+        let missing = len as f64 - b.tokens;
+        if rate == 0 || missing <= 0.0 {
+            return Duration::ZERO;
+        }
+        let due = Duration::from_secs_f64(missing / rate as f64);
+        due.saturating_sub(b.last.elapsed())
+    }
+
+    pub(crate) fn allow_at(&self, len: usize, tcp: bool, now: Instant) -> bool {
         let rate = self.rate.load(Ordering::Relaxed);
         if rate == 0 {
             return true;
         }
-        let burst = burst(rate);
         let mut b = self.bucket.lock().unwrap();
+        let burst = b.burst;
         let dt = now.saturating_duration_since(b.last).as_secs_f64();
         b.last = now;
         b.tokens = (b.tokens + dt * rate as f64).min(burst);
@@ -107,7 +138,6 @@ fn burst(rate: u64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     #[test]
     fn keeps_to_the_rate_and_lets_small_packets_through() {

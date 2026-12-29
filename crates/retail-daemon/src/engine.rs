@@ -497,6 +497,8 @@ pub struct Peer {
     routes: RwLock<Arc<[Ipv4Net]>>,
     /// What this device passes on from it for others
     passed_on: crate::shaper::Limiter,
+    /// Bytes of streams to and from it, counted while `Engine::smooth` is on
+    live: AtomicU64,
     /// A plain WireGuard app whose only tunnel is to this device. Nothing of
     /// retail's own reaches it: no relay, no pings. This device passes on
     /// what it and the others say to each other.
@@ -537,6 +539,14 @@ enum Fate {
     /// Went on to another device
     PassedOn,
     Dropped,
+}
+
+/// The IPv4 packet at the front of a buffer, as long as it says it is
+fn ip_packet(b: &[u8]) -> &[u8] {
+    let len = b
+        .get(2..4)
+        .map_or(0, |l| usize::from(u16::from_be_bytes([l[0], l[1]])));
+    b.get(..len).unwrap_or_default()
 }
 
 /// Source and destination of an IPv4 packet
@@ -1083,6 +1093,12 @@ pub struct Engine {
     /// What this device sends over its line: the tunnel's datagrams, and the
     /// internet traffic it forwards as an exit node
     pub upload: crate::shaper::Limiter,
+    /// Streams go before the rest of it
+    smooth: crate::smooth::Smooth,
+    smooth_changed: tokio::sync::Notify,
+    /// The system takes marks on datagrams that should go first
+    #[cfg(target_os = "macos")]
+    marks: bool,
     /// When this device last woke one on its network for a peer
     last_wake: Mutex<Option<Instant>>,
     /// Said once: the tunnel's own datagrams came back out of the TUN device
@@ -1299,6 +1315,10 @@ impl Engine {
             advertise_exit: watch::channel(false).0,
             relay_others: watch::channel(false).0,
             upload: Default::default(),
+            smooth: Default::default(),
+            smooth_changed: Default::default(),
+            #[cfg(target_os = "macos")]
+            marks: crate::apple_udp::marks_work(dual_stack),
             last_wake: Mutex::new(None),
             looped_warned: AtomicBool::new(false),
             advertise_routes: watch::channel(Vec::new()).0,
@@ -1436,7 +1456,7 @@ impl Engine {
                 return false;
             }
         }
-        if self.upload.allow_packet(packet) {
+        if self.may_leave(packet) {
             self.send_packet(&to, packet);
         }
         true
@@ -2067,6 +2087,7 @@ impl Engine {
                 l.set_mbit(Some(VIA_MBIT));
                 l
             },
+            live: AtomicU64::new(0),
             plain,
             takes: RwLock::default(),
             behind: RwLock::new(Arc::from(Vec::new())),
@@ -2543,23 +2564,26 @@ impl Engine {
         #[cfg(target_os = "linux")]
         let mut original = vec![0u8; TUN_OFFSET + MAX_PACKET];
         let mut turn = 0usize;
+        let mut held = crate::smooth::Held::default();
         loop {
             let mut job = free.recv().await.context("udp-send stage stopped")?;
+            // Reading stops without a loss when a packet that waits is due
             #[cfg(target_os = "linux")]
             let n = {
-                let mut n = self
-                    .tun
-                    .recv_multiple(
+                let first = tokio::select! {
+                    biased;
+                    n = self.tun.recv_multiple(
                         &mut original,
                         &mut job.bufs[..TUN_READ],
                         &mut job.sizes[..TUN_READ],
                         0,
-                    )
-                    .await
-                    .context("reading TUN device")?;
+                    ) => Some(n.context("reading TUN device")?),
+                    () = held.ready(&self.smooth) => None,
+                };
+                let mut n = first.unwrap_or(0);
                 // Under load more super-packets are already waiting: take them
                 // into the same job, which halves the hand-offs between stages
-                while n + TUN_READ <= TUN_BATCH {
+                while first.is_some() && n + TUN_READ <= TUN_BATCH {
                     let (bufs, sizes) = (
                         &mut job.bufs[n..n + TUN_READ],
                         &mut job.sizes[n..n + TUN_READ],
@@ -2576,15 +2600,21 @@ impl Engine {
             };
             #[cfg(not(target_os = "linux"))]
             let n = {
-                job.sizes[0] = self
-                    .tun
-                    .recv(&mut job.bufs[0])
-                    .await
-                    .context("reading TUN device")?;
+                let first = tokio::select! {
+                    biased;
+                    len = self.tun.recv(&mut job.bufs[0]) => {
+                        Some(len.context("reading TUN device")?)
+                    }
+                    () = held.ready(&self.smooth) => None,
+                };
+                let mut n = 0;
+                if let Some(len) = first {
+                    job.sizes[0] = len;
+                    n = 1;
+                }
                 // Packets already waiting go along, so a burst costs one
                 // hand-off per stage and leaves in batches
-                let mut n = 1;
-                while n < TUN_BATCH {
+                while (1..TUN_BATCH).contains(&n) {
                     match self.tun.try_recv(&mut job.bufs[n]) {
                         Ok(len) => job.sizes[n] = len,
                         Err(_) => break,
@@ -2593,16 +2623,16 @@ impl Engine {
                 }
                 n
             };
-            job.n = if self.upload.on() {
-                self.police(&mut job, n)
-            } else {
-                n
-            };
             if let Some(f) = self.forward.read().unwrap().as_ref() {
                 for j in 0..n {
                     f.outbound(&mut job.bufs[j][..job.sizes[j]]);
                 }
             }
+            job.n = if self.upload.on() || self.smooth.on() || !held.is_empty() {
+                self.police(&mut job, n, &mut held)
+            } else {
+                n
+            };
             Stats::add(&self.stats.tun_reads, 1);
             Stats::add(&self.stats.tun_read_pkts, n);
             let t0 = Instant::now();
@@ -2617,22 +2647,41 @@ impl Engine {
         }
     }
 
-    /// Splits a TUN read into runs of consecutive packets for the same peer
-    /// (a TSO super-packet is always one run) and, where a session exists,
-    /// reserves the run's send counters and records it as sent.
-    /// Keeps the packets the upload limit lets go, in order, at the front
-    fn police(&self, job: &mut TxJob, n: usize) -> usize {
+    /// Whether a packet may leave over this device's line now
+    fn may_leave(&self, packet: &[u8]) -> bool {
+        self.smooth.allow(packet, self.mesh) && self.upload.allow_packet(packet)
+    }
+
+    /// Keeps the packets that may leave now at the front, and adds those whose
+    /// turn it is of the ones that wait
+    fn police(&self, job: &mut TxJob, n: usize, held: &mut crate::smooth::Held) -> usize {
         let mut kept = 0;
         for j in 0..n {
-            if self.upload.allow_packet(&job.bufs[j][..job.sizes[j]]) {
-                job.bufs.swap(j, kept);
-                job.sizes[kept] = job.sizes[j];
-                kept += 1;
+            let p = &job.bufs[j][..job.sizes[j]];
+            if !self.upload.allow_packet(p)
+                || held.takes(&self.smooth, p, self.mesh)
+                || !self.smooth.allow(p, self.mesh)
+            {
+                continue;
             }
+            job.bufs.swap(j, kept);
+            job.sizes[kept] = job.sizes[j];
+            kept += 1;
+        }
+        let now = Instant::now();
+        while kept < TUN_BATCH
+            && let Some(p) = held.next(&self.smooth, now)
+        {
+            job.bufs[kept][..p.len()].copy_from_slice(&p);
+            job.sizes[kept] = p.len();
+            kept += 1;
         }
         kept
     }
 
+    /// Splits a TUN read into runs of consecutive packets for the same peer
+    /// (a TSO super-packet is always one run) and, where a session exists,
+    /// reserves the run's send counters and records it as sent.
     fn plan_runs(&self, job: &mut TxJob) {
         job.runs.clear();
         let (bufs, sizes, n) = (&job.bufs, &job.sizes, job.n);
@@ -2698,6 +2747,10 @@ impl Engine {
                 if src == self.self_ip || crate::host::is_own(src) {
                     filter.outbound(&bufs[j][..sizes[j]]);
                 }
+            }
+            if self.smooth.on() {
+                let live = range.clone().map(|j| &bufs[j][..sizes[j]]);
+                self.note_live(&peer, live);
             }
             let session = {
                 let mut tunn = peer.tunn();
@@ -2782,18 +2835,27 @@ impl Engine {
                     // One relay frame per GSO group when relayed
                     Some(dst) => {
                         let max = self.max_segments();
-                        for (first, count) in gso_groups(&lens, max, MAX_GSO_BYTES) {
-                            let total: usize = lens[first..first + count].iter().sum();
-                            let send = TxSend {
-                                peer: run.peer.clone(),
-                                dst,
-                                start: at,
-                                seg: lens[first],
-                                count,
-                                total,
-                            };
-                            job.sends.push(send);
-                            at += total;
+                        // With a session, `lens` are of the run's packets
+                        let goes_first = |i: usize| {
+                            let j = run.range.start + i;
+                            self.goes_first(&job.bufs[j][..job.sizes[j]])
+                        };
+                        for (part, first) in alike(lens.len(), goes_first) {
+                            let lens = &lens[part];
+                            for (i, count) in gso_groups(lens, max, MAX_GSO_BYTES) {
+                                let total: usize = lens[i..i + count].iter().sum();
+                                let send = TxSend {
+                                    peer: run.peer.clone(),
+                                    dst,
+                                    start: at,
+                                    seg: lens[i],
+                                    count,
+                                    total,
+                                    first,
+                                };
+                                job.sends.push(send);
+                                at += total;
+                            }
                         }
                     }
                     // Handshakes or an undiscovered path, so each datagram tries every route
@@ -2806,6 +2868,7 @@ impl Engine {
                                 seg: len,
                                 count: 1,
                                 total: len,
+                                first: false,
                             };
                             job.sends.push(send);
                             at += len;
@@ -2843,7 +2906,13 @@ impl Engine {
                 match send.dst {
                     Dest::Udp(dst) => {
                         let r = self
-                            .send_group(self.wire(dst), contents, send.seg, t0 + QUEUE_WAIT)
+                            .send_group(
+                                self.wire(dst),
+                                contents,
+                                send.seg,
+                                send.first,
+                                t0 + QUEUE_WAIT,
+                            )
                             .await;
                         if let Err(e) = r {
                             tracing::trace!(%dst, segments = send.count, "udp send failed: {e}");
@@ -2924,6 +2993,7 @@ impl Engine {
         to: SocketAddr,
         data: &[u8],
         seg: usize,
+        first: bool,
         deadline: Instant,
     ) -> std::io::Result<()> {
         let mut rest = data;
@@ -2931,7 +3001,7 @@ impl Engine {
             let r = self
                 .udp
                 .async_io(Interest::WRITABLE, || {
-                    self.try_send_group(to, &mut rest, seg)
+                    self.try_send_group(to, &mut rest, seg, first)
                 })
                 .await;
             match r {
@@ -2944,12 +3014,18 @@ impl Engine {
     }
 
     /// Takes what was sent off the front of `rest`
-    fn try_send_group(&self, to: SocketAddr, rest: &mut &[u8], seg: usize) -> std::io::Result<()> {
+    fn try_send_group(
+        &self,
+        to: SocketAddr,
+        rest: &mut &[u8],
+        seg: usize,
+        #[cfg_attr(not(target_os = "macos"), allow(unused_variables))] first: bool,
+    ) -> std::io::Result<()> {
         #[cfg(target_os = "macos")]
         if self.udp_state.is_apple_fast_path_enabled() {
             use std::os::fd::AsRawFd;
             while !rest.is_empty() {
-                let n = crate::apple_udp::send(self.udp.as_raw_fd(), to, rest, seg)?;
+                let n = crate::apple_udp::send(self.udp.as_raw_fd(), to, rest, seg, first)?;
                 *rest = &rest[(n * seg).min(rest.len())..];
             }
             return Ok(());
@@ -3243,6 +3319,10 @@ impl Engine {
                     }
                 }
             }
+            if self.smooth.on() {
+                let got = &b.bufs[first..b.len];
+                self.note_live(&peer, got.iter().map(|p| ip_packet(&p[TUN_OFFSET..])));
+            }
             if authenticated {
                 peer.tunn().note_received(r_idx, bytes, bytes > 0);
             }
@@ -3271,6 +3351,9 @@ impl Engine {
                 let ip = peer.info.lock().unwrap().ip;
                 self.send_ping(peer, Msg::Reply(nonce), ip);
             }
+            Msg::Reply(nonce) if nonce >= crate::smooth::NONCES => {
+                self.smooth.answered(&peer.key, nonce, Instant::now());
+            }
             Msg::Reply(nonce) => peer
                 .info
                 .lock()
@@ -3296,6 +3379,56 @@ impl Engine {
             _ => {}
         }
         true
+    }
+
+    /// Streams go before what else this device sends (see `smooth`)
+    pub fn set_smooth(&self, on: bool) {
+        if self.smooth.on() != on {
+            self.smooth.set(on);
+            self.smooth_changed.notify_one();
+        }
+    }
+
+    fn note_live<'a>(&self, peer: &Peer, packets: impl Iterator<Item = &'a [u8]>) {
+        let live = packets.filter(|p| crate::smooth::live(p, self.mesh));
+        let bytes: usize = live.map(<[u8]>::len).sum();
+        peer.live.fetch_add(bytes as u64, Ordering::Relaxed);
+    }
+
+    #[cfg(target_os = "macos")]
+    fn goes_first(&self, packet: &[u8]) -> bool {
+        self.marks && self.smooth.on() && crate::smooth::live(packet, self.mesh)
+    }
+
+    /// quinn-udp sets the field itself, and Windows takes no marks this way
+    #[cfg(not(target_os = "macos"))]
+    fn goes_first(&self, _: &[u8]) -> bool {
+        false
+    }
+
+    /// Looks for streams, and for queues that they wait in
+    pub async fn smooth_loop(self: Arc<Self>) -> Result<()> {
+        let mut tick = tokio::time::interval(crate::smooth::TICK);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            while !self.smooth.on() {
+                self.smooth_changed.notified().await;
+            }
+            tick.tick().await;
+            let peers: Vec<Arc<Peer>> = {
+                let peers = self.peers.read().unwrap();
+                let own = peers.by_key.values().filter(|p| !p.plain && !p.held());
+                own.cloned().collect()
+            };
+            let live: Vec<(Key, u64)> = (peers.iter())
+                .map(|p| (p.key, p.live.load(Ordering::Relaxed)))
+                .collect();
+            for (key, nonce) in self.smooth.tick(&live, Instant::now()) {
+                if let Some(p) = peers.iter().find(|p| p.key == key) {
+                    self.send_ping(p, crate::ping::Msg::Request(nonce), p.ip());
+                }
+            }
+        }
     }
 
     fn send_ping(&self, peer: &Peer, msg: crate::ping::Msg, to: Ipv4Addr) {
@@ -3473,13 +3606,13 @@ impl Engine {
             None => Vec::new(),
         };
         // As an exit node, what goes on to the internet leaves over the same line
-        let police = self.upload.on() && here.exit;
+        let police = (self.upload.on() || self.smooth.on()) && here.exit;
         let upload_ok = |b: &[u8]| {
             !police || b.len() < 20 || {
                 let dst = Ipv4Addr::new(b[16], b[17], b[18], b[19]);
                 self.mesh.contains(dst)
                     || here.routes.iter().any(|r| r.contains(dst))
-                    || self.upload.allow_packet(b)
+                    || self.may_leave(b)
             }
         };
         // Forwarding without the system's NAT: our stack takes what is not for this device
@@ -4311,6 +4444,8 @@ struct TxSend {
     seg: usize,
     count: usize,
     total: usize,
+    /// Part of a stream: marked, where the system takes marks
+    first: bool,
 }
 
 /// One received GRO train (datagrams of `stride` bytes from `src`), with the
@@ -4384,6 +4519,19 @@ fn gso_groups(lens: &[usize], max_segments: usize, max_bytes: usize) -> Vec<(usi
         i += count;
     }
     groups
+}
+
+/// Splits `0..n` where the answer changes
+fn alike(n: usize, is: impl Fn(usize) -> bool) -> Vec<(std::ops::Range<usize>, bool)> {
+    let mut parts: Vec<(std::ops::Range<usize>, bool)> = Vec::with_capacity(1);
+    for i in 0..n {
+        let now = is(i);
+        match parts.last_mut() {
+            Some((part, last)) if *last == now => part.end = i + 1,
+            _ => parts.push((i..i + 1, now)),
+        }
+    }
+    parts
 }
 
 /// Crypto workers per direction, from `RETAIL_CRYPTO_THREADS` or the default

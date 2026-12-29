@@ -535,6 +535,7 @@ mod tests {
         let mut st = running();
         st.control_connected = false;
         st.problem = Some(ConnectionProblem {
+            full: None,
             reason: FailReason::Timeout,
             detail: "timed out".into(),
         });

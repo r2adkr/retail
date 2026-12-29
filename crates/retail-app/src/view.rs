@@ -6,9 +6,9 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    AnyElement, AppContext, ClipboardItem, Context, Entity, ExternalPaths, FontWeight, Hsla,
-    InteractiveElement, IntoElement, ParentElement, PathBuilder, Render, SharedString,
-    StatefulInteractiveElement, Styled, Subscription, Window, canvas, div, point,
+    AnyElement, App, AppContext, ClickEvent, ClipboardItem, Context, Entity, ExternalPaths,
+    FontWeight, Hsla, InteractiveElement, IntoElement, ParentElement, PathBuilder, Render,
+    SharedString, StatefulInteractiveElement, Styled, Subscription, Window, canvas, div, point,
     prelude::FluentBuilder, px, rgb,
 };
 use gpui_component::button::{Button, ButtonVariants};
@@ -140,6 +140,8 @@ pub struct Main {
     turning: Option<bool>,
     /// A change was sent and has not been answered
     busy: bool,
+    /// The full error under the trouble with the server is unfolded
+    full_error: bool,
     toast: Option<(SharedString, bool, Instant)>,
     dark: bool,
     /// What the title bar was last told to follow
@@ -221,6 +223,7 @@ impl Main {
             filter,
             turning: None,
             busy: false,
+            full_error: false,
             toast: None,
             dark: false,
             theme: None,
@@ -1004,11 +1007,17 @@ impl Main {
     }
 
     /// Trouble with the server or another VPN, above the device
-    fn trouble(&self, s: &StatusResponse, c: Colors) -> Option<AnyElement> {
+    fn trouble(&self, s: &StatusResponse, c: Colors, cx: &mut Context<Self>) -> Option<AnyElement> {
         let ((what, hint), color) = match words::error_text(s) {
             Some(e) => (e, c.red),
             None => (words::conflict_text(s)?, c.amber),
         };
+        let down = s.state == BackendState::Running && !s.control_connected;
+        let full = s.problem.as_ref().filter(|_| down && !s.key_expired);
+        let fold = cx.listener(|this, _, _, cx| {
+            this.full_error = !this.full_error;
+            cx.notify();
+        });
         Some(
             div()
                 .mx_6()
@@ -1019,6 +1028,10 @@ impl Main {
                 .bg(color.opacity(0.12))
                 .child(div().font_weight(FontWeight::MEDIUM).child(prose(what)))
                 .children(hint.map(|h| div().text_sm().text_color(c.dim).child(prose(h))))
+                .children(
+                    full.and_then(|p| p.full.clone())
+                        .map(|d| full_error(d, self.full_error, c, fold)),
+                )
                 .into_any_element(),
         )
     }
@@ -1116,7 +1129,7 @@ impl Main {
                             .size_full()
                             .flex()
                             .flex_col()
-                            .children(self.trouble(s, c))
+                            .children(self.trouble(s, c, cx))
                             .child(content)
                             .children(self.transfers(c, cx))
                             .overflow_y_scrollbar(),
@@ -1170,6 +1183,63 @@ impl Render for Main {
                     )
             }))
     }
+}
+
+/// An error word for word, folded away until asked for, and a button that
+/// copies it
+pub fn full_error(
+    text: String,
+    open: bool,
+    c: Colors,
+    fold: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> gpui::Div {
+    let copied = text.clone();
+    let label = if open {
+        tr("Hide full error")
+    } else {
+        tr("Show full error")
+    };
+    div()
+        .mt_2()
+        .flex()
+        .flex_col()
+        .gap_2()
+        .child(
+            div()
+                .flex()
+                .gap_2()
+                .child(
+                    Button::new("full-error")
+                        .debug_selector(|| "full-error".into())
+                        .small()
+                        .outline()
+                        .label(label)
+                        .on_click(fold),
+                )
+                .when(open, |d| {
+                    d.child(
+                        Button::new("copy-error")
+                            .debug_selector(|| "copy-error".into())
+                            .small()
+                            .outline()
+                            .label(tr("Copy"))
+                            .on_click(move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(copied.clone()))
+                            }),
+                    )
+                }),
+        )
+        .when(open, |d| {
+            d.child(
+                div()
+                    .id("full-error-text")
+                    .max_h(px(180.))
+                    .overflow_y_scroll()
+                    .text_xs()
+                    .text_color(c.dim)
+                    .children(text.lines().map(|l| div().child(l.to_string()))),
+            )
+        })
 }
 
 /// Text that may take several lines. gpui breaks Korean between any two
@@ -1819,6 +1889,23 @@ mod tests {
         click(cx, "set-Connection");
         assert!(cx.debug_bounds("join-form").is_some());
         assert!(cx.debug_bounds("set-Device").is_none());
+
+        // Why joining failed, word for word once asked for
+        page.update(cx, |s, cx| {
+            s.fail(
+                local::Failure {
+                    text: "No answer".into(),
+                    detail: Some("HTTPS: timed out".into()),
+                },
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("copy-error").is_none());
+        click(cx, "full-error");
+        click(cx, "copy-error");
+        let copied = cx.read_from_clipboard().and_then(|c| c.text());
+        assert_eq!(copied.as_deref(), Some("HTTPS: timed out"));
     }
 
     #[gpui::test]

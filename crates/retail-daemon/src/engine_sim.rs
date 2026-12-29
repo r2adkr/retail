@@ -226,8 +226,32 @@ struct Line {
     relays: Vec<tokio::task::JoinHandle<()>>,
 }
 
+/// What a line does with a datagram of `n` bytes: when it arrives, `None` if
+/// it is lost
+type Carry = dyn FnMut(usize) -> Option<Instant> + Send;
+
+/// 20 Mbit/s, and a router that lets up to 300 ms wait
+fn narrow() -> Box<Carry> {
+    let mut free = Instant::now();
+    Box::new(move |n| {
+        let now = Instant::now();
+        free = free.max(now) + Duration::from_nanos(400) * n as u32;
+        if free > now + Duration::from_millis(300) {
+            free -= Duration::from_nanos(400) * n as u32;
+            return None;
+        }
+        Some(free)
+    })
+}
+
 impl Line {
     fn between(a: &Side, b: &Side) -> Self {
+        Self::by(a, b, None)
+    }
+
+    /// `there`: how the way from the first to the second carries, at once
+    /// unless given
+    fn by(a: &Side, b: &Side, mut there: Option<Box<Carry>>) -> Self {
         let end = || Arc::new(std::net::UdpSocket::bind("127.0.0.1:0").unwrap());
         // Each stands for the other device
         let (at_a, at_b) = (end(), end());
@@ -242,13 +266,30 @@ impl Line {
             let dst = ("127.0.0.1", dst.engine.listen_port);
             from.set_read_timeout(Some(Duration::from_millis(100)))
                 .unwrap();
+            let mut carry = if way == 0 { there.take() } else { None };
+            let (later, waiting) = std::sync::mpsc::channel::<(Instant, Vec<u8>)>();
+            if carry.is_some() {
+                let to = to.clone();
+                std::thread::spawn(move || {
+                    for (at, d) in waiting {
+                        std::thread::sleep(at.saturating_duration_since(Instant::now()));
+                        let _ = to.send_to(&d, dst);
+                    }
+                });
+            }
             std::thread::spawn(move || {
                 let mut buf = [0u8; 2048];
                 while !over.load(Ordering::Relaxed) {
-                    if let Ok(n) = from.recv(&mut buf)
-                        && !cut[way].load(Ordering::Relaxed)
-                    {
+                    let Ok(n) = from.recv(&mut buf) else { continue };
+                    if cut[way].load(Ordering::Relaxed) {
+                        continue;
+                    }
+                    let Some(carry) = &mut carry else {
                         let _ = to.send_to(&buf[..n], dst);
+                        continue;
+                    };
+                    if let Some(at) = carry(n) {
+                        let _ = later.send((at, buf[..n].to_vec()));
                     }
                 }
             });
@@ -919,6 +960,133 @@ fn video(a: &Side, b: &Side, time: Duration) -> Vec<Duration> {
     });
     took.sort();
     took
+}
+
+/// Over a line of 20 Mbit/s: a video of 8 Mbit/s, joined after 5 s by a file
+/// over TCP, which sends more until something is lost. Returns how long the
+/// video's packets took from 3 s after that on, sorted, the share of them
+/// lost, and the file's Mbit/s.
+fn video_beside_a_file(smooth: bool) -> (Vec<Duration>, f64, f64) {
+    const ALONE: Duration = Duration::from_secs(5);
+    const FROM: Duration = Duration::from_secs(8);
+    const TIME: Duration = Duration::from_secs(20);
+    let (a, b) = (Side::new(1), Side::new(2));
+    let line = Line::by(&a, &b, Some(narrow()));
+    a.engine.set_smooth(smooth);
+    tokio::spawn(a.engine.clone().smooth_loop());
+    a.app.send(&packet(1, 2, u64::MAX, 100)).unwrap();
+    assert!(wait_for(&b.app, u64::MAX, Duration::from_secs(30)));
+
+    let start = Instant::now();
+    let nanos = |t: Duration| t.as_nanos() as u64;
+    // The newest of the file's packets that arrived, and how many did
+    let (newest, arrived) = (AtomicU64::new(0), AtomicU64::new(0));
+    let (mut took, video) = std::thread::scope(|s| {
+        let rx = s.spawn(|| {
+            let (mut buf, mut took) = ([0u8; 2048], Vec::new());
+            while start.elapsed() < TIME + Duration::from_secs(1) {
+                let Ok(n) = b.app.recv(&mut buf) else {
+                    continue;
+                };
+                if n < HEAD + 100 || seq(&buf) == u64::MAX {
+                    continue;
+                }
+                if buf[HEAD + 9] == 6 {
+                    newest.fetch_max(seq(&buf), Ordering::Relaxed);
+                    arrived.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    let sent = Duration::from_nanos(seq(&buf));
+                    if sent >= FROM {
+                        took.push(start.elapsed().saturating_sub(sent));
+                    }
+                }
+            }
+            took
+        });
+        let video = s.spawn(|| {
+            let mut n = 0;
+            for frame in 0u32.. {
+                let at = Duration::from_millis(16) * frame;
+                if at >= TIME {
+                    break;
+                }
+                std::thread::sleep(at.saturating_sub(start.elapsed()));
+                for _ in 0..13 {
+                    let now = start.elapsed();
+                    n += u64::from(now >= FROM);
+                    a.app.send(&packet(1, 2, nanos(now), 1200)).unwrap();
+                }
+            }
+            n
+        });
+        s.spawn(|| {
+            std::thread::sleep(ALONE);
+            let mut p = packet(1, 2, 0, 1300);
+            p[HEAD + 9] = 6;
+            // Packets on the way at most, and what is known to be lost
+            let (mut window, mut n, mut lost) = (20.0f64, 0u64, 0u64);
+            let mut again = Instant::now();
+            while start.elapsed() < TIME {
+                let (last, got) = (
+                    newest.load(Ordering::Relaxed),
+                    arrived.load(Ordering::Relaxed),
+                );
+                let missing = last.saturating_sub(got);
+                if missing > lost {
+                    lost = missing;
+                    if Instant::now() >= again {
+                        window = (window * 0.7).max(10.0);
+                        again = Instant::now() + Duration::from_millis(100);
+                    }
+                }
+                // All of the last ones may be gone
+                let stuck = again.elapsed() > Duration::from_millis(500) && last < n;
+                if (n - last.min(n)) as f64 >= window && !stuck {
+                    std::thread::sleep(Duration::from_micros(500));
+                    continue;
+                }
+                if stuck {
+                    again = Instant::now();
+                }
+                n += 1;
+                window += 1.0 / window.max(1.0) * 2.0;
+                p[HEAD + 28..HEAD + 36].copy_from_slice(&n.to_be_bytes());
+                a.app.send(&p).unwrap();
+            }
+        });
+        (rx.join().unwrap(), video.join().unwrap())
+    });
+    drop(line);
+    took.sort();
+    let lost = 1.0 - took.len() as f64 / video as f64;
+    let file = arrived.load(Ordering::Relaxed) as f64 * 1300.0 * 8.0 / 1e6;
+    (took, lost, file / (TIME - ALONE).as_secs_f64())
+}
+
+/// `smooth`, through whole engines
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_beside_a_video_makes_way() {
+    let run = |smooth| {
+        tokio::task::spawn_blocking(move || {
+            let (took, lost, file) = video_beside_a_file(smooth);
+            let at = |share: f64| took[((took.len() - 1) as f64 * share) as usize];
+            println!(
+                "{smooth}: median {:?}, 95% {:?}, 99% {:?}, longest {:?}, {:.1}% lost; the file {file:.1} Mbit/s",
+                at(0.5),
+                at(0.95),
+                at(0.99),
+                at(1.0),
+                lost * 100.0
+            );
+            (at(0.5), at(0.95), lost, file)
+        })
+    };
+    let (before, after) = tokio::join!(run(false), run(true));
+    let (before, after) = (before.unwrap(), after.unwrap());
+    assert!(before.0 > Duration::from_millis(80), "{before:?}");
+    // Here it is far better; a build machine that is busy measures its own delays
+    assert!(after.0 < before.0 / 2, "{before:?} {after:?}");
+    assert!(after.2 < 0.05 && after.3 > 3.0, "{after:?}");
 }
 
 /// A connection to the server that takes 10 Mbit/s one way: `up` to it, or

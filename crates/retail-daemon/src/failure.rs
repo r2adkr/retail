@@ -39,7 +39,7 @@ pub fn name_lookup(host: &str, e: impl std::fmt::Display) -> io::Error {
 
 /// How much a reason tells: an answer from the server beats one from
 /// something in between, which beats silence
-fn rank(r: FailReason) -> u8 {
+pub fn rank(r: FailReason) -> u8 {
     match r {
         FailReason::Rejected => 9,
         FailReason::ServerError => 8,
@@ -61,12 +61,36 @@ pub fn classify(e: &anyhow::Error) -> FailReason {
         .unwrap_or(FailReason::Other)
 }
 
-/// The more telling of two errors
-pub fn better(a: anyhow::Error, b: anyhow::Error) -> anyhow::Error {
-    if rank(classify(&b)) > rank(classify(&a)) {
-        b
-    } else {
-        a
+/// No way led to the server: the most telling error, and how each one failed
+#[derive(Debug)]
+pub struct NoWay {
+    pub best: anyhow::Error,
+    pub tried: Vec<String>,
+}
+
+impl std::fmt::Display for NoWay {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.best)
+    }
+}
+
+impl StdError for NoWay {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        self.best.source()
+    }
+}
+
+/// All there is to know of an error, for the user to read or pass on: a
+/// line for each way that was tried
+pub fn detail(e: &anyhow::Error) -> String {
+    let what = format!(
+        "retail {}, {}",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS
+    );
+    match e.chain().find_map(|c| c.downcast_ref::<NoWay>()) {
+        Some(n) => format!("{what}\n{}", n.tried.join("\n")),
+        None => format!("{what}\n{e:#}"),
     }
 }
 
@@ -177,7 +201,15 @@ mod tests {
     fn keeps_the_telling_error() {
         let timeout = anyhow::Error::from(io::Error::from(io::ErrorKind::TimedOut));
         let refused = anyhow::Error::from(io::Error::from(io::ErrorKind::ConnectionRefused));
-        assert_eq!(classify(&better(timeout, refused)), FailReason::Refused);
+        assert!(rank(classify(&refused)) > rank(classify(&timeout)));
+        let e = anyhow::Error::new(NoWay {
+            best: refused.context("HTTPS"),
+            tried: vec!["HTTPS: refused".into(), "REALITY: timed out".into()],
+        })
+        .context("registering");
+        assert_eq!(classify(&e), FailReason::Refused);
+        assert!(format!("{e:#}").starts_with("registering: HTTPS: "));
+        assert!(detail(&e).ends_with("\nHTTPS: refused\nREALITY: timed out"));
         let v6 = io::Error::from(io::ErrorKind::NetworkUnreachable);
         let v4 = io::Error::from(io::ErrorKind::TimedOut);
         assert_eq!(better_io(v6, v4).kind(), io::ErrorKind::TimedOut);

@@ -5,15 +5,18 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use futures_util::StreamExt;
 use futures_util::stream::FuturesUnordered;
+use retail_proto::api::FailReason;
 use retail_proto::route::Ipv4Net;
 use tokio::net::{TcpSocket, TcpStream};
 use tokio::task::JoinSet;
+
+use crate::failure::Tagged;
 
 const ATTEMPT_DELAY: Duration = Duration::from_millis(250);
 const ATTEMPT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -157,7 +160,7 @@ where
     F: Future<Output = anyhow::Result<T>>,
 {
     let mut addrs = addresses(host, port, alts).await?;
-    let mut failed: Option<anyhow::Error> = None;
+    let mut missed: Vec<Miss> = Vec::new();
     let mut shaking = FuturesUnordered::new();
     loop {
         // A slow handshake goes on while the next address is tried
@@ -166,14 +169,14 @@ where
             if busy {
                 tokio::time::sleep(HANDSHAKE_HEAD_START).await;
             }
-            connect_addrs(&addrs).await
+            race(&addrs).await
         };
-        let e = tokio::select! {
+        tokio::select! {
             Some((peer, result)) = shaking.next() => match result {
                 Ok(done) => return Ok((done, peer)),
                 Err(e) => {
                     tracing::debug!(%peer, "not the server: {e:#}");
-                    e
+                    missed.push(Miss::new(peer, &e));
                 }
             },
             connected = head_start, if !addrs.is_empty() => match connected {
@@ -188,20 +191,64 @@ where
                     shaking.push(async move { (peer, shake.await) });
                     continue;
                 }
-                Err(e) => {
+                Err(misses) => {
                     addrs.clear();
-                    e.into()
+                    missed.extend(misses);
                 }
             },
-            else => {
-                return Err(failed.unwrap_or_else(|| anyhow::anyhow!("connection failed")));
-            }
-        };
-        failed = Some(match failed.take() {
-            Some(old) => crate::failure::better(old, e),
-            None => e,
-        });
+            else => return Err(anyhow::Error::new(sum_up(&missed))),
+        }
     }
+}
+
+/// An address the server was not reached on
+struct Miss {
+    addr: SocketAddr,
+    reason: FailReason,
+    error: String,
+}
+
+impl Miss {
+    fn new(addr: SocketAddr, e: &anyhow::Error) -> Self {
+        Miss {
+            addr,
+            reason: crate::failure::classify(e),
+            error: format!("{e:#}"),
+        }
+    }
+}
+
+/// Means something only on the network it is from: elsewhere another device
+/// has it, or none
+fn local_only(addr: &SocketAddr) -> bool {
+    match addr.ip().to_canonical() {
+        IpAddr::V4(a) => {
+            a.is_private() || a.is_loopback() || a.is_link_local() || retail_proto::in_mesh(a)
+        }
+        IpAddr::V6(a) => a.is_loopback() || a.is_unique_local() || a.is_unicast_link_local(),
+    }
+}
+
+/// Every address with its error, and the reason that tells most. An invite
+/// also names the server's address at home. On another network whatever has
+/// that address may answer, which says nothing about the server.
+fn sum_up(missed: &[Miss]) -> Tagged {
+    let outside = missed.iter().any(|m| !local_only(&m.addr));
+    let reason = missed
+        .iter()
+        .filter(|m| !outside || !local_only(&m.addr))
+        .map(|m| m.reason)
+        .max_by_key(|r| crate::failure::rank(*r))
+        .unwrap_or(FailReason::Other);
+    let each: Vec<String> = missed
+        .iter()
+        .map(|m| format!("{}: {}", m.addr, m.error))
+        .collect();
+    let msg = match each.is_empty() {
+        true => "connection failed".into(),
+        false => each.join("; "),
+    };
+    Tagged { reason, msg }
 }
 
 /// What `host:port` and `alts` resolve to, in the order to try
@@ -219,7 +266,12 @@ async fn addresses(host: &str, port: u16, alts: &[String]) -> io::Result<Vec<Soc
                     }
                 }
             }
-            Err(e) => last_err = Some(keep(last_err, e)),
+            Err(e) => {
+                last_err = Some(match last_err {
+                    Some(old) => crate::failure::better_io(old, e),
+                    None => e,
+                })
+            }
         }
     }
     if addrs.is_empty() {
@@ -321,14 +373,6 @@ fn split_host_port(s: &str) -> Option<(String, u16)> {
     Some((h.trim_matches(['[', ']']).to_string(), p.parse().ok()?))
 }
 
-/// The more telling of an earlier error and a new one
-fn keep(old: Option<io::Error>, new: io::Error) -> io::Error {
-    match old {
-        Some(old) => crate::failure::better_io(old, new),
-        None => new,
-    }
-}
-
 pub async fn connect_addrs(addrs: &[SocketAddr]) -> io::Result<TcpStream> {
     if addrs.is_empty() {
         return Err(io::Error::new(
@@ -336,19 +380,22 @@ pub async fn connect_addrs(addrs: &[SocketAddr]) -> io::Result<TcpStream> {
             "no addresses to connect to",
         ));
     }
-    let mut attempts: JoinSet<io::Result<TcpStream>> = JoinSet::new();
+    race(addrs)
+        .await
+        .map_err(|missed| io::Error::other(sum_up(&missed)))
+}
+
+/// The first of `addrs` to connect, or how each one failed
+async fn race(addrs: &[SocketAddr]) -> Result<TcpStream, Vec<Miss>> {
+    let mut attempts: JoinSet<(SocketAddr, io::Result<TcpStream>)> = JoinSet::new();
     let mut pending = addrs.iter().copied();
-    let mut last_err = None;
+    let mut missed = Vec::new();
     let mesh = active_tun().map(|tun| tun.cidr);
     let start = |attempts: &mut JoinSet<_>, addr: SocketAddr| {
         attempts.spawn(async move {
-            match tokio::time::timeout(ATTEMPT_TIMEOUT, connect_one(addr, mesh)).await {
-                Ok(r) => r,
-                Err(_) => Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    format!("connecting to {addr} timed out"),
-                )),
-            }
+            let done = tokio::time::timeout(ATTEMPT_TIMEOUT, connect_one(addr, mesh)).await;
+            let no_answer = || io::Error::new(io::ErrorKind::TimedOut, "no answer (timed out)");
+            (addr, done.unwrap_or_else(|_| Err(no_answer())))
         });
     };
     if let Some(first) = pending.next() {
@@ -357,17 +404,17 @@ pub async fn connect_addrs(addrs: &[SocketAddr]) -> io::Result<TcpStream> {
     loop {
         tokio::select! {
             done = attempts.join_next() => match done {
-                Some(Ok(Ok(stream))) => return Ok(stream), // Dropping the set aborts the rest
-                Some(Ok(Err(e))) => {
-                    last_err = Some(keep(last_err.take(), e));
+                Some(Ok((_, Ok(stream)))) => return Ok(stream), // Dropping the set aborts the rest
+                Some(Ok((addr, Err(e)))) => {
+                    missed.push(Miss::new(addr, &e.into()));
                     if let Some(addr) = pending.next() {
                         start(&mut attempts, addr);
                     }
                 }
-                Some(Err(e)) => last_err = Some(io::Error::other(e)),
+                Some(Err(e)) => tracing::debug!("connecting: {e}"),
                 None => match pending.next() {
                     Some(addr) => start(&mut attempts, addr),
-                    None => return Err(last_err.unwrap_or_else(|| io::Error::other("connection failed"))),
+                    None => return Err(missed),
                 },
             },
             _ = tokio::time::sleep(ATTEMPT_DELAY), if pending.len() > 0 => {
@@ -418,6 +465,28 @@ mod tests {
             "took {:?}",
             t0.elapsed()
         );
+    }
+
+    /// At another home the server's address there may be the TV's
+    #[test]
+    fn a_stranger_at_a_home_address_does_not_give_the_reason() {
+        let miss = |addr: &str, reason, error: &str| Miss {
+            addr: addr.parse().unwrap(),
+            reason,
+            error: error.into(),
+        };
+        let tv = || miss("192.168.0.59:443", FailReason::Intercepted, "UnknownIssuer");
+        let public = miss("203.0.113.5:2467", FailReason::Timeout, "no answer");
+        let e = sum_up(&[tv(), public]);
+        assert_eq!(e.reason, FailReason::Timeout);
+        assert_eq!(
+            e.msg,
+            "192.168.0.59:443: UnknownIssuer; 203.0.113.5:2467: no answer"
+        );
+        // Nothing else to go by
+        assert_eq!(sum_up(&[tv()]).reason, FailReason::Intercepted);
+        let router = miss("203.0.113.5:443", FailReason::Intercepted, "UnknownIssuer");
+        assert_eq!(sum_up(&[router]).reason, FailReason::Intercepted);
     }
 
     /// On a slow line the right address must not be given up for a dead one

@@ -6,6 +6,7 @@
 
 use std::time::Instant;
 
+use retail_client::local::Failure;
 use tiny_skia::{Color, PathBuilder, Pixmap, Rect};
 
 use crate::draw::{Canvas, Theme, contains, shade, with_alpha};
@@ -39,7 +40,7 @@ pub enum Step {
     Network,
     Working,
     Done,
-    Failed(String),
+    Failed(Failure),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -51,6 +52,8 @@ pub enum SetupAction {
     Join,
     Skip,
     Retry,
+    CopyCode,
+    CopyError,
     Close,
     /// The window's own buttons, drawn in place of the system's frame
     Minimize,
@@ -105,6 +108,13 @@ pub struct Setup {
     pub cursor: Option<(f32, f32)>,
     started: Instant,
     regions: Vec<(Rect, SetupAction)>,
+    /// The code being joined with, to try it elsewhere if this fails
+    pub code: Option<String>,
+    /// Lines of the full error above its box, and how many there can be
+    pub scroll: usize,
+    max_scroll: usize,
+    /// What was copied last, or that it could not be
+    pub copied: Option<(SetupAction, bool)>,
 }
 
 impl Setup {
@@ -127,6 +137,10 @@ impl Setup {
             cursor: None,
             started: Instant::now(),
             regions: Vec::new(),
+            code: None,
+            scroll: 0,
+            max_scroll: 0,
+            copied: None,
         }
     }
 
@@ -642,33 +656,84 @@ impl Setup {
         );
     }
 
-    fn failed(&mut self, c: &mut Canvas, t: &Theme, error: &str) {
+    fn failed(&mut self, c: &mut Canvas, t: &Theme, error: &Failure) {
         let y = self.title(
             c,
             t,
             tr("The installation didn't finish"),
             tr("This is what went wrong. You can try again."),
         );
+        let (w, inner) = (WIDTH - 2.0 * PAD, WIDTH - 2.0 * PAD - 32.0);
+        let bottom = HEIGHT - PAD - BUTTON_H - 18.0;
+        let wrapped = |c: &Canvas, text: &str, px: f32| -> Vec<String> {
+            text.lines()
+                .flat_map(|l| wrap(c, l, px, inner, Weight::Regular))
+                .collect()
+        };
         let card_y = y + 18.0;
-        c.fill_rrect(
-            PAD,
-            card_y,
-            WIDTH - 2.0 * PAD,
-            120.0,
-            12.0,
-            with_alpha(t.red, 0.10),
-        );
-        paragraph(
-            c,
-            error,
-            PAD + 16.0,
-            card_y + 26.0,
-            WIDTH - 2.0 * PAD - 32.0,
-            12.5,
-            18.0,
-            Weight::Regular,
-            t.red,
-        );
+        let mut text = wrapped(c, &error.text, 12.5);
+        // The full error, where there is one, keeps room for itself
+        let room = bottom - card_y - if error.detail.is_some() { 150.0 } else { 0.0 };
+        text.truncate(((room - 26.0) / 18.0).max(1.0) as usize);
+        let card_h = 26.0 + 18.0 * text.len() as f32;
+        c.fill_rrect(PAD, card_y, w, card_h, 12.0, with_alpha(t.red, 0.10));
+        for (i, l) in text.iter().enumerate() {
+            let y = card_y + 26.0 + 18.0 * i as f32;
+            c.text(l, PAD + 16.0, y, 12.5, Weight::Regular, t.red, None);
+        }
+        if let Some(detail) = &error.detail {
+            let head = card_y + card_h + 26.0;
+            c.text(
+                tr("Full error"),
+                PAD + 4.0,
+                head,
+                12.5,
+                Weight::Semibold,
+                t.text,
+                None,
+            );
+            let label = self.copy_label(SetupAction::CopyError, tr("Copy"));
+            let lw = c.measure(label, 12.5, Weight::Semibold);
+            let r = Rect::from_xywh(PAD + w - lw - 14.0, head - 18.0, lw + 14.0, 26.0).unwrap();
+            if self.hovered(&r) {
+                c.fill_rrect(r.x(), r.y(), r.width(), r.height(), 6.0, t.hover);
+            }
+            c.text(
+                label,
+                r.x() + 7.0,
+                head,
+                12.5,
+                Weight::Semibold,
+                t.accent,
+                None,
+            );
+            self.regions.push((r, SetupAction::CopyError));
+
+            let (top, line) = (head + 14.0, 16.0);
+            let h = bottom - top;
+            c.fill_rrect(PAD, top, w, h, 12.0, t.surface);
+            let lines = wrapped(c, detail, 11.0);
+            let fit = ((h - 20.0) / line).max(1.0) as usize;
+            self.max_scroll = lines.len().saturating_sub(fit);
+            self.scroll = self.scroll.min(self.max_scroll);
+            for (i, l) in lines.iter().skip(self.scroll).take(fit).enumerate() {
+                let y = top + 20.0 + line * i as f32;
+                c.text(l, PAD + 16.0, y, 11.0, Weight::Regular, t.dim, None);
+            }
+            if self.max_scroll > 0 {
+                let track = h - 16.0;
+                let bar = track * fit as f32 / lines.len() as f32;
+                let at = (track - bar) * self.scroll as f32 / self.max_scroll as f32;
+                let x = PAD + w - 9.0;
+                c.fill_rrect(x, top + 8.0 + at, 4.0, bar, 2.0, t.border);
+            }
+        }
+        if self.code.is_some() {
+            let label = self.copy_label(SetupAction::CopyCode, tr("Copy invite code"));
+            let y = HEIGHT - PAD - BUTTON_H;
+            let action = SetupAction::CopyCode;
+            self.button(c, t, label, PAD, y, 136.0, Style::Secondary, true, action);
+        }
         let bw = 128.0;
         self.button(
             c,
@@ -692,6 +757,32 @@ impl Setup {
             true,
             SetupAction::Retry,
         );
+    }
+
+    /// A copy button's label, which says how the click went
+    fn copy_label(&self, action: SetupAction, label: &'static str) -> &'static str {
+        match &self.copied {
+            Some((a, true)) if *a == action => tr("Copied"),
+            Some((a, false)) if *a == action => tr("Can't copy"),
+            _ => label,
+        }
+    }
+
+    /// What a copy button copies
+    pub fn copies(&self, action: &SetupAction) -> Option<String> {
+        match (action, &self.step) {
+            (SetupAction::CopyCode, _) => self.code.clone(),
+            (SetupAction::CopyError, Step::Failed(e)) => {
+                let detail = e.detail.as_deref().unwrap_or_default();
+                Some(format!("{}\n\n{detail}", e.text))
+            }
+            _ => None,
+        }
+    }
+
+    pub fn scroll_by(&mut self, lines: i32) {
+        let at = self.scroll as i32 + lines;
+        self.scroll = at.clamp(0, self.max_scroll as i32) as usize;
     }
 
     fn field(&mut self, c: &mut Canvas, t: &Theme, x: f32, y: f32, w: f32) {
@@ -1089,12 +1180,12 @@ fn picture(c: &mut Canvas, t: &Theme, os: Os, x: f32, y: f32, w: f32, h: f32, da
 
 /// What the window hands back when installing ends
 pub enum SetupEvent {
-    Finished(Result<(), String>),
+    Finished(Result<(), Failure>),
 }
 
 /// The install itself, given an invite code typed in the window (or none):
 /// copies, registers, joins, and sets up the tray app
-pub type Work = Box<dyn Fn(Option<String>) -> Result<(), String> + Send + Sync>;
+pub type Work = Box<dyn Fn(Option<String>) -> Result<(), Failure> + Send + Sync>;
 
 /// Runs the installer window until it closes. `None` when no window could be
 /// opened (the caller falls back to dialogs).
@@ -1104,6 +1195,7 @@ pub fn run_window(
     dir: &str,
     joined: bool,
     elevated: bool,
+    code: Option<String>,
     work: Work,
 ) -> Option<i32> {
     use winit::event_loop::EventLoop;
@@ -1119,6 +1211,7 @@ pub fn run_window(
     let event_loop = builder.build().ok()?;
     let mut setup = Setup::new(kind, version, dir, joined);
     setup.elevated = elevated;
+    setup.code = code;
     let mut app = window::SetupApp {
         proxy: event_loop.create_proxy(),
         setup,
@@ -1129,6 +1222,7 @@ pub fn run_window(
         mods: Default::default(),
         code: None,
         failed_to_open: false,
+        wheel: 0.0,
     };
     event_loop.run_app(&mut app).ok()?;
     if app.failed_to_open {
@@ -1143,7 +1237,7 @@ mod window {
 
     use winit::application::ApplicationHandler;
     use winit::dpi::{LogicalPosition, LogicalSize};
-    use winit::event::{ElementState, MouseButton, WindowEvent};
+    use winit::event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent};
     use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
     use winit::keyboard::{Key, ModifiersState, NamedKey};
     use winit::window::{Theme, Window, WindowId};
@@ -1151,18 +1245,21 @@ mod window {
     use super::{HEIGHT, Kind, Setup, SetupAction, SetupEvent, Step, WIDTH};
     use crate::i18n::tr;
     use crate::text::Fonts;
+    use retail_client::local::Failure;
 
     pub struct SetupApp {
         pub proxy: EventLoopProxy<SetupEvent>,
         pub setup: Setup,
         pub fonts: Fonts,
         pub canvas: Option<crate::Canvas>,
-        pub work: Arc<dyn Fn(Option<String>) -> Result<(), String> + Send + Sync>,
+        pub work: Arc<dyn Fn(Option<String>) -> Result<(), Failure> + Send + Sync>,
         /// The code being installed with, for a retry
         pub invite: Option<String>,
         pub mods: ModifiersState,
         pub code: Option<i32>,
         pub failed_to_open: bool,
+        /// Part of a line scrolled so far
+        pub wheel: f32,
     }
 
     impl SetupApp {
@@ -1177,6 +1274,10 @@ mod window {
         /// Installs on another thread; the window keeps drawing meanwhile
         fn start(&mut self, invite: Option<String>) {
             self.setup.step = Step::Working;
+            if invite.is_some() {
+                self.setup.code = invite.clone();
+            }
+            (self.setup.scroll, self.setup.copied) = (0, None);
             self.invite = invite.clone();
             let (work, proxy) = (self.work.clone(), self.proxy.clone());
             std::thread::spawn(move || {
@@ -1206,6 +1307,13 @@ mod window {
                     self.start(None);
                 }
                 SetupAction::Join => self.join(),
+                SetupAction::CopyCode | SetupAction::CopyError => {
+                    if let Some(text) = self.setup.copies(&action) {
+                        let set = |mut c: arboard::Clipboard| c.set_text(text);
+                        let ok = arboard::Clipboard::new().and_then(set).is_ok();
+                        self.setup.copied = Some((action, ok));
+                    }
+                }
                 SetupAction::Retry => self.start(self.invite.clone()),
                 SetupAction::Minimize => {
                     if let Some(c) = &self.canvas {
@@ -1337,6 +1445,16 @@ mod window {
                         Some(((position.x / scale) as f32, (position.y / scale) as f32));
                     self.redraw();
                 }
+                WindowEvent::MouseWheel { delta, .. } => {
+                    self.wheel += match delta {
+                        MouseScrollDelta::LineDelta(_, y) => -y * 3.0,
+                        MouseScrollDelta::PixelDelta(p) => (-p.y / scale / 16.0) as f32,
+                    };
+                    let lines = self.wheel.trunc();
+                    self.wheel -= lines;
+                    self.setup.scroll_by(lines as i32);
+                    self.redraw();
+                }
                 WindowEvent::CursorLeft { .. } => {
                     self.setup.cursor = None;
                     self.redraw();
@@ -1436,6 +1554,40 @@ mod window {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Both are there when a server's installer cannot join
+    #[test]
+    fn a_failed_join_offers_its_error_and_code() {
+        let kind = Kind::Join {
+            network: "family".into(),
+        };
+        let mut s = Setup::new(kind, "1", "/x", false);
+        s.code = Some("the code".into());
+        let detail: Vec<String> = (0..40).map(|i| format!("way {i}: timed out")).collect();
+        s.step = Step::Failed(Failure {
+            text: "No answer".into(),
+            detail: Some(detail.join("\n")),
+        });
+        let fonts = Fonts::load().unwrap();
+        let mut pix = Pixmap::new(WIDTH as u32, HEIGHT as u32).unwrap();
+        s.render(&fonts, &mut pix, 1.0);
+        let shown = |s: &Setup, a| s.regions.iter().any(|(_, b)| *b == a);
+        assert!(shown(&s, SetupAction::CopyCode) && shown(&s, SetupAction::CopyError));
+        assert_eq!(
+            s.copies(&SetupAction::CopyCode).as_deref(),
+            Some("the code")
+        );
+        let error = s.copies(&SetupAction::CopyError).unwrap();
+        assert!(error.starts_with("No answer") && error.ends_with("way 39: timed out"));
+        // To its end and no further
+        s.scroll_by(1000);
+        assert!((1..40).contains(&s.scroll));
+        s.scroll_by(-1000);
+        assert_eq!(s.scroll, 0);
+        s.code = None;
+        s.render(&fonts, &mut pix, 1.0);
+        assert!(!shown(&s, SetupAction::CopyCode));
+    }
 
     #[test]
     fn only_installers_with_nothing_to_ask_start_at_once() {

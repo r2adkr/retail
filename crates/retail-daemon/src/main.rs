@@ -40,6 +40,7 @@ mod roam;
 mod route_watch;
 mod service;
 mod shaper;
+mod smooth;
 mod ssh;
 mod sspi;
 mod state;

@@ -234,11 +234,9 @@ pub async fn post_json(target: &Target, path: &str, body: &[u8]) -> Result<Respo
         env!("CARGO_PKG_VERSION"),
         body.len()
     );
-    let exchanged = async {
-        let dialed = crate::transport::dial(target).await?;
-        exchange(dialed.io, request.as_bytes(), body).await
-    };
-    tokio::time::timeout(TIMEOUT, exchanged)
+    // Ends by itself, once every way had its time: its error says how each failed
+    let dialed = crate::transport::dial(target).await?;
+    tokio::time::timeout(TIMEOUT, exchange(dialed.io, request.as_bytes(), body))
         .await
         .context("request timed out")?
 }

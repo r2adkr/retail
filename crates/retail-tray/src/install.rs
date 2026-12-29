@@ -25,6 +25,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use retail_client::local::Failure;
 use retail_proto::api::BackendState;
 use retail_proto::package::{Manifest, PackedFile, read_manifest, safe_name};
 
@@ -309,7 +310,7 @@ pub fn run(args: &[String]) -> Option<i32> {
                 println!("{done}");
                 0
             }
-            Err(e) if cfg!(windows) => report(Err(e)),
+            Err(e) if cfg!(windows) => report(Err(e.into())),
             Err(e) => {
                 eprintln!("retail: {e}");
                 3
@@ -346,8 +347,8 @@ pub fn run(args: &[String]) -> Option<i32> {
             }
         }
     }
-    let code = opts.code(&manifest);
-    let invite = match code.map(retail_proto::invite::Invite::decode) {
+    let code = opts.code(&manifest).map(str::to_string);
+    let invite = match code.as_deref().map(retail_proto::invite::Invite::decode) {
         None => None,
         Some(Ok(i)) => Some(i),
         Some(Err(_)) => {
@@ -361,7 +362,7 @@ pub fn run(args: &[String]) -> Option<i32> {
         let r = privileged(&source, &manifest, &opts);
         // For the window that raised this step, which shows the error itself
         if let Some(f) = &opts.result {
-            write_result(f, r.as_ref().err().map_or("", String::as_str));
+            write_result(f, &r.as_ref().err().map_or(String::new(), written));
             return Some(if r.is_ok() { 0 } else { 3 });
         }
         return Some(report(r));
@@ -416,7 +417,7 @@ pub fn run(args: &[String]) -> Option<i32> {
         let dir = bin_dir(&opts).display().to_string();
         let work_opts = opts.clone();
         let (me, source, manifest) = (me.clone(), source.clone(), manifest.clone());
-        let work = move |typed: Option<String>| -> Result<(), String> {
+        let work = move |typed: Option<String>| -> Result<(), Failure> {
             let mut o = work_opts.clone();
             if typed.is_some() {
                 o.invite = typed;
@@ -432,7 +433,8 @@ pub fn run(args: &[String]) -> Option<i32> {
             Ok(())
         };
         let elevated = is_admin();
-        if let Some(code) = setup::run_window(kind, version, &dir, joined, elevated, Box::new(work))
+        if let Some(code) =
+            setup::run_window(kind, version, &dir, joined, elevated, code, Box::new(work))
         {
             // The installer closed: the app takes over, as its popup
             if code == 0 && !opts.raised_window {
@@ -538,6 +540,26 @@ fn write_result(path: &Path, text: &str) {
     }
 }
 
+/// Between what went wrong and its details in a result file
+const DETAIL: char = '\u{1e}';
+
+fn written(e: &Failure) -> String {
+    match &e.detail {
+        Some(detail) => format!("{}{DETAIL}{detail}", e.text),
+        None => e.text.clone(),
+    }
+}
+
+fn read(answer: &str) -> Failure {
+    match answer.split_once(DETAIL) {
+        Some((text, detail)) => Failure {
+            text: text.into(),
+            detail: Some(detail.into()),
+        },
+        None => answer.to_string().into(),
+    }
+}
+
 /// What the raised window writes once it has installed
 const INSTALLED: &str = "installed";
 
@@ -574,7 +596,7 @@ fn raised_window(me: &Path, opts: &Opts, installed: bool) -> Option<i32> {
 
 /// Installs, raising itself to administrator if it is not one: the raised
 /// copy runs `--install` and leaves its error in a file for this one
-fn install_now(me: &Path, source: &Path, m: &Manifest, opts: &Opts) -> Result<(), String> {
+fn install_now(me: &Path, source: &Path, m: &Manifest, opts: &Opts) -> Result<(), Failure> {
     STAGE.store(
         Stage::Permission as u8,
         std::sync::atomic::Ordering::Relaxed,
@@ -601,8 +623,9 @@ fn install_now(me: &Path, source: &Path, m: &Manifest, opts: &Opts) -> Result<()
         (_, "") => Err(trf(
             "The installation stopped (code {code}).",
             &[("code", &code)],
-        )),
-        (_, e) => Err(e.to_string()),
+        )
+        .into()),
+        (_, e) => Err(read(e)),
     }
 }
 
@@ -676,18 +699,21 @@ fn tell(text: &str) {
     }
 }
 
-fn report(r: Result<(), String>) -> i32 {
+fn report(r: Result<(), Failure>) -> i32 {
     match r {
         Ok(()) => 0,
         Err(e) => {
-            tell(&e);
+            tell(&match e.detail {
+                Some(detail) => format!("{}\n\n{detail}", e.text),
+                None => e.text,
+            });
             3
         }
     }
 }
 
 /// The raised part: files, boot registration, joining
-fn privileged(source: &Path, m: &Manifest, o: &Opts) -> Result<(), String> {
+fn privileged(source: &Path, m: &Manifest, o: &Opts) -> Result<(), Failure> {
     let dir = bin_dir(o);
     #[cfg(target_os = "macos")]
     if o.prefix.is_none() {
@@ -698,10 +724,7 @@ fn privileged(source: &Path, m: &Manifest, o: &Opts) -> Result<(), String> {
     std::fs::create_dir_all(&dir).map_err(|e| format!("creating {}: {e}", dir.display()))?;
     let mut src = File::open(source).map_err(|e| format!("reading the installer: {e}"))?;
     if let Some(f) = m.files.iter().find(|f| !safe_name(&f.name)) {
-        return Err(format!(
-            "the installer contains an unexpected file name: {}",
-            f.name
-        ));
+        return Err(format!("the installer contains an unexpected file name: {}", f.name).into());
     }
     let programs = if o.newest && o.service {
         choose(&mut src, m, o, &dir)
@@ -1065,7 +1088,7 @@ fn wait_for_daemon() -> Result<retail_proto::api::StatusResponse, String> {
 
 /// Waits for the daemon, then joins. A device in another network leaves it
 /// only if the user agreed (`switch`); the daemon keeps it as a saved server.
-fn join(invite: &str, switch: bool) -> Result<(), String> {
+fn join(invite: &str, switch: bool) -> Result<(), Failure> {
     let addr = api_addr();
     let mut status = wait_for_daemon()?;
     let code = retail_proto::invite::Invite::decode(invite).map_err(|e| e.to_string())?;
@@ -1088,7 +1111,8 @@ fn join(invite: &str, switch: bool) -> Result<(), String> {
             return Err(trf(
                 "retail is installed, but this computer already belongs to another network ({current}). To switch, run this installer again and choose to switch.",
                 &[("current", &retail_client::words::server_label(&s))],
-            ));
+            )
+            .into());
         }
         Some(s) if s == target && status.state == BackendState::Running => return Ok(()),
         _ => {}
@@ -1098,8 +1122,13 @@ fn join(invite: &str, switch: bool) -> Result<(), String> {
         ..Default::default()
     })
     .map_err(|e| e.to_string())?;
-    retail_client::local::post_blocking_timeout(addr, "/up", &body, Duration::from_secs(60))
-        .map_err(|e| trf("Joining failed: {error}", &[("error", &e)]))
+    let wait = Duration::from_secs(60);
+    retail_client::local::try_call::<serde_json::Value>(addr, "POST", "/up", Some(&body), wait)
+        .map(drop)
+        .map_err(|e| Failure {
+            text: trf("Joining failed: {error}", &[("error", &e.text)]),
+            ..e
+        })
 }
 
 fn uninstall(o: &Opts, me: &Path) -> Result<(), String> {
@@ -1746,6 +1775,16 @@ mod tests {
         read_stage(&f);
         assert_eq!(stage(), Stage::Service);
         let _ = std::fs::remove_file(&f);
+    }
+
+    #[test]
+    fn a_raised_step_passes_on_all_it_knows() {
+        let e = Failure {
+            text: "No answer\nIs it on?".into(),
+            detail: Some("HTTPS: timed out\nREALITY: refused".into()),
+        };
+        assert_eq!(read(&written(&e)), e);
+        assert_eq!(read("disk full"), "disk full".to_string().into());
     }
 
     #[test]

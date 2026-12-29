@@ -21,11 +21,13 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow, bail};
 use futures_util::{SinkExt, StreamExt};
 use retail_control::BoxIo;
+use retail_proto::api::FailReason;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
 use tokio::task::JoinSet;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 
+use crate::failure::NoWay;
 use crate::http::{Target, parse_url};
 use crate::proxy::{self, Proxy};
 
@@ -90,6 +92,10 @@ struct Way {
 }
 
 impl Way {
+    fn tunnel(&self) -> bool {
+        matches!(self.mode, Mode::WebSocket(_) | Mode::Poll(_))
+    }
+
     fn label(&self) -> String {
         let what = match &self.mode {
             Mode::Direct => "HTTPS".to_string(),
@@ -150,12 +156,15 @@ pub async fn dial_reporting(target: &Target, report: impl Fn(&anyhow::Error)) ->
                 tracing::debug!(via = %label, "failed: {e:#}");
                 failed.send_modify(|n| *n += 1);
             }
-            (label, r)
+            (label, way.tunnel(), r)
         });
     }
-    let mut first_err: Option<anyhow::Error> = None;
+    let mut best: Option<(i16, anyhow::Error)> = None;
+    let mut tried = Vec::new();
     while let Some(done) = set.join_next().await {
-        let Ok((label, result)) = done else { continue };
+        let Ok((label, tunnel, result)) = done else {
+            continue;
+        };
         match result {
             Ok((io, ends)) => {
                 let mut last = LAST.lock().unwrap();
@@ -171,18 +180,29 @@ pub async fn dial_reporting(target: &Target, report: impl Fn(&anyhow::Error)) ->
             }
             Err(e) => {
                 tracing::debug!(via = %label, "{e:#}");
-                // The most telling, not the first: that may be an IPv6 or proxy try
                 let e = e.context(label);
-                let best = match first_err.take() {
-                    Some(f) => crate::failure::better(f, e),
-                    None => e,
-                };
-                report(&best);
-                first_err = Some(best);
+                tried.push(format!("{e:#}"));
+                // The most telling, not the first: that may be an IPv6 or proxy try
+                let tells = telling(tunnel, crate::failure::classify(&e));
+                if best.as_ref().is_none_or(|(b, _)| tells > *b) {
+                    report(&e);
+                    best = Some((tells, e));
+                }
             }
         }
     }
-    Err(first_err.unwrap_or_else(|| anyhow!("no way to reach the server")))
+    Err(match best {
+        Some((_, best)) => anyhow::Error::new(NoWay { best, tried }),
+        None => anyhow!("no way to reach the server"),
+    })
+}
+
+/// How much a way's failure tells. A tunnel also knocks where no retail
+/// server need be (port 80, a router's own page), so how it fails is never
+/// the reason while a way to the server itself has one.
+fn telling(tunnel: bool, reason: FailReason) -> i16 {
+    let rank = i16::from(crate::failure::rank(reason));
+    if tunnel { rank - 100 } else { rank }
 }
 
 fn ways(target: &Target, proxies: &[Proxy]) -> Vec<Way> {
@@ -674,6 +694,23 @@ mod tests {
 
     /// From inside the LAN the router itself can answer on the server's public
     /// address (TLS alert 80 on a real one): the next address must be tried
+    /// Whatever cuts a detour (a router's page on port 80) is not on the way
+    /// to the server, and says nothing of why that one failed
+    #[tokio::test]
+    async fn a_detour_cut_short_does_not_give_the_reason() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let front = format!("http://{}", l.local_addr().unwrap());
+        tokio::spawn(async move { while l.accept().await.is_ok() {} });
+        let target = Target {
+            url: "https://nowhere.invalid".into(),
+            fronts: vec![front.clone()],
+            ..Default::default()
+        };
+        let e = dial(&target).await.err().unwrap();
+        assert!(crate::failure::detail(&e).contains(&front));
+        assert_eq!(crate::failure::classify(&e), FailReason::Dns, "{e:#}");
+    }
+
     #[tokio::test]
     async fn an_impostor_on_the_first_address_is_passed_over() {
         let _ = rustls::crypto::ring::default_provider().install_default();
@@ -723,6 +760,19 @@ mod tests {
             crate::failure::classify(&e),
             retail_proto::api::FailReason::Intercepted
         );
+        // With every way tried, the user can read how each one went
+        let e = dial(&target).await.err().unwrap();
+        assert_eq!(crate::failure::classify(&e), FailReason::Intercepted);
+        let detail = crate::failure::detail(&e);
+        for way in [
+            "HTTPS",
+            "WebSocket tunnel (http://",
+            "HTTP polling (http://",
+        ] {
+            let line = detail.lines().find(|l| l.starts_with(way));
+            assert!(line.is_some_and(|l| l.contains(": ")), "{way}: {detail}");
+        }
+        println!("{detail}");
         server.stop().await;
         let _ = std::fs::remove_dir_all(dir);
     }

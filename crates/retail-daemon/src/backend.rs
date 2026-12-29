@@ -787,9 +787,6 @@ impl Backend {
             prefs.relay_for_others = on;
         }
         if let Some(on) = req.steady_wifi {
-            if on && !cfg!(target_os = "macos") {
-                anyhow::bail!("only a Mac needs this: its AirDrop interrupts Wi-Fi");
-            }
             prefs.steady_wifi = on;
         }
         if let Some(proxy) = req.proxy.as_deref().map(str::trim) {
@@ -1281,6 +1278,12 @@ impl Backend {
             &mut tasks,
             "timers",
             engine.clone().timer_loop(),
+            stop.subscribe(),
+        );
+        self.spawn(
+            &mut tasks,
+            "streams",
+            engine.clone().smooth_loop(),
             stop.subscribe(),
         );
         self.spawn(
@@ -1791,6 +1794,7 @@ fn apply_exit_prefs(
 
 fn apply_session_prefs(engine: &Engine, prefs: &Prefs) {
     engine.upload.set_mbit(prefs.upload_limit_mbit);
+    engine.set_smooth(prefs.steady_wifi);
     engine.set_relay_others(prefs.relay_for_others);
     engine.set_advertise_routes(prefs.advertise_routes.clone());
 }

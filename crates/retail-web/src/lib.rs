@@ -296,6 +296,7 @@ fn deny(status: StatusCode, msg: &str) -> Response {
         Json(ApiError {
             error: msg.into(),
             reason: None,
+            detail: None,
         }),
     )
         .into_response()

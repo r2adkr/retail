@@ -36,6 +36,9 @@ pub enum Tab {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum SettingsAction {
+    /// Shows or hides the full error under the message
+    FoldError,
+    CopyError,
     Tab(Tab),
     Focus(usize),
     Connect,
@@ -138,6 +141,11 @@ pub struct Settings {
     /// The two above in lines that fit (see `lay_out`), and whether a line
     /// is the first of what is told
     message_lines: Vec<(bool, String)>,
+    /// A message, and the full error it stands for
+    detail: Option<(String, String)>,
+    pub error_open: bool,
+    pub error_copied: bool,
+    error_lines: Vec<(bool, String)>,
     ssh_lines: Vec<(bool, String)>,
     /// First click on "Log out" arms it, and a second click within 4 s confirms
     pub confirm_logout: Option<Instant>,
@@ -175,6 +183,10 @@ impl Settings {
             message: None,
             ssh_error: None,
             message_lines: Vec::new(),
+            detail: None,
+            error_open: false,
+            error_copied: false,
+            error_lines: Vec::new(),
             ssh_lines: Vec::new(),
             confirm_logout: None,
             daemon: Default::default(),
@@ -199,6 +211,19 @@ impl Settings {
     /// Servers joined before, the current one included
     pub fn servers(&self) -> &[SavedServer] {
         self.status().map_or(&[], |s| &s.servers)
+    }
+
+    /// Says why something failed
+    pub fn failed(&mut self, e: retail_client::local::Failure) {
+        self.detail = e.detail.map(|d| (e.text.clone(), d));
+        (self.error_open, self.error_copied) = (false, false);
+        self.message = Some((e.text, true));
+    }
+
+    /// The full error behind the message shown, if there is more to it
+    pub fn full_error(&self) -> Option<&str> {
+        let (of, detail) = self.detail.as_ref()?;
+        (self.message.as_ref()?.0 == *of).then_some(detail)
     }
 
     pub fn show_form(&self) -> bool {
@@ -400,20 +425,15 @@ impl Settings {
         self.has_own() && self.ssh().is_some_and(|s| s.on)
     }
 
-    /// The "this device" card. The row about AirDrop is for Macs only.
+    /// The "this device" card
     fn network_h(&self) -> f32 {
-        let rows = [
-            self.has_own(),
-            self.ssh().is_some(),
-            self.has_ssh_own(),
-            cfg!(target_os = "macos"),
-        ];
+        let rows = [self.has_own(), self.ssh().is_some(), self.has_ssh_own()];
         let ssh_error = match self.ssh_lines.len() {
             _ if self.ssh().is_none() => 0.0,
             0 => 0.0,
             n => 10.0 + n as f32 * 16.0,
         };
-        268.0 + 64.0 * rows.into_iter().filter(|r| *r).count() as f32 + ssh_error
+        332.0 + 64.0 * rows.into_iter().filter(|r| *r).count() as f32 + ssh_error
     }
 
     /// Breaks what it has to tell into lines, which its height depends on
@@ -429,6 +449,8 @@ impl Settings {
         let w = WIDTH - 2.0 * PAD;
         let message = self.message.as_ref().map_or("", |(m, _)| m);
         self.message_lines = lines(message, 12.5, w - 8.0);
+        let full = self.full_error().filter(|_| self.error_open);
+        self.error_lines = lines(full.unwrap_or_default(), 11.0, w - 8.0);
         let ssh = self.ssh_error.as_ref().map_or("", |(why, _)| why);
         self.ssh_lines = lines(ssh, 12.0, w - 32.0);
     }
@@ -468,6 +490,10 @@ impl Settings {
         let message = match self.message_lines.len() {
             0 => 0.0,
             n => 30.0 + 18.0 * (n - 1) as f32,
+        };
+        let message = match self.full_error() {
+            Some(_) => message + 28.0 + 16.0 * self.error_lines.len() as f32,
+            None => message,
         };
         let network = if self.show_network() {
             40.0 + 14.0 + self.network_h()
@@ -595,6 +621,36 @@ impl Settings {
                 let y0 = y + if i == 0 { 22.0 } else { 10.0 };
                 c.text(line, PAD + 4.0, y0, 12.5, Weight::Regular, color, None);
                 y += if i == 0 { 30.0 } else { 18.0 };
+            }
+            if self.full_error().is_some() {
+                let mut x = PAD + 4.0;
+                let fold = if self.error_open {
+                    tr("Hide full error")
+                } else {
+                    tr("Show full error")
+                };
+                let copy = if self.error_copied {
+                    tr("Copied")
+                } else {
+                    tr("Copy")
+                };
+                let links = [
+                    (fold, SettingsAction::FoldError),
+                    (copy, SettingsAction::CopyError),
+                ];
+                for (label, action) in links {
+                    let lw = c.measure(label, 12.5, Weight::Semibold);
+                    c.text(label, x, y + 14.0, 12.5, Weight::Semibold, t.accent, None);
+                    let r = Rect::from_xywh(x - 4.0, y - 2.0, lw + 8.0, 24.0).unwrap();
+                    self.regions.push((r, action));
+                    x += lw + 18.0;
+                }
+                y += 28.0;
+                for (_, line) in &self.error_lines {
+                    let x = PAD + 4.0;
+                    c.text(line, x, y + 10.0, 11.0, Weight::Regular, t.dim, None);
+                    y += 16.0;
+                }
             }
         }
 
@@ -1516,14 +1572,9 @@ impl Settings {
             }
             y += 10.0 + self.ssh_lines.len() as f32 * 16.0;
         }
-        if cfg!(target_os = "macos") {
-            let steady = (
-                tr("Smoother streaming"),
-                tr("AirDrop and AirPlay pause during streams and downloads."),
-            );
-            let on = s.prefs.steady_wifi;
-            self.switch_row(c, t, y, steady, on, SettingsAction::SteadyWifi(!on));
-        }
+        let steady = (tr("Smoother streaming"), words::smoother_streaming());
+        let on = s.prefs.steady_wifi;
+        self.switch_row(c, t, y, steady, on, SettingsAction::SteadyWifi(!on));
     }
 
     /// A row of the "this device" card: a name, a line about it, a switch

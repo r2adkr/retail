@@ -221,6 +221,10 @@ pub struct ApiError {
     /// Why the server could not be reached, when that is what failed
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<FailReason>,
+    /// All that is known of it, over several lines, for the user to read or
+    /// pass on. In English and without secrets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 /// Why a connection to the server failed, as far as this device can tell
@@ -256,7 +260,9 @@ impl FailReason {
         match self {
             FailReason::Timeout => "no answer: the network may block it, or the server is off",
             FailReason::Refused => "refused: is retail running on the server's computer?",
-            FailReason::Reset => "cut on the way: the network may block VPN connections",
+            FailReason::Reset => {
+                "cut on the way: a firewall may have done it, or the server's address changed"
+            }
             FailReason::Dns => "the server's name could not be looked up",
             FailReason::Unreachable => "no route to the server: is this device online?",
             FailReason::Intercepted => {
@@ -276,6 +282,9 @@ pub struct ConnectionProblem {
     pub reason: FailReason,
     /// The error itself, in English
     pub detail: String,
+    /// The same with every way that was tried, a line each
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub full: Option<String>,
 }
 
 /// `POST /up`
@@ -1192,8 +1201,9 @@ pub struct Prefs {
     /// but not each other
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub relay_for_others: bool,
-    /// On a Mac: AWDL (AirDrop, AirPlay) off while a stream such as a remote
-    /// desktop comes in over Wi-Fi, which it interrupts twice a second
+    /// Smoother streams, such as a remote desktop: what else this device sends
+    /// makes way for one. On a Mac they also go first on Wi-Fi, and AWDL
+    /// (AirDrop, AirPlay), which interrupts it, is off while one comes in.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub steady_wifi: bool,
 }
@@ -1461,6 +1471,7 @@ mod tests {
         let s = serde_json::to_string(&ApiError {
             error: "x".into(),
             reason: Some(FailReason::ProxyAuth),
+            detail: None,
         })
         .unwrap();
         assert!(s.contains(r#""reason":"proxy_auth""#), "{s}");

@@ -763,6 +763,7 @@ fn api_error(status: StatusCode, msg: impl Into<String>) -> Response {
         Json(ApiError {
             error: msg.into(),
             reason: None,
+            detail: None,
         }),
     )
         .into_response()

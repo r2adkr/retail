@@ -110,7 +110,7 @@ pub fn fail_reason(r: FailReason) -> Option<(&'static str, &'static str)> {
         ),
         FailReason::Reset => (
             "The connection was cut on the way",
-            "This network may be blocking VPN connections",
+            "A firewall may have cut it, or the server's address changed",
         ),
         FailReason::Dns => (
             "Could not look up the server's name",
@@ -428,6 +428,15 @@ pub fn file_name(name: &str) -> String {
     }
     let (start, end) = (&chars[..40], &chars[chars.len() - 20..]);
     start.iter().chain(&['…']).chain(end).collect()
+}
+
+/// What "Smoother streaming" does on this system
+pub fn smoother_streaming() -> &'static str {
+    if cfg!(target_os = "macos") {
+        tr("AirDrop and AirPlay pause during streams, and file transfers make way.")
+    } else {
+        tr("File transfers make way for streams.")
+    }
 }
 
 #[cfg(test)]

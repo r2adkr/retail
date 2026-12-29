@@ -10,47 +10,11 @@
 use std::io;
 use std::path::PathBuf;
 
+use crate::smooth::Stream;
+
 const AWDL: &str = "awdl0";
-/// A still remote desktop brings several times as much a second; checks of
-/// the links and keepalives are far below
-const STREAM_BYTES: u64 = 40 << 10;
-/// Seconds in a row that make a stream
-const START: u32 = 3;
-/// Seconds without one that end it
-const END: u32 = 30;
 /// Seconds between looks at which network card is in use
 const LOOK: u32 = 15;
-
-/// Tells from the bytes received so far, taken once a second, whether a
-/// stream comes in
-#[derive(Default)]
-struct Stream {
-    last: Option<u64>,
-    on: bool,
-    /// Seconds in a row that speak against `on`
-    against: u32,
-}
-
-impl Stream {
-    fn second(&mut self, total: u64) -> bool {
-        // Counters that went back belong to a new session
-        let moved = self
-            .last
-            .replace(total)
-            .and_then(|l| total.checked_sub(l))
-            .unwrap_or(0);
-        if (moved >= STREAM_BYTES) == self.on {
-            self.against = 0;
-        } else {
-            self.against += 1;
-            if self.against >= if self.on { END } else { START } {
-                self.on = !self.on;
-                self.against = 0;
-            }
-        }
-        self.on
-    }
-}
 
 /// The parts of the system this needs
 pub trait Radio {

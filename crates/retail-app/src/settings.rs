@@ -21,7 +21,7 @@ use gpui_component::theme::ActiveTheme;
 use gpui_component::{Disableable, IconName, Sizable};
 use retail_client::config::{Config, ThemePref};
 use retail_client::i18n::{LangPref, tr, trf};
-use retail_client::local;
+use retail_client::local::{self, Failure};
 use retail_client::single::{self, Ask};
 use retail_client::trust;
 use retail_client::words::{self, bytes, duration};
@@ -35,7 +35,7 @@ use retail_proto::api::{
 use crate::server::{
     ARMED, Back, LABEL, Said, cell, choices, notice, panel, row, table, title, two_lines,
 };
-use crate::view::{Colors, api, dot, prose, side_button};
+use crate::view::{Colors, api, dot, full_error, prose, side_button};
 
 /// Joining asks the server, and looking for updates GitHub, which may be slow
 const WAIT: Duration = Duration::from_secs(70);
@@ -75,7 +75,9 @@ pub struct Settings {
     /// The network whose removal waits for its second click
     armed: Option<(String, Instant)>,
     /// Why joining failed, and maybe what to do
-    failed: Option<String>,
+    failed: Option<Failure>,
+    /// The full error under it is unfolded
+    full_error: bool,
     /// Something is being allowed for terminals and has not been answered.
     /// What takes it away again waits for nothing.
     allowing: bool,
@@ -200,6 +202,7 @@ impl Settings {
             checking: false,
             armed: None,
             failed: None,
+            full_error: false,
             allowing: false,
             ssh_failed: None,
             shape: Shape::default(),
@@ -365,7 +368,7 @@ impl Settings {
         path: impl Into<String>,
         body: impl serde::Serialize,
         cx: &mut Context<Self>,
-        then: impl FnOnce(&mut Self, Result<&StatusResponse, String>, &mut Context<Self>) + 'static,
+        then: impl FnOnce(&mut Self, Result<&StatusResponse, Failure>, &mut Context<Self>) + 'static,
     ) {
         if self.busy {
             return;
@@ -382,7 +385,7 @@ impl Settings {
         path: String,
         body: impl serde::Serialize,
         cx: &mut Context<Self>,
-        then: impl FnOnce(&mut Self, Result<&StatusResponse, String>, &mut Context<Self>) + 'static,
+        then: impl FnOnce(&mut Self, Result<&StatusResponse, Failure>, &mut Context<Self>) + 'static,
     ) {
         cx.notify();
         let body = serde_json::to_string(&body).unwrap_or_default();
@@ -391,9 +394,9 @@ impl Settings {
                 .background_executor()
                 .spawn(async move {
                     if path.starts_with("/ssh/") {
-                        return retail_client::access::post(api(), &path, &body, WAIT);
+                        return Ok(retail_client::access::post(api(), &path, &body, WAIT)?);
                     }
-                    local::call::<StatusResponse>(api(), "POST", &path, Some(&body), WAIT)
+                    local::try_call::<StatusResponse>(api(), "POST", &path, Some(&body), WAIT)
                 })
                 .await;
             let _ = this.update(cx, |this, cx| {
@@ -430,7 +433,7 @@ impl Settings {
             }
             match r {
                 Err(e) if this.part == Part::Ssh => {
-                    this.ssh_failed = Some(e);
+                    this.ssh_failed = Some(e.text);
                     this.settle(false, cx);
                 }
                 r => said(r, None, cx),
@@ -452,9 +455,9 @@ impl Settings {
             }
             if let Err(e) = r {
                 if this.part != Part::Trust {
-                    return cx.emit(Said(e, true));
+                    return cx.emit(Said(e.text, true));
                 }
-                this.ssh_failed = Some(e);
+                this.ssh_failed = Some(e.text);
                 this.settle(false, cx);
             }
         });
@@ -500,11 +503,12 @@ impl Settings {
         } else if !self.with_key(cx) {
             self.failed = Some(
                 tr("Paste an invite code (retail1.…) or a server address starting with https://")
+                    .to_string()
                     .into(),
             );
             return cx.notify();
         } else if key.is_empty() {
-            self.failed = Some(tr("Enter the auth key from the server").into());
+            self.failed = Some(tr("Enter the auth key from the server").to_string().into());
             return cx.notify();
         } else {
             UpRequest {
@@ -523,8 +527,14 @@ impl Settings {
                 cx.emit(Back);
             }
             // Under the form, which stays as it was
-            Err(e) => this.failed = Some(e),
+            Err(e) => this.fail(e, cx),
         });
+    }
+
+    pub fn fail(&mut self, e: Failure, cx: &mut Context<Self>) {
+        self.failed = Some(e);
+        self.full_error = false;
+        cx.notify();
     }
 
     fn switch(&mut self, server: String, cx: &mut Context<Self>) {
@@ -811,7 +821,14 @@ impl Settings {
                 d.child(field(tr("Auth key"), Input::new(&self.key)))
             })
             .child(field(tr("Device name (optional)"), Input::new(&self.name)))
-            .children(self.failed.clone().map(|e| notice(e, c.red)))
+            .children(self.failed.clone().map(|e| {
+                let open = self.full_error;
+                let fold = cx.listener(|this, _, _, cx| {
+                    this.full_error = !this.full_error;
+                    cx.notify();
+                });
+                (notice(e.text, c.red)).children(e.detail.map(|d| full_error(d, open, c, fold)))
+            }))
             .child(
                 div()
                     .flex()
@@ -995,24 +1012,17 @@ impl Settings {
                 c,
             ));
         }
-        if cfg!(target_os = "macos") {
-            rows.push(
-                self.switch_panel(
-                    "steady-wifi",
-                    tr("Smoother streaming"),
-                    prose(tr(
-                        "AirDrop and AirPlay pause during streams and downloads.",
-                    ))
-                    .into_any_element(),
-                    (p.steady_wifi, |on| PrefsRequest {
-                        steady_wifi: Some(on),
-                        ..Default::default()
-                    }),
-                    c,
-                    cx,
-                ),
-            );
-        }
+        rows.push(self.switch_panel(
+            "steady-wifi",
+            tr("Smoother streaming"),
+            prose(words::smoother_streaming()).into_any_element(),
+            (p.steady_wifi, |on| PrefsRequest {
+                steady_wifi: Some(on),
+                ..Default::default()
+            }),
+            c,
+            cx,
+        ));
         rows
     }
 
@@ -1551,14 +1561,14 @@ pub fn asks_for_terminal(s: &StatusResponse) -> bool {
 
 /// Says that something failed, or `done` when it did not
 fn said(
-    result: Result<&StatusResponse, String>,
+    result: Result<&StatusResponse, Failure>,
     done: Option<&'static str>,
     cx: &mut Context<Settings>,
 ) {
     match (result, done) {
         (Ok(_), Some(text)) => cx.emit(Said(text.into(), false)),
         (Ok(_), None) => {}
-        (Err(e), _) => cx.emit(Said(e.replace('\n', ". "), true)),
+        (Err(e), _) => cx.emit(Said(e.text.replace('\n', ". "), true)),
     }
 }
 

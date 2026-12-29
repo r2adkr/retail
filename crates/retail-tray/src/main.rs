@@ -43,6 +43,7 @@ mod tray;
 mod trust;
 mod ui;
 
+use retail_client::local::Failure;
 use retail_client::single::{self, Ask};
 use retail_client::trust::Do;
 use retail_client::{config, i18n};
@@ -1112,6 +1113,12 @@ impl App {
                 let _ = self.commands.send(Command::CheckUpdate);
             }
             SettingsAction::StartDaemon => self.start_daemon(),
+            SettingsAction::FoldError => st.error_open = !st.error_open,
+            SettingsAction::CopyError => {
+                let text = st.full_error().unwrap_or_default().to_string();
+                let set = |mut c: arboard::Clipboard| c.set_text(text);
+                st.error_copied = arboard::Clipboard::new().and_then(set).is_ok();
+            }
             SettingsAction::InstallUpdate => {
                 st.message = None;
                 let _ = self.commands.send(Command::InstallUpdate);
@@ -1462,7 +1469,7 @@ impl App {
         &mut self,
         origin: Origin,
         kind: ActionKind,
-        result: Result<StatusResponse, String>,
+        result: Result<StatusResponse, Failure>,
     ) {
         match (origin, result) {
             (Origin::Settings, Ok(s)) if kind == ActionKind::Update => {
@@ -1506,7 +1513,7 @@ impl App {
                 self.on_status(Ok(s));
             }
             (Origin::Settings, Err(e)) if kind == ActionKind::Ssh => {
-                self.settings.ssh_failed(Some(e));
+                self.settings.ssh_failed(Some(e.text));
                 let _ = self.commands.send(Command::Refresh);
             }
             (Origin::Settings, Err(e)) => {
@@ -1515,12 +1522,12 @@ impl App {
                 } else if kind != ActionKind::Prefs {
                     self.settings.busy = None;
                 }
-                self.settings.message = Some((e, true));
+                self.settings.failed(e);
             }
             (Origin::Popup, Ok(s)) => self.on_status(Ok(s)),
             (Origin::Popup, Err(e)) => {
                 self.ui.pending = None;
-                self.ui.toast = Some((e.replace('\n', ". "), Instant::now()));
+                self.ui.toast = Some((e.text.replace('\n', ". "), Instant::now()));
             }
         }
     }
@@ -2561,6 +2568,7 @@ mod preview {
             problem: (state == "unreachable").then(|| retail_proto::api::ConnectionProblem {
                 reason: retail_proto::api::FailReason::Timeout,
                 detail: "HTTPS: connecting to 203.0.113.5:443 timed out".into(),
+                full: None,
             }),
             self_node: (backend != BackendState::NeedsLogin).then(|| SelfStatus {
                 hostname: "work-laptop".into(),
@@ -2747,6 +2755,18 @@ mod preview {
                 "registration rejected (HTTP 401): invalid, used or expired auth key".into(),
                 true,
             ));
+        }
+        if state == "join-error" {
+            st.inputs[SERVER].set("retail1sample");
+            st.changing = true;
+            st.adding = true;
+            let why = retail_client::words::fail_reason(retail_proto::api::FailReason::Timeout);
+            let (what, hint) = why.unwrap();
+            st.failed(retail_client::local::Failure {
+                text: format!("{what}\n{hint}"),
+                detail: Some(SAMPLE_ERROR.into()),
+            });
+            st.error_open = true;
         }
         if state == "ssh-error" {
             let why = crate::i18n::tr(
@@ -2967,12 +2987,19 @@ mod preview {
         })
     }
 
+    const SAMPLE_ERROR: &str = "retail 1.7.0, windows
+HTTPS: 192.168.0.59:443: invalid peer certificate: UnknownIssuer; 203.0.113.5:2467: no answer (timed out)
+REALITY: 192.168.0.59:443: REALITY handshake: tls handshake eof; 203.0.113.5:2467: no answer (timed out)
+WebSocket tunnel (http://203.0.113.5:2467): 203.0.113.5:2467: no answer (timed out)
+WebSocket tunnel (http://203.0.113.5:80): WebSocket upgrade: HTTP error: 403 Forbidden
+HTTP polling (http://203.0.113.5:2467): 203.0.113.5:2467: no answer (timed out)";
+
     pub fn render_setup(out: &str, state: &str, os: &str, dark: bool) -> Result<(), String> {
         use crate::setup::{Kind, Os, Setup, Step};
         let fonts = Fonts::load()?;
         let kind = match state {
             "update" => Kind::Update,
-            "join" | "joining" | "newest" | "done-joined" => Kind::Join {
+            "join" | "joining" | "newest" | "done-joined" | "failed-join" => Kind::Join {
                 network: crate::i18n::trf("the retail network \"{name}\"", &[("name", &"family")]),
             },
             "switch" => Kind::Switch {
@@ -2998,7 +3025,14 @@ mod preview {
             "network" | "network-error" => Step::Network,
             "working" | "joining" | "newest" => Step::Working,
             "done" | "done-joined" => Step::Done,
-            "failed" => Step::Failed("retaild did not start: the local API port 127.0.0.1:41112 is taken by another program".into()),
+            "failed" => Step::Failed("retaild did not start: the local API port 127.0.0.1:41112 is taken by another program".to_string().into()),
+            "failed-join" => {
+                let (what, hint) = retail_client::words::fail_reason(retail_proto::api::FailReason::Timeout).unwrap();
+                Step::Failed(retail_client::local::Failure {
+                    text: crate::i18n::trf("Joining failed: {error}", &[("error", &format!("{what}\n{hint}"))]),
+                    detail: Some(SAMPLE_ERROR.into()),
+                })
+            }
             _ => Step::Welcome,
         };
         // `working` mid-way: copied, starting the service
@@ -3020,6 +3054,9 @@ mod preview {
                 )
                 .into(),
             );
+        }
+        if state == "failed-join" {
+            st.code = Some("retail1sample".into());
         }
         if state == "done-joined" {
             st.network = Some(crate::i18n::trf(

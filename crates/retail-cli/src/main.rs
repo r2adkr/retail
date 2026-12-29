@@ -113,8 +113,10 @@ enum Cmd {
         /// but not each other (faster than the server's relay)
         #[arg(long, value_name = "true|false", num_args = 0..=1, default_missing_value = "true")]
         relay_for_others: Option<bool>,
-        /// On a Mac: turn AirDrop and AirPlay off while a remote desktop or
-        /// another stream comes in over Wi-Fi, which they make stutter
+        /// During a remote desktop or another stream: file transfers and
+        /// downloads through this device make way, and on a Mac streams go
+        /// first on Wi-Fi, and AirDrop and AirPlay are off while one comes in
+        /// over it. For both devices of the stream.
         #[arg(long, value_name = "true|false", num_args = 0..=1, default_missing_value = "true")]
         steady_wifi: Option<bool>,
         /// Keep what this device sends under this many Mbit/s (about 90% of

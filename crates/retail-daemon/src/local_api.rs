@@ -317,6 +317,7 @@ fn error(status: StatusCode, msg: impl Into<String>) -> Response {
         Json(ApiError {
             error: msg.into(),
             reason: None,
+            detail: None,
         }),
     )
         .into_response()
@@ -335,6 +336,7 @@ fn not_reached(e: anyhow::Error) -> Response {
         Json(ApiError {
             error: format!("{e:#}"),
             reason,
+            detail: Some(crate::failure::detail(&e)),
         }),
     )
         .into_response()

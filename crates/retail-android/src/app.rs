@@ -151,6 +151,7 @@ fn worded(e: anyhow::Error) -> String {
     let error = ApiError {
         error: format!("{e:#}"),
         reason,
+        detail: None,
     };
     retail_client::local::api_error(&serde_json::to_vec(&error).unwrap_or_default(), 400)
 }

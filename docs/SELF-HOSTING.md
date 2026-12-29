@@ -372,6 +372,6 @@ The daemon looks for a new official release every 6 hours (`retail update --chec
 
 ## Tips
 
-- A game stream or remote desktop that stutters on a Mac over Wi-Fi: turn on **Smoother streaming** in Settings, or `retail set --steady-wifi` (`--steady-wifi false` turns it off again). AirDrop and AirPlay interrupt Wi-Fi about twice a second. With this on they are off while a screen or another steady stream comes in over Wi-Fi, and back about half a minute after it ends. Macs only, off by default.
+- A game stream or remote desktop that stutters: turn on **Smoother streaming** in Settings on both devices, or `retail set --steady-wifi` (`--steady-wifi false` turns it off again). While a stream runs, files and downloads that the device sends are slowed as soon as they make it wait, and get their speed back bit by bit. On a Mac, streams also go first on Wi-Fi, and AirDrop and AirPlay, which interrupt it about twice a second, are off while a stream comes in over Wi-Fi and back about half a minute after it ends. What other devices in the house download, and what the provider's network does, stays as it is. Off by default.
 - Logs: `RUST_LOG=retaild=debug,retail_control=debug`. The service writes them to `C:\ProgramData\retail\retaild.log` on Windows, `/Library/Application Support/retail/retaild.log` on macOS, and the journal on Linux (`journalctl -u retaild`)
 - Turn off automatic router port opening: `RETAIL_NO_PORTMAP=1` (for a VPS with a public IP, say)

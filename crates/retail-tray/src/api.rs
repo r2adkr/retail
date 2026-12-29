@@ -12,7 +12,7 @@ use retail_proto::api::{
     SshAccess, StatusResponse, UpRequest,
 };
 
-use retail_client::local::call;
+use retail_client::local::{Failure, call, try_call};
 use retail_client::server;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -80,7 +80,7 @@ pub enum ApiEvent {
     Action {
         origin: Origin,
         kind: ActionKind,
-        result: Result<StatusResponse, String>,
+        result: Result<StatusResponse, Failure>,
     },
     /// How a server command went, and the server's status after it
     Server(Result<ServerStatus, String>),
@@ -124,7 +124,7 @@ pub fn ssh_access(addr: SocketAddr, req: &SshAccess) -> ApiEvent {
     ApiEvent::Action {
         origin: Origin::Settings,
         kind: ActionKind::Ssh,
-        result: retail_client::access::post(addr, "/ssh/access", &body, wait),
+        result: retail_client::access::post(addr, "/ssh/access", &body, wait).map_err(Into::into),
     }
 }
 
@@ -179,13 +179,13 @@ pub fn spawn(
                         (
                             origin,
                             ActionKind::Up,
-                            call(addr, "POST", "/up", Some(&body), Duration::from_secs(40)),
+                            try_call(addr, "POST", "/up", Some(&body), Duration::from_secs(40)),
                         )
                     }
                     Ok(Command::Down) => (
                         Origin::Popup,
                         ActionKind::Down,
-                        call(addr, "POST", "/down", None, Duration::from_secs(10)),
+                        try_call(addr, "POST", "/down", None, Duration::from_secs(10)),
                     ),
                     Ok(Command::Prefs { req, origin }) => {
                         let body = serde_json::to_string(&req).unwrap_or_default();
@@ -193,13 +193,13 @@ pub fn spawn(
                         (
                             origin,
                             ActionKind::Prefs,
-                            call(addr, "POST", "/prefs", Some(&body), Duration::from_secs(20)),
+                            try_call(addr, "POST", "/prefs", Some(&body), Duration::from_secs(20)),
                         )
                     }
                     Ok(Command::Logout) => (
                         Origin::Settings,
                         ActionKind::Logout,
-                        call(addr, "POST", "/logout", None, Duration::from_secs(10)),
+                        try_call(addr, "POST", "/logout", None, Duration::from_secs(10)),
                     ),
                     Ok(Command::Switch(server)) => {
                         let body =
@@ -207,7 +207,7 @@ pub fn spawn(
                         (
                             Origin::Settings,
                             ActionKind::Switch,
-                            call(
+                            try_call(
                                 addr,
                                 "POST",
                                 "/servers/switch",
@@ -222,7 +222,7 @@ pub fn spawn(
                         (
                             Origin::Settings,
                             ActionKind::Forget,
-                            call(
+                            try_call(
                                 addr,
                                 "POST",
                                 "/servers/forget",
@@ -237,7 +237,7 @@ pub fn spawn(
                             ApiEvent::Action {
                                 origin: Origin::Settings,
                                 kind: ActionKind::Update,
-                                result: call(addr, "POST", "/update/check", None, wait),
+                                result: try_call(addr, "POST", "/update/check", None, wait),
                             }
                         }));
                         continue;
@@ -245,7 +245,7 @@ pub fn spawn(
                     Ok(Command::InstallUpdate) => (
                         Origin::Settings,
                         ActionKind::Update,
-                        call(
+                        try_call(
                             addr,
                             "POST",
                             "/update/install",

@@ -93,6 +93,27 @@ pub fn own_sid() -> std::io::Result<String> {
     }
 }
 
+/// What went wrong: in the user's words, and all that is known of it
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Failure {
+    pub text: String,
+    /// In English, over several lines, without secrets. Only where it says
+    /// more than `text`.
+    pub detail: Option<String>,
+}
+
+impl From<String> for Failure {
+    fn from(text: String) -> Self {
+        Failure { text, detail: None }
+    }
+}
+
+impl From<Failure> for String {
+    fn from(f: Failure) -> Self {
+        f.text
+    }
+}
+
 /// A connection to the daemon: TCP, or on macOS its socket
 pub trait Stream: Read + Write {}
 impl<T: Read + Write> Stream for T {}
@@ -182,7 +203,20 @@ pub fn call<T: serde::de::DeserializeOwned>(
     body: Option<&str>,
     timeout: Duration,
 ) -> Result<T, String> {
-    request(connect(addr, method != "GET", timeout)?, method, path, body)
+    Ok(try_call(addr, method, path, body, timeout)?)
+}
+
+/// `call`, with all that is known when it fails
+pub fn try_call<T: serde::de::DeserializeOwned>(
+    addr: SocketAddr,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+    timeout: Duration,
+) -> Result<T, Failure> {
+    let mut s = connect(addr, method != "GET", timeout)?;
+    say(&mut s, method, path, body.unwrap_or("").as_bytes())?;
+    try_answer(s)
 }
 
 pub fn request<T: serde::de::DeserializeOwned>(
@@ -225,6 +259,10 @@ pub fn say(s: &mut dyn Write, method: &str, path: &str, body: &[u8]) -> Result<(
 
 /// A whole answer to a request
 pub fn answer<T: serde::de::DeserializeOwned>(s: Box<dyn Stream>) -> Result<T, String> {
+    Ok(try_answer(s)?)
+}
+
+fn try_answer<T: serde::de::DeserializeOwned>(s: Box<dyn Stream>) -> Result<T, Failure> {
     let mut raw = Vec::new();
     // Backups are the largest
     s.take(64 << 20)
@@ -233,32 +271,39 @@ pub fn answer<T: serde::de::DeserializeOwned>(s: Box<dyn Stream>) -> Result<T, S
     let split = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
-        .ok_or("malformed response")?;
+        .ok_or_else(|| "malformed response".to_string())?;
     let head = String::from_utf8_lossy(&raw[..split]);
     let code: u16 = head
         .split_whitespace()
         .nth(1)
         .and_then(|c| c.parse().ok())
-        .ok_or("malformed status line")?;
+        .ok_or_else(|| "malformed status line".to_string())?;
     let body = &raw[split + 4..];
     if (200..300).contains(&code) {
-        serde_json::from_slice(body).map_err(|e| format!("bad status JSON: {e}"))
+        serde_json::from_slice(body).map_err(|e| format!("bad status JSON: {e}").into())
     } else {
-        Err(api_error(body, code))
+        Err(failure(body, code))
     }
 }
 
 /// The daemon's error in the user's language: a known message, else why
 /// the server could not be reached (two lines), else as it came
 pub fn api_error(body: &[u8], code: u16) -> String {
+    failure(body, code).text
+}
+
+fn failure(body: &[u8], code: u16) -> Failure {
     let Ok(e) = serde_json::from_slice::<ApiError>(body) else {
-        return format!("HTTP {code}");
+        return format!("HTTP {code}").into();
     };
     // A rejected auth key or a damaged code carries no reason
-    match e.reason.and_then(crate::words::fail_reason) {
+    let text = match e.reason.and_then(crate::words::fail_reason) {
         Some((what, hint)) => format!("{what}\n{hint}"),
-        None => friendly(e.error),
-    }
+        None => friendly(e.error.clone()),
+    };
+    // An older daemon has only the error itself
+    let detail = e.detail.or_else(|| (e.error != text).then_some(e.error));
+    Failure { text, detail }
 }
 
 fn friendly(msg: String) -> String {
@@ -364,5 +409,11 @@ mod tests {
             "The invite code or auth key is wrong, already used, or expired."
         );
         assert_eq!(api_error(b"not json", 502), "HTTP 502");
+        // What it was, word for word, goes along
+        let older = failure(timeout, 400).detail.unwrap();
+        assert!(older.ends_with("203.0.113.5:443 timed out"), "{older}");
+        let all = failure(br#"{"error":"x","reason":"timeout","detail":"a\nb"}"#, 400);
+        assert_eq!(all.detail.as_deref(), Some("a\nb"));
+        assert_eq!(failure(br#"{"error":"odd"}"#, 400).detail, None);
     }
 }

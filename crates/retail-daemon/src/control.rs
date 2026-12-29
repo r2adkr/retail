@@ -215,6 +215,7 @@ fn problem(engine: &Engine, e: &anyhow::Error) {
     engine.set_control_problem(Some(retail_proto::api::ConnectionProblem {
         reason,
         detail: format!("{e:#}"),
+        full: Some(crate::failure::detail(e)),
     }));
 }
 
