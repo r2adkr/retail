@@ -574,6 +574,15 @@ jobs:
           s.serve_forever()
           '@
           $mirror = Start-Process python -ArgumentList "$ca\mirror.py", $rel, "$ca\rel.crt", "$ca\rel.key" -PassThru -RedirectStandardError "$ca\mirror.log"
+          # Python's first start on a new machine can take longer than the
+          # daemon's restart below
+          $t = [Diagnostics.Stopwatch]::StartNew()
+          while ($true) {
+            $c = [Net.Sockets.TcpClient]::new()
+            try { $c.Connect('127.0.0.1', 9443); break } catch { Start-Sleep -Milliseconds 300 } finally { $c.Dispose() }
+            if ($mirror.HasExited -or $t.Elapsed.TotalSeconds -gt 60) { Get-Content "$ca\mirror.log"; throw "the mirror does not listen" }
+          }
+          "the mirror listens after $($t.Elapsed.TotalSeconds) s"
           # The daemon reads where releases are from its environment: the
           # machine's, for the task's next start
           [Environment]::SetEnvironmentVariable('RETAIL_RELEASES', 'https://127.0.0.1:9443', 'Machine')

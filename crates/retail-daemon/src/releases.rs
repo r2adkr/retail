@@ -449,15 +449,17 @@ async fn open(host: &str, port: u16) -> Result<retail_control::BoxIo> {
         crate::happy::connect_many(host, port, &[]),
     )
     .await;
-    if let Ok(Ok(tcp)) = direct {
-        return Ok(Box::new(tcp));
-    }
+    let why = match direct {
+        Ok(Ok(tcp)) => return Ok(Box::new(tcp)),
+        Ok(Err(e)) => e.to_string(),
+        Err(_) => "no answer (timed out)".into(),
+    };
     for p in crate::proxy::current() {
         if let Ok(io) = p.connect(host, port).await {
             return Ok(io);
         }
     }
-    bail!("cannot reach {host}")
+    bail!("cannot reach {host} ({why})")
 }
 
 async fn read_head<S: tokio::io::AsyncRead + Unpin>(s: &mut S) -> Result<(String, Vec<u8>)> {
