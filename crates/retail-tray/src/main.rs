@@ -705,6 +705,8 @@ impl App {
         self.settings.changing = false;
         self.settings.adding = false;
         self.settings.server_menu = None;
+        self.settings.menu = None;
+        self.settings.account_open = false;
         self.settings.confirm_logout = None;
         self.settings.ssh_failed(None);
         self.settings.inputs[AUTH_KEY].clear();
@@ -1100,7 +1102,11 @@ impl App {
                 always_own: Some(on),
                 ..Default::default()
             }),
-            SettingsAction::LangMenu => {}
+            SettingsAction::FoldAccount => {
+                st.account_open = !st.account_open;
+                st.confirm_logout = None;
+            }
+            SettingsAction::Menu(_) => {}
             SettingsAction::Lang(pref) => {
                 self.config = Config::change(|c| c.language = pref);
                 i18n::set(pref);
@@ -1245,7 +1251,7 @@ impl App {
         let st = &mut self.settings;
         match &event.logical_key {
             Key::Named(NamedKey::Escape) => {
-                if std::mem::take(&mut st.lang_open) || st.server_menu.take().is_some() {
+                if st.menu.take().is_some() || st.server_menu.take().is_some() {
                     return;
                 }
                 if st.focus.take().is_none() {
@@ -1851,11 +1857,13 @@ impl ApplicationHandler<UserEvent> for App {
                         None => {}
                     }
                     let action = self.settings.action_at(at.0, at.1);
-                    // Any click closes the language list; its own button toggles it
-                    let was_open = std::mem::take(&mut self.settings.lang_open);
+                    // Any click closes an open list; its own button toggles it
+                    let open = self.settings.menu.take();
                     let menu = self.settings.server_menu.take();
                     match action {
-                        Some(SettingsAction::LangMenu) => self.settings.lang_open = !was_open,
+                        Some(SettingsAction::Menu(m)) => {
+                            self.settings.menu = (open != Some(m)).then_some(m)
+                        }
                         Some(SettingsAction::ServerMenu(i)) => {
                             self.settings.server_menu = (menu != Some(i)).then_some(i)
                         }
@@ -2692,7 +2700,8 @@ mod preview {
             crate::LangPref::System,
         );
         st.view = sample(match state {
-            "change" | "server-menu" | "many-servers" | "language" => "connected",
+            "change" | "server-menu" | "many-servers" | "language" | "theme" | "upload"
+            | "account" => "connected",
             "ssh-error" => "port",
             "info" => "info",
             "info-many" => "many",
@@ -2700,7 +2709,13 @@ mod preview {
             "join" => "login",
             _ => state,
         });
-        st.lang_open = state == "language";
+        st.menu = match state {
+            "language" => Some(crate::settings::Menu::Lang),
+            "theme" => Some(crate::settings::Menu::Theme),
+            "upload" => Some(crate::settings::Menu::UploadLimit),
+            _ => None,
+        };
+        st.account_open = state == "account";
         if state == "port" {
             st.own_files_from.extend(st.server());
         }

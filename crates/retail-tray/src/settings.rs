@@ -3,6 +3,7 @@ use std::time::{Duration, Instant};
 
 use retail_proto::api::{
     BackendState, PeerStatus, PortState, SavedServer, SshStatus, SshUnavailable, StatusResponse,
+    UpdateStatus,
 };
 use tiny_skia::{Color, Pixmap, Rect};
 
@@ -34,6 +35,14 @@ pub enum Tab {
     Info,
 }
 
+/// The lists to choose one thing from
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Menu {
+    UploadLimit,
+    Theme,
+    Lang,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum SettingsAction {
     /// Shows or hides the full error under the message
@@ -55,8 +64,10 @@ pub enum SettingsAction {
     Logout,
     Theme(ThemePref),
     Lang(LangPref),
-    /// Opens or closes the language list
-    LangMenu,
+    /// Shows or hides the server's address and the buttons to leave it
+    FoldAccount,
+    /// Opens or closes a list to choose from
+    Menu(Menu),
     AdvertiseExit(bool),
     OpenRouterPort(bool),
     RelayForOthers(bool),
@@ -75,10 +86,22 @@ pub enum SettingsAction {
     StartDaemon,
 }
 
-/// What clicking the upload limit steps through, in Mbit/s (0: none)
+/// The upload limits to choose from, in Mbit/s (0: none)
 const UPLOAD_STEPS: [u32; 9] = [0, 5, 10, 20, 50, 100, 200, 500, 1000];
-/// The About card: version, then the update row and the automatic-update toggle
-const ABOUT_H: f32 = 60.0 + 64.0 + 60.0;
+/// Where the first card starts, and what is between a card and the next: the
+/// title of that one, and its line above the card
+const TOP: f32 = 72.0;
+const GAP: f32 = 34.0;
+const TITLE_H: f32 = 12.0;
+/// A row of a card with a line about it, and one without
+const TALL: f32 = 60.0;
+const LOW: f32 = 48.0;
+/// The card about the quality of connections
+const QUALITY_H: f32 = 2.0 * TALL + LOW;
+/// The version, with room for a progress bar
+const VERSION_H: f32 = 66.0;
+/// What the card at the top adds when it is open
+const ACCOUNT_H: f32 = 8.0 + 2.0 * 50.0 + 8.0 + BUTTON_H + 16.0;
 const ROW_H: f32 = 50.0;
 /// What a row with a switch has beside its text
 const SWITCH_W: f32 = 100.0;
@@ -116,8 +139,11 @@ pub struct Settings {
     pub lang: LangPref,
     /// `Config::own_files_from`
     pub own_files_from: BTreeSet<String>,
-    /// The language list is showing
-    pub lang_open: bool,
+    /// The list that is showing, and where the button that opened it was drawn
+    pub menu: Option<Menu>,
+    menu_at: Rect,
+    /// The card at the top shows all it has
+    pub account_open: bool,
     pub cursor: Option<(f32, f32)>,
     pub inputs: [TextInput; 3],
     pub focus: Option<usize>,
@@ -166,7 +192,9 @@ impl Settings {
             theme,
             lang,
             own_files_from: BTreeSet::new(),
-            lang_open: false,
+            menu: None,
+            menu_at: Rect::from_xywh(0.0, 0.0, 1.0, 1.0).unwrap(),
+            account_open: false,
             cursor: None,
             inputs: [
                 TextInput::new("retail1.…", false),
@@ -274,7 +302,7 @@ impl Settings {
 
     /// Whether (x, y) is over the saved servers
     fn over_server_list(&self, x: f32, y: f32) -> bool {
-        let top = 76.0 + 14.0 + 8.0;
+        let top = TOP + 8.0;
         let bottom = top + self.servers().len().min(MAX_ROWS) as f32 * ROW_H;
         self.tab == Tab::General
             && self.show_list()
@@ -352,13 +380,13 @@ impl Settings {
         }
     }
 
-    /// The about card has the update rows only while retaild answers
-    fn about_h(&self) -> f32 {
-        if matches!(self.view, View::Status(_)) {
-            ABOUT_H
-        } else {
-            60.0
-        }
+    /// The card about the app: the update rows only while retaild answers
+    fn app_h(&self) -> f32 {
+        let auto = match self.view {
+            View::Status(_) => LOW,
+            _ => 0.0,
+        };
+        2.0 * LOW + auto + VERSION_H
     }
 
     fn card_h(&self) -> f32 {
@@ -372,7 +400,8 @@ impl Settings {
             View::Status(_) if self.show_list() => {
                 8.0 + self.servers().len().min(MAX_ROWS) as f32 * ROW_H + 14.0 + BUTTON_H + 18.0
             }
-            View::Status(_) => 16.0 + 2.0 * 50.0 + BUTTON_H + 26.0,
+            View::Status(_) if self.account_open => TALL + ACCOUNT_H,
+            View::Status(_) => TALL,
             // Room for the start button, or for the progress bar
             View::Offline if self.daemon.text().2.is_some() => 92.0 + 16.0,
             View::Offline => 92.0 + 48.0,
@@ -380,7 +409,7 @@ impl Settings {
         }
     }
 
-    /// The "this device" section (exit-node offer) shows once logged in
+    /// What this device does in its network shows once logged in
     fn show_network(&self) -> bool {
         self.logged_in() && !self.show_form() && !self.show_list()
     }
@@ -425,15 +454,39 @@ impl Settings {
         self.has_own() && self.ssh().is_some_and(|s| s.on)
     }
 
-    /// The "this device" card
-    fn network_h(&self) -> f32 {
-        let rows = [self.has_own(), self.ssh().is_some(), self.has_ssh_own()];
-        let ssh_error = match self.ssh_lines.len() {
+    /// What this device lets others do: which switches there are, and whether
+    /// each is on
+    fn allowed(&self, s: &StatusResponse) -> Vec<(Allow, bool)> {
+        let files = (self.server()).is_some_and(|s| self.own_files_from.contains(&s));
+        let ssh = self.ssh();
+        [
+            (self.has_own(), Allow::Files, files),
+            (ssh.is_some(), Allow::Ssh, ssh.is_some_and(|s| s.on)),
+            (
+                self.has_ssh_own(),
+                Allow::SshOwn,
+                ssh.is_some_and(|s| s.always_own),
+            ),
+            (true, Allow::Exit, s.prefs.advertise_exit_node),
+            (true, Allow::Relay, s.prefs.relay_for_others),
+        ]
+        .into_iter()
+        .filter_map(|(shown, what, on)| shown.then_some((what, on)))
+        .collect()
+    }
+
+    /// Room for why a switch about terminals did not work
+    fn ssh_error_h(&self) -> f32 {
+        match self.ssh_lines.len() {
             _ if self.ssh().is_none() => 0.0,
             0 => 0.0,
-            n => 10.0 + n as f32 * 16.0,
-        };
-        332.0 + 64.0 * rows.into_iter().filter(|r| *r).count() as f32 + ssh_error
+            n => 8.0 + n as f32 * 16.0,
+        }
+    }
+
+    fn allow_h(&self) -> f32 {
+        let rows = self.status().map_or(0, |s| self.allowed(s).len());
+        rows as f32 * TALL + self.ssh_error_h()
     }
 
     /// Breaks what it has to tell into lines, which its height depends on
@@ -485,8 +538,7 @@ impl Settings {
             };
             return self.peers_top() + list + 24.0;
         }
-        // Mirrors `render`: title, then the sections (label 14 + content),
-        // 40 between sections, 24 bottom padding
+        // Mirrors `render`: the title, then the cards, 24 bottom padding
         let message = match self.message_lines.len() {
             0 => 0.0,
             n => 30.0 + 18.0 * (n - 1) as f32,
@@ -496,23 +548,15 @@ impl Settings {
             None => message,
         };
         let network = if self.show_network() {
-            40.0 + 14.0 + self.network_h()
+            2.0 * (GAP + TITLE_H) + QUALITY_H + self.allow_h()
         } else {
             0.0
         };
-        76.0 + (14.0 + self.card_h() + message)
-            + network
-            + 40.0
-            + (14.0 + 44.0)
-            + 40.0
-            + (14.0 + 44.0)
-            + 40.0
-            + (14.0 + self.about_h())
-            + 24.0
+        TOP + self.card_h() + message + network + GAP + TITLE_H + self.app_h() + 24.0
     }
 
     pub fn action_at(&self, x: f32, y: f32) -> Option<SettingsAction> {
-        // Last drawn is on top (the open language list)
+        // Last drawn is on top (an open list)
         self.regions
             .iter()
             .rev()
@@ -546,10 +590,8 @@ impl Settings {
             self.info(&mut c, &t);
             return;
         }
-        let mut y = 76.0;
+        let mut y = TOP;
 
-        section(&mut c, &t, tr("Connection"), y);
-        y += 14.0;
         let card_h = self.card_h();
         c.fill_rrect(PAD, y, WIDTH - 2.0 * PAD, card_h, 12.0, t.surface);
         let inner_x = PAD + 16.0;
@@ -610,7 +652,7 @@ impl Settings {
                 self.form(&mut c, &t, inner_x, y + 16.0, inner_w)
             }
             View::Status(_) if self.show_list() => self.server_list(&mut c, &t, y),
-            View::Status(s) => self.account(&mut c, &t, &s, inner_x, y + 16.0, inner_w),
+            View::Status(s) => self.account(&mut c, &t, &s, y),
         }
         y += card_h;
         if let Some((_, error)) = &self.message {
@@ -657,66 +699,34 @@ impl Settings {
         if self.show_network()
             && let View::Status(s) = self.view.clone()
         {
-            y += 40.0;
-            section(&mut c, &t, tr("This device"), y);
-            y += 14.0;
-            self.network(&mut c, &t, &s, y);
-            y += self.network_h();
+            y += GAP;
+            section(&mut c, &t, tr("Connection quality"), y);
+            y += TITLE_H;
+            self.quality(&mut c, &t, &s, y);
+            y += QUALITY_H;
+
+            y += GAP;
+            section(&mut c, &t, tr("Allowed to other devices"), y);
+            let on = self.allowed(&s).iter().filter(|(_, on)| *on).count();
+            let count = match on {
+                0 => tr("All off").to_string(),
+                n => trf("{n} on", &[("n", &n)]),
+            };
+            let cw = c.measure(&count, 10.5, Weight::Semibold);
+            let cx = WIDTH - PAD - 4.0 - cw;
+            c.text(&count, cx, y, 10.5, Weight::Semibold, t.dim, None);
+            y += TITLE_H;
+            self.allow(&mut c, &t, &s, y);
+            y += self.allow_h();
         }
 
-        y += 40.0;
-        section(&mut c, &t, tr("Appearance"), y);
-        y += 14.0;
-        let themes = [ThemePref::System, ThemePref::Light, ThemePref::Dark]
-            .map(|p| (p == self.theme, theme_label(p), SettingsAction::Theme(p)));
-        self.segmented(&mut c, &t, y, &themes);
-        y += 44.0;
+        y += GAP;
+        section(&mut c, &t, tr("App"), y);
+        y += TITLE_H;
+        self.app(&mut c, &t, y);
 
-        y += 40.0;
-        section(&mut c, &t, tr("Language"), y);
-        y += 14.0;
-        let lang_y = y;
-        self.dropdown(&mut c, &t, y);
-        y += 44.0;
-
-        y += 40.0;
-        section(&mut c, &t, tr("About"), y);
-        y += 14.0;
-        c.fill_rrect(PAD, y, WIDTH - 2.0 * PAD, self.about_h(), 12.0, t.surface);
-        c.text(
-            &format!("retail {}", env!("CARGO_PKG_VERSION")),
-            inner_x,
-            y + 26.0,
-            13.5,
-            Weight::Semibold,
-            t.text,
-            None,
-        );
-        let daemon = match &self.view {
-            View::Status(s) => match s.state {
-                BackendState::Running => tr("retaild running · connected"),
-                BackendState::Stopped => tr("retaild running · disconnected"),
-                BackendState::NeedsLogin => tr("retaild running · login needed"),
-            },
-            View::Offline if self.daemon.restarting() => tr("Restarting retail…"),
-            View::Offline => tr("retaild is not running"),
-            View::Loading => tr("Checking retaild…"),
-        };
-        c.text(
-            daemon,
-            inner_x,
-            y + 45.0,
-            12.0,
-            Weight::Regular,
-            t.dim,
-            Some(inner_w),
-        );
-        if let View::Status(s) = self.view.clone() {
-            self.updates(&mut c, &t, &s, y + 60.0);
-        }
-
-        if self.lang_open {
-            self.lang_list(&mut c, &t, lang_y);
+        if let Some(menu) = self.menu {
+            self.menu_list(&mut c, &t, menu, h);
         }
         if let Some(i) = self.server_menu
             && self.show_list()
@@ -1181,45 +1191,76 @@ impl Settings {
     }
 
     /// The closed picker: the current language and a chevron
-    fn dropdown(&mut self, c: &mut Canvas, t: &Theme, y: f32) {
-        let (x, w) = (PAD, WIDTH - 2.0 * PAD);
-        let r = Rect::from_xywh(x, y, w, 40.0).unwrap();
-        let bg = if self.hovered(&r) || self.lang_open {
+    /// A button that shows what is chosen, and opens the list of `menu`
+    fn picker(&mut self, c: &mut Canvas, t: &Theme, y: f32, menu: Menu, label: &str) {
+        const H: f32 = 30.0;
+        let w = c.measure(label, 13.0, Weight::Regular) + 42.0;
+        let (x, y) = (WIDTH - PAD - 16.0 - w, y + (LOW - H) / 2.0);
+        let r = Rect::from_xywh(x, y, w, H).unwrap();
+        let open = self.menu == Some(menu);
+        let bg = if open || self.hovered(&r) {
             t.hover
         } else {
-            t.surface
+            t.bg
         };
-        c.fill_rrect(x, y, w, 40.0, 10.0, bg);
-        if self.lang_open {
-            c.stroke_rrect_w(x + 0.75, y + 0.75, w - 1.5, 38.5, 10.0, 1.5, t.accent);
-        }
+        c.fill_rrect(x, y, w, H, 8.0, bg);
+        c.stroke_rrect(x + 0.5, y + 0.5, w - 1.0, H - 1.0, 8.0, t.border);
         c.text(
-            self.lang.label(),
-            x + 16.0,
-            y + 25.0,
-            13.5,
+            label,
+            x + 12.0,
+            y + 19.5,
+            13.0,
             Weight::Regular,
             t.text,
-            Some(w - 56.0),
+            None,
         );
-        let (cx, cy) = (x + w - 22.0, y + 20.0);
-        let (dx, dy) = if self.lang_open {
-            (5.0, -2.5)
-        } else {
-            (5.0, 2.5)
-        };
-        c.line((cx - dx, cy - dy), (cx, cy + dy), 1.6, t.dim);
-        c.line((cx, cy + dy), (cx + dx, cy - dy), 1.6, t.dim);
-        self.regions.push((r, SettingsAction::LangMenu));
+        chevron(c, t, x + w - 16.0, y + H / 2.0, open);
+        if open {
+            self.menu_at = r;
+        }
+        self.regions.push((r, SettingsAction::Menu(menu)));
     }
 
-    /// The open list, drawn over the page above the picker since the window
-    /// has little room below it
-    fn lang_list(&mut self, c: &mut Canvas, t: &Theme, picker_y: f32) {
-        const ITEM_H: f32 = 34.0;
-        let (x, w) = (PAD, WIDTH - 2.0 * PAD);
-        let h = LangPref::ALL.len() as f32 * ITEM_H + 8.0;
-        let y = picker_y - 6.0 - h;
+    /// What is in a list: (chosen, label, action) each
+    fn choices(&self, menu: Menu) -> Vec<(bool, String, SettingsAction)> {
+        match menu {
+            Menu::UploadLimit => {
+                let now = self.status().and_then(|s| s.prefs.upload_limit_mbit);
+                (UPLOAD_STEPS.into_iter())
+                    .map(|m| {
+                        let chosen = m == now.unwrap_or(0);
+                        (chosen, limit_label(m), SettingsAction::UploadLimit(m))
+                    })
+                    .collect()
+            }
+            Menu::Theme => [ThemePref::System, ThemePref::Light, ThemePref::Dark]
+                .map(|p| {
+                    let chosen = p == self.theme;
+                    (chosen, theme_label(p).into(), SettingsAction::Theme(p))
+                })
+                .into(),
+            Menu::Lang => (LangPref::ALL.into_iter())
+                .map(|p| (p == self.lang, p.label().into(), SettingsAction::Lang(p)))
+                .collect(),
+        }
+    }
+
+    /// The open list, over the page: under its button, or above that where
+    /// the page (`page_h` tall) ends too soon
+    fn menu_list(&mut self, c: &mut Canvas, t: &Theme, menu: Menu, page_h: f32) {
+        const ITEM_H: f32 = 32.0;
+        let choices = self.choices(menu);
+        let widest = (choices.iter())
+            .map(|(_, l, _)| c.measure(l, 13.0, Weight::Semibold))
+            .fold(0.0, f32::max);
+        let (w, h) = (widest + 64.0, choices.len() as f32 * ITEM_H + 8.0);
+        let at = self.menu_at;
+        let x = at.right() - w;
+        let y = if at.bottom() + 4.0 + h + 8.0 <= page_h {
+            at.bottom() + 4.0
+        } else {
+            at.top() - 8.0 - h
+        };
         // A soft shadow, then the card
         c.fill_rrect(
             x - 1.0,
@@ -1232,218 +1273,121 @@ impl Settings {
         c.fill_rrect(x, y, w, h, 11.0, if self.dark { t.surface } else { t.bg });
         c.stroke_rrect(x + 0.5, y + 0.5, w - 1.0, h - 1.0, 11.0, t.border);
         // The whole card catches clicks, so a click between items doesn't fall through
-        self.regions.push((
-            Rect::from_xywh(x, y, w, h).unwrap(),
-            SettingsAction::LangMenu,
-        ));
-        for (i, pref) in LangPref::ALL.into_iter().enumerate() {
+        let card = Rect::from_xywh(x, y, w, h).unwrap();
+        self.regions.push((card, SettingsAction::Menu(menu)));
+        for (i, (chosen, label, action)) in choices.into_iter().enumerate() {
             let iy = y + 4.0 + i as f32 * ITEM_H;
             let r = Rect::from_xywh(x + 4.0, iy, w - 8.0, ITEM_H).unwrap();
             if self.hovered(&r) {
                 c.fill_rrect(x + 4.0, iy, w - 8.0, ITEM_H, 7.0, t.hover);
             }
-            let selected = pref == self.lang;
-            let weight = if selected {
+            let weight = if chosen {
                 Weight::Semibold
             } else {
                 Weight::Regular
             };
-            c.text(
-                pref.label(),
-                x + 16.0,
-                iy + 22.0,
-                13.5,
-                weight,
-                t.text,
-                Some(w - 60.0),
-            );
-            if selected {
-                let (cx, cy) = (x + w - 26.0, iy + ITEM_H / 2.0);
+            c.text(&label, x + 16.0, iy + 20.5, 13.0, weight, t.text, None);
+            if chosen {
+                let (cx, cy) = (x + w - 22.0, iy + ITEM_H / 2.0);
                 c.line((cx - 5.0, cy), (cx - 1.5, cy + 3.5), 1.8, t.accent);
                 c.line((cx - 1.5, cy + 3.5), (cx + 5.0, cy - 3.5), 1.8, t.accent);
             }
-            self.regions.push((r, SettingsAction::Lang(pref)));
+            self.regions.push((r, action));
         }
     }
 
-    /// New releases: where things stand, a button, and the automatic toggle
-    fn updates(&mut self, c: &mut Canvas, t: &Theme, s: &StatusResponse, y: f32) {
-        let (x, w) = (PAD, WIDTH - 2.0 * PAD);
-        let ix = x + 16.0;
-        c.hline(ix, x + w - 16.0, y, t.border);
+    /// How the app looks, its language, and new releases
+    fn app(&mut self, c: &mut Canvas, t: &Theme, y: f32) {
+        card(c, t, y, self.app_h());
+        row(c, t, y, true, tr("Appearance"), None, SWITCH_W);
+        self.picker(c, t, y, Menu::Theme, theme_label(self.theme));
+        let y = y + LOW;
+        row(c, t, y, false, tr("Language"), None, SWITCH_W);
+        self.picker(c, t, y, Menu::Lang, self.lang.label());
+        let y = y + LOW;
+        let version = format!("retail {}", env!("CARGO_PKG_VERSION"));
+        let s = match self.view.clone() {
+            View::Status(s) => s,
+            View::Offline => {
+                let state = if self.daemon.restarting() {
+                    tr("Restarting retail…")
+                } else {
+                    tr("retaild is not running")
+                };
+                return row(c, t, y, false, &version, Some((state, t.dim)), SWITCH_W);
+            }
+            View::Loading => {
+                let state = Some((tr("Checking retaild…"), t.dim));
+                return row(c, t, y, false, &version, state, SWITCH_W);
+            }
+        };
         let u = &s.update;
-        let staged = u.installing.then_some(u.stage).flatten();
+        let auto = tr("Install updates automatically");
+        row(c, t, y, false, auto, None, SWITCH_W);
+        let on = s.prefs.auto_update;
+        let action = SettingsAction::AutoUpdate(!on);
+        self.switch(c, t, y + LOW / 2.0, on, u.supported, action);
+        self.version(c, t, u, &version, y + LOW);
+    }
+
+    /// The version, or what there is to say about a newer one, and a button
+    fn version(&mut self, c: &mut Canvas, t: &Theme, u: &UpdateStatus, version: &str, y: f32) {
+        let (ix, w) = (PAD + 16.0, WIDTH - 2.0 * PAD);
         let (line, sub, tone) = words::update(u);
+        let news = u.available || u.installing || u.error.is_some();
+        let (line, sub) = match (news, u.supported && u.latest.is_none()) {
+            (true, _) => (line, sub),
+            (_, true) => (version.to_string(), sub),
+            (_, false) => (version.to_string(), line),
+        };
         let color = match tone {
-            words::Tone::Off => t.dim,
             words::Tone::Bad => t.red,
             _ if u.available && !u.installing => t.accent,
             _ => t.text,
         };
-        let busy = self.is_checking() || u.installing;
         let (label, style, action) = if u.available {
-            (
-                tr("Update now"),
-                Style::Primary,
-                SettingsAction::InstallUpdate,
-            )
-        } else if self.is_checking() {
-            (
-                tr("Checking…"),
-                Style::Secondary,
-                SettingsAction::CheckUpdate,
-            )
+            let install = SettingsAction::InstallUpdate;
+            (tr("Update now"), Style::Primary, install)
         } else {
-            (
-                tr("Check now"),
-                Style::Secondary,
-                SettingsAction::CheckUpdate,
-            )
+            let label = if self.is_checking() {
+                tr("Checking…")
+            } else {
+                tr("Check now")
+            };
+            (label, Style::Secondary, SettingsAction::CheckUpdate)
         };
         let bw = c.measure(label, 13.0, Weight::Semibold) + 28.0;
-        c.text(
-            &line,
-            ix,
-            y + 27.0,
-            13.5,
-            Weight::Regular,
-            color,
-            Some(w - 48.0 - bw),
-        );
-        c.text(
-            &sub,
-            ix,
-            y + 45.0,
-            11.5,
-            Weight::Regular,
-            t.dim,
-            Some(w - 48.0 - bw),
-        );
-        if let Some(stage) = staged {
-            crate::ui::progress_bar(
-                c,
-                t,
-                ix,
-                y + 53.0,
-                w - 48.0 - bw,
-                words::stage_fraction(stage, u.done_bytes, u.total_bytes),
-            );
+        c.hline(ix, WIDTH - PAD - 16.0, y, t.border);
+        let room = w - 48.0 - bw;
+        for (text, y, px, color) in [
+            (&line, y + 27.0, 13.5, color),
+            (&sub, y + 45.0, 11.5, t.dim),
+        ] {
+            c.text(text, ix, y, px, Weight::Regular, color, Some(room));
+        }
+        if let Some(stage) = u.installing.then_some(u.stage).flatten() {
+            let done = words::stage_fraction(stage, u.done_bytes, u.total_bytes);
+            crate::ui::progress_bar(c, t, ix, y + 53.0, room, done);
         }
         if u.supported {
-            self.button(
-                c,
-                t,
-                label,
-                x + w - 16.0 - bw,
-                y + 15.0,
-                bw,
-                style,
-                !busy,
-                action,
-            );
-        }
-
-        let y = y + 64.0;
-        c.hline(ix, x + w - 16.0, y, t.border);
-        c.text(
-            tr("Install updates automatically"),
-            ix,
-            y + 26.0,
-            13.5,
-            Weight::Regular,
-            t.text,
-            Some(w - 100.0),
-        );
-        c.text(
-            tr("Otherwise retail lets you know when one is out."),
-            ix,
-            y + 44.0,
-            11.5,
-            Weight::Regular,
-            t.dim,
-            Some(w - 100.0),
-        );
-        let on = s.prefs.auto_update;
-        let (tw, th) = (42.0, 24.0);
-        let (tx, ty) = (x + w - 16.0 - tw, y + 18.0);
-        let r = Rect::from_xywh(tx - 6.0, ty - 6.0, tw + 12.0, th + 12.0).unwrap();
-        let track = if on { t.accent } else { t.gray };
-        let track = if self.hovered(&r) {
-            shade(track, if self.dark { 1.12 } else { 0.92 })
-        } else {
-            track
-        };
-        let track = if u.supported {
-            track
-        } else {
-            with_alpha(track, 0.5)
-        };
-        c.fill_rrect(tx, ty, tw, th, th / 2.0, track);
-        let kx = if on {
-            tx + tw - th / 2.0
-        } else {
-            tx + th / 2.0
-        };
-        c.circle(kx, ty + th / 2.0, th / 2.0 - 3.0, t.knob);
-        if u.supported {
-            self.regions.push((r, SettingsAction::AutoUpdate(!on)));
+            let enabled = !self.is_checking() && !u.installing;
+            let x = WIDTH - PAD - 16.0 - bw;
+            self.button(c, t, label, x, y + 16.0, bw, style, enabled, action);
         }
     }
 
-    fn network(&mut self, c: &mut Canvas, t: &Theme, s: &StatusResponse, y: f32) {
-        let (x, w) = (PAD, WIDTH - 2.0 * PAD);
-        c.fill_rrect(x, y, w, self.network_h(), 12.0, t.surface);
-        let ix = x + 16.0;
-        c.text(
-            tr("Offer as exit node"),
-            ix,
-            y + 32.0,
-            13.5,
-            Weight::Regular,
-            t.text,
-            None,
-        );
-        c.text(
-            tr("Other devices can reach the internet through this one."),
-            ix,
-            y + 50.0,
-            11.5,
-            Weight::Regular,
-            t.dim,
-            Some(w - 100.0),
-        );
-        let on = s.prefs.advertise_exit_node;
-        let (tw, th) = (42.0, 24.0);
-        let (tx, ty) = (x + w - 16.0 - tw, y + 22.0);
-        let r = Rect::from_xywh(tx - 6.0, ty - 6.0, tw + 12.0, th + 12.0).unwrap();
-        let track = if on { t.accent } else { t.gray };
-        let track = if self.hovered(&r) {
-            shade(track, if self.dark { 1.12 } else { 0.92 })
-        } else {
-            track
-        };
-        c.fill_rrect(tx, ty, tw, th, th / 2.0, track);
-        let kx = if on {
-            tx + tw - th / 2.0
-        } else {
-            tx + th / 2.0
-        };
-        c.circle(kx, ty + th / 2.0, th / 2.0 - 3.0, t.knob);
-        self.regions.push((r, SettingsAction::AdvertiseExit(!on)));
+    /// What makes connections better
+    fn quality(&mut self, c: &mut Canvas, t: &Theme, s: &StatusResponse, y: f32) {
+        card(c, t, y, QUALITY_H);
+        let about = Some((words::smoother_streaming(), t.dim));
+        row(c, t, y, true, tr("Smoother streaming"), about, SWITCH_W);
+        let on = s.prefs.steady_wifi;
+        let action = SettingsAction::SteadyWifi(!on);
+        self.switch(c, t, y + TALL / 2.0, on, true, action);
 
-        let y = y + 76.0;
-        c.hline(ix, x + w - 16.0, y, t.border);
-        c.text(
-            tr("Open a router port"),
-            ix,
-            y + 26.0,
-            13.5,
-            Weight::Regular,
-            t.text,
-            Some(w - 100.0),
-        );
+        let y = y + TALL;
         let on = s.prefs.open_router_port;
-        let (sub, color) = match s.router_port.as_ref().filter(|_| on) {
+        let (about, color) = match s.router_port.as_ref().filter(|_| on) {
             Some(PortState::Opened { method, port }) => (
                 trf(
                     "Opened with {method} · UDP {port}",
@@ -1463,172 +1407,131 @@ impl Settings {
                 t.dim,
             ),
         };
-        c.text(
-            &sub,
-            ix,
-            y + 44.0,
-            11.5,
-            Weight::Regular,
-            color,
-            Some(w - 100.0),
-        );
-        let (tw, th) = (42.0, 24.0);
-        let (tx, ty) = (x + w - 16.0 - tw, y + 18.0);
-        let r = Rect::from_xywh(tx - 6.0, ty - 6.0, tw + 12.0, th + 12.0).unwrap();
-        let track = if on { t.accent } else { t.gray };
-        let track = if self.hovered(&r) {
-            shade(track, if self.dark { 1.12 } else { 0.92 })
-        } else {
-            track
-        };
-        c.fill_rrect(tx, ty, tw, th, th / 2.0, track);
-        let kx = if on {
-            tx + tw - th / 2.0
-        } else {
-            tx + th / 2.0
-        };
-        c.circle(kx, ty + th / 2.0, th / 2.0 - 3.0, t.knob);
-        self.regions.push((r, SettingsAction::OpenRouterPort(!on)));
+        let about = Some((about.as_str(), color));
+        row(c, t, y, false, tr("Open a router port"), about, SWITCH_W);
+        let action = SettingsAction::OpenRouterPort(!on);
+        self.switch(c, t, y + TALL / 2.0, on, true, action);
 
-        let y = y + 64.0;
-        c.hline(ix, x + w - 16.0, y, t.border);
-        c.text(
-            tr("Upload limit"),
-            ix,
-            y + 26.0,
-            13.5,
-            Weight::Regular,
-            t.text,
-            Some(w - 140.0),
-        );
-        let sub = tr("Keeps games quick during downloads.");
-        c.text(
-            sub,
-            ix,
-            y + 44.0,
-            11.5,
-            Weight::Regular,
-            t.dim,
-            Some(w - 140.0),
-        );
-        let now = s.prefs.upload_limit_mbit.unwrap_or(0);
-        let label = if now == 0 {
-            tr("None").to_string()
-        } else {
-            format!("{now} Mbit/s")
-        };
-        let next = UPLOAD_STEPS.iter().copied().find(|&m| m > now).unwrap_or(0);
-        let bw = c.measure(&label, 13.0, Weight::Semibold).max(64.0) + 28.0;
-        self.button(
-            c,
-            t,
-            &label,
-            x + w - 16.0 - bw,
-            y + 14.0,
-            bw,
-            Style::Secondary,
-            true,
-            SettingsAction::UploadLimit(next),
-        );
-
-        let relay = (
-            tr("Relay for others"),
-            tr("Devices that cannot connect directly go through this one."),
-        );
-        let on = s.prefs.relay_for_others;
-        let y = y + 64.0;
-        self.switch_row(c, t, y, relay, on, SettingsAction::RelayForOthers(!on));
-
-        let mut y = y + 64.0;
-        if self.has_own() {
-            let which = words::own_devices(s);
-            let files = (tr("Always accept files from my devices"), which.as_str());
-            let on = self
-                .server()
-                .is_some_and(|s| self.own_files_from.contains(&s));
-            self.switch_row(c, t, y, files, on, SettingsAction::TakeOwnFiles(!on));
-            y += 64.0;
-        }
-        if let Some(ssh) = self.ssh() {
-            let (on, about) = (ssh.on, words::ssh(ssh));
-            let row = (tr("Receive terminals (SSH)"), about.as_str());
-            self.switch_row(c, t, y, row, on, SettingsAction::Ssh(!on));
-            y += 64.0;
-        }
-        if self.has_ssh_own() {
-            let on = self.ssh().is_some_and(|s| s.always_own);
-            let own = (
-                tr("Always allow SSH from my devices"),
-                tr("Each is asked about only the first time."),
-            );
-            self.switch_row(c, t, y, own, on, SettingsAction::SshAlwaysOwn(!on));
-            y += 64.0;
-        }
-        if self.ssh().is_some() && !self.ssh_lines.is_empty() {
-            for (i, (first, line)) in self.ssh_lines.iter().enumerate() {
-                let color = if *first { t.red } else { t.dim };
-                let y0 = y + 8.0 + i as f32 * 16.0;
-                c.text(line, ix, y0, 12.0, Weight::Regular, color, None);
-            }
-            y += 10.0 + self.ssh_lines.len() as f32 * 16.0;
-        }
-        let steady = (tr("Smoother streaming"), words::smoother_streaming());
-        let on = s.prefs.steady_wifi;
-        self.switch_row(c, t, y, steady, on, SettingsAction::SteadyWifi(!on));
+        let y = y + TALL;
+        row(c, t, y, false, tr("Upload limit"), None, 150.0);
+        let label = limit_label(s.prefs.upload_limit_mbit.unwrap_or(0));
+        self.picker(c, t, y, Menu::UploadLimit, &label);
     }
 
-    /// A row of the "this device" card: a name, a line about it, a switch
-    fn switch_row(
+    /// What other devices may do with this one
+    fn allow(&mut self, c: &mut Canvas, t: &Theme, s: &StatusResponse, y: f32) {
+        card(c, t, y, self.allow_h());
+        let rows = self.allowed(s);
+        let last_ssh = (rows.iter()).rposition(|(w, _)| matches!(w, Allow::Ssh | Allow::SshOwn));
+        let mut y = y;
+        for (i, (what, on)) in rows.into_iter().enumerate() {
+            let ssh = self.ssh().map(words::ssh).unwrap_or_default();
+            let (name, about, action) = match what {
+                Allow::Files => (
+                    tr("Always accept files"),
+                    tr("Those from my devices are saved without asking."),
+                    SettingsAction::TakeOwnFiles(!on),
+                ),
+                Allow::Ssh => (
+                    tr("Receive terminals (SSH)"),
+                    ssh.as_str(),
+                    SettingsAction::Ssh(!on),
+                ),
+                Allow::SshOwn => (
+                    tr("Always allow SSH from my devices"),
+                    tr("Each is asked about only the first time."),
+                    SettingsAction::SshAlwaysOwn(!on),
+                ),
+                Allow::Exit => (
+                    tr("Offer as exit node"),
+                    tr("Other devices can reach the internet through this one."),
+                    SettingsAction::AdvertiseExit(!on),
+                ),
+                Allow::Relay => (
+                    tr("Relay for others"),
+                    tr("Devices that cannot connect directly go through this one."),
+                    SettingsAction::RelayForOthers(!on),
+                ),
+            };
+            row(c, t, y, i == 0, name, Some((about, t.dim)), SWITCH_W);
+            self.switch(c, t, y + TALL / 2.0, on, true, action);
+            y += TALL;
+            if last_ssh == Some(i) && !self.ssh_lines.is_empty() {
+                for (i, (first, line)) in self.ssh_lines.iter().enumerate() {
+                    let color = if *first { t.red } else { t.dim };
+                    let (x, y0) = (PAD + 16.0, y + 8.0 + i as f32 * 16.0);
+                    c.text(line, x, y0, 12.0, Weight::Regular, color, None);
+                }
+                y += self.ssh_error_h();
+            }
+        }
+    }
+
+    /// A switch at the right of a card, around `cy`
+    fn switch(
         &mut self,
         c: &mut Canvas,
         t: &Theme,
-        y: f32,
-        (name, about): (&str, &str),
+        cy: f32,
         on: bool,
+        enabled: bool,
         action: SettingsAction,
     ) {
-        let (x, w) = (PAD, WIDTH - 2.0 * PAD);
-        let ix = x + 16.0;
-        c.hline(ix, x + w - 16.0, y, t.border);
-        let width = w - SWITCH_W;
-        for (text, y, px, color) in [
-            (name, y + 26.0, 13.5, t.text),
-            (about, y + 44.0, 11.5, t.dim),
-        ] {
-            let px = fit(px, width, |px| c.measure(text, px, Weight::Regular));
-            c.text(text, ix, y, px, Weight::Regular, color, Some(width));
-        }
-        let (tw, th) = (42.0, 24.0);
-        let (tx, ty) = (x + w - 16.0 - tw, y + 18.0);
-        let r = Rect::from_xywh(tx - 6.0, ty - 6.0, tw + 12.0, th + 12.0).unwrap();
+        let (w, h) = (42.0, 24.0);
+        let (x, y) = (WIDTH - PAD - 16.0 - w, cy - h / 2.0);
+        let r = Rect::from_xywh(x - 6.0, y - 6.0, w + 12.0, h + 12.0).unwrap();
         let track = if on { t.accent } else { t.gray };
-        let track = if self.hovered(&r) {
+        let track = if !enabled {
+            with_alpha(track, 0.5)
+        } else if self.hovered(&r) {
             shade(track, if self.dark { 1.12 } else { 0.92 })
         } else {
             track
         };
-        c.fill_rrect(tx, ty, tw, th, th / 2.0, track);
-        let kx = if on {
-            tx + tw - th / 2.0
-        } else {
-            tx + th / 2.0
-        };
-        c.circle(kx, ty + th / 2.0, th / 2.0 - 3.0, t.knob);
-        self.regions.push((r, action));
+        c.fill_rrect(x, y, w, h, h / 2.0, track);
+        let kx = if on { x + w - h / 2.0 } else { x + h / 2.0 };
+        c.circle(kx, cy, h / 2.0 - 3.0, t.knob);
+        if enabled {
+            self.regions.push((r, action));
+        }
     }
 
-    fn account(&mut self, c: &mut Canvas, t: &Theme, s: &StatusResponse, x: f32, y: f32, w: f32) {
-        let server = s.server.as_deref().unwrap_or("—");
-        label_value(c, t, tr("Server address"), server, x, y, w);
-        let device = match &s.self_node {
-            Some(me) => format!("{} · {}", me.hostname, me.ip),
-            None => "—".into(),
+    /// This device and its server in a line; a click shows their addresses
+    /// and the ways out
+    fn account(&mut self, c: &mut Canvas, t: &Theme, s: &StatusResponse, y: f32) {
+        let (x, w) = (PAD + 16.0, WIDTH - 2.0 * PAD - 32.0);
+        let head = Rect::from_xywh(PAD, y, WIDTH - 2.0 * PAD, TALL).unwrap();
+        if self.hovered(&head) {
+            c.fill_rrect(PAD, y, head.width(), TALL, 12.0, t.hover);
+        }
+        let name = s.self_node.as_ref().map_or("—", |me| &me.hostname);
+        let server = server_label(s.server.as_deref().unwrap_or("—"));
+        let state = match s.state {
+            BackendState::Running if s.control_connected => {
+                trf("{server} · connected", &[("server", &server)])
+            }
+            BackendState::Running => format!("{server} · {}", tr("Not connected")),
+            _ => format!("{server} · {}", tr("Disconnected")),
         };
-        label_value(c, t, tr("This device"), &device, x, y + 50.0, w);
+        row(c, t, y, true, name, Some((&state, t.dim)), 72.0);
+        let cx = WIDTH - PAD - 24.0;
+        chevron(c, t, cx, y + TALL / 2.0, self.account_open);
+        self.regions.push((head, SettingsAction::FoldAccount));
+        if !self.account_open {
+            return;
+        }
 
-        let by = y + 2.0 * 50.0 + 10.0;
+        let y = y + TALL;
+        c.hline(x, x + w, y, t.border);
+        let address = s.server.as_deref().unwrap_or("—");
+        label_value(c, t, tr("Server address"), address, x, y + 8.0, w);
+        let ip = (s.self_node.as_ref()).map_or("—".into(), |me| me.ip.to_string());
+        label_value(c, t, tr("This device"), &ip, x, y + 58.0, w);
+
+        let by = y + 8.0 + 2.0 * 50.0 + 8.0;
         let change = tr("Change server");
-        let change_w = c.measure(change, 13.0, Weight::Semibold).max(104.0) + 32.0;
+        let change_w = c.measure(change, 13.0, Weight::Semibold) + 32.0;
+        let action = SettingsAction::StartChange;
         self.button(
             c,
             t,
@@ -1638,7 +1541,7 @@ impl Settings {
             change_w,
             Style::Secondary,
             true,
-            SettingsAction::StartChange,
+            action,
         );
         let (label, style) = if self.logout_armed() {
             (tr("Click again to log out"), Style::Danger)
@@ -1648,17 +1551,8 @@ impl Settings {
             (tr("Log out"), Style::Secondary)
         };
         let lw = c.measure(label, 13.0, Weight::Semibold) + 32.0;
-        self.button(
-            c,
-            t,
-            label,
-            x + w - lw,
-            by,
-            lw,
-            style,
-            !self.is_busy(),
-            SettingsAction::Logout,
-        );
+        let (lx, idle) = (x + w - lw, !self.is_busy());
+        self.button(c, t, label, lx, by, lw, style, idle, SettingsAction::Logout);
     }
 
     fn form(&mut self, c: &mut Canvas, t: &Theme, x: f32, y: f32, w: f32) {
@@ -1864,56 +1758,62 @@ impl Settings {
             self.regions.push((r, action));
         }
     }
+}
 
-    /// A row of choices: (selected, label, action) each
-    fn segmented(
-        &mut self,
-        c: &mut Canvas,
-        t: &Theme,
-        y: f32,
-        options: &[(bool, &str, SettingsAction)],
-    ) {
-        let w = WIDTH - 2.0 * PAD;
-        c.fill_rrect(PAD, y, w, 40.0, 10.0, t.surface);
-        let seg = (w - 8.0) / options.len() as f32;
-        for (i, (selected, label, action)) in options.iter().enumerate() {
-            let sx = PAD + 4.0 + i as f32 * seg;
-            let r = Rect::from_xywh(sx, y + 4.0, seg, 32.0).unwrap();
-            let selected = *selected;
-            if selected {
-                c.fill_rrect(
-                    sx,
-                    y + 4.0,
-                    seg,
-                    32.0,
-                    7.0,
-                    if self.dark { t.hover } else { t.bg },
-                );
-            } else if self.hovered(&r) {
-                c.fill_rrect(sx, y + 4.0, seg, 32.0, 7.0, with_alpha(t.hover, 0.6));
-            }
-            let weight = if selected {
-                Weight::Semibold
-            } else {
-                Weight::Regular
-            };
-            let lw = c.measure(label, 13.0, weight);
-            let color = if selected { t.text } else { t.dim };
-            c.text(
-                label,
-                sx + (seg - lw) / 2.0,
-                y + 25.0,
-                13.0,
-                weight,
-                color,
-                None,
-            );
-            self.regions.push((r, action.clone()));
-        }
+/// What this device lets others do
+#[derive(Clone, Copy, PartialEq)]
+enum Allow {
+    Files,
+    Ssh,
+    /// Under the one before: one's own come in unasked
+    SshOwn,
+    Exit,
+    Relay,
+}
+
+fn card(c: &mut Canvas, t: &Theme, y: f32, h: f32) {
+    c.fill_rrect(PAD, y, WIDTH - 2.0 * PAD, h, 12.0, t.surface);
+}
+
+/// What a row of a card says: a name, and a line about it if it needs one.
+/// `beside` is what the row has besides its text.
+fn row(
+    c: &mut Canvas,
+    t: &Theme,
+    y: f32,
+    first: bool,
+    name: &str,
+    about: Option<(&str, Color)>,
+    beside: f32,
+) {
+    let ix = PAD + 16.0;
+    if !first {
+        c.hline(ix, WIDTH - PAD - 16.0, y, t.border);
+    }
+    let width = WIDTH - 2.0 * PAD - beside;
+    let name_y = if about.is_some() { 25.0 } else { 29.0 };
+    let name = Some((name, name_y, 13.5, t.text));
+    let about = about.map(|(about, color)| (about, 43.0, 11.5, color));
+    for (text, dy, px, color) in name.into_iter().chain(about) {
+        let px = fit(px, width, |px| c.measure(text, px, Weight::Regular));
+        c.text(text, ix, y + dy, px, Weight::Regular, color, Some(width));
     }
 }
 
-/// A server URL as people say it: no scheme, no default port
+/// Points down, or up at what it opened
+fn chevron(c: &mut Canvas, t: &Theme, cx: f32, cy: f32, open: bool) {
+    let (dx, dy) = (4.5, if open { -2.25 } else { 2.25 });
+    c.line((cx - dx, cy - dy), (cx, cy + dy), 1.6, t.dim);
+    c.line((cx, cy + dy), (cx + dx, cy - dy), 1.6, t.dim);
+}
+
+fn limit_label(mbit: u32) -> String {
+    match mbit {
+        0 => tr("None").into(),
+        n => format!("{n} Mbit/s"),
+    }
+}
+
 fn theme_label(p: ThemePref) -> &'static str {
     match p {
         ThemePref::System => tr("System"),
@@ -1999,9 +1899,9 @@ mod tests {
         assert!(see(&mut s, false) && see(&mut s, false));
     }
 
-    /// A line that is too long ends in dots, and these say who gets in
+    /// A line that is too long ends in dots, and most of these say who gets in
     #[test]
-    fn the_rows_about_terminals_fit() {
+    fn the_rows_fit() {
         let fonts = Fonts::load().unwrap();
         let mut long = Vec::new();
         for (en, px) in [
@@ -2010,6 +1910,23 @@ mod tests {
             ("They open as {account}. New devices are asked about.", 11.5),
             ("Always allow SSH from my devices", 13.5),
             ("Each is asked about only the first time.", 11.5),
+            ("Always accept files", 13.5),
+            ("Those from my devices are saved without asking.", 11.5),
+            ("Offer as exit node", 13.5),
+            (
+                "Other devices can reach the internet through this one.",
+                11.5,
+            ),
+            ("Relay for others", 13.5),
+            (
+                "Devices that cannot connect directly go through this one.",
+                11.5,
+            ),
+            (
+                "Devices elsewhere connect directly, not via the relay.",
+                11.5,
+            ),
+            ("Install updates automatically", 13.5),
         ] {
             for text in crate::i18n::in_all(en) {
                 let text = text.replace("{account}", "server-c");
@@ -2022,5 +1939,88 @@ mod tests {
             }
         }
         assert!(long.is_empty(), "{long:#?}");
+    }
+
+    fn showing(state: serde_json::Value) -> Settings {
+        let mut s = Settings::new(false, ThemePref::Light, LangPref::En);
+        s.view = View::Status(Box::new(serde_json::from_value(state).unwrap()));
+        s
+    }
+
+    fn drawn(s: &mut Settings, fonts: &Fonts) {
+        let mut pix = Pixmap::new(WIDTH as u32, s.height() as u32).unwrap();
+        s.render(fonts, &mut pix, 1.0);
+    }
+
+    fn at(s: &Settings, action: &SettingsAction) -> Rect {
+        let found = s.regions.iter().find(|(_, a)| a == action);
+        found.unwrap_or_else(|| panic!("no {action:?}")).0
+    }
+
+    /// Every setting is still there, each inside the page, and none over another
+    #[test]
+    fn every_setting_can_be_reached() {
+        let fonts = Fonts::load().unwrap();
+        let mut s = showing(serde_json::json!({
+            "state": "running", "control_connected": true, "peers": [],
+            "server": "https://vpn.example.com", "ssh": {"on": true},
+            "update": {
+                "current": "1.0.0", "available": false, "installing": false, "supported": true,
+            },
+        }));
+        drawn(&mut s, &fonts);
+        let folded = s.height();
+        assert!(!s.regions.iter().any(|(_, a)| *a == SettingsAction::Logout));
+        s.account_open = true;
+        drawn(&mut s, &fonts);
+        assert_eq!(s.height(), folded + ACCOUNT_H);
+        let all = [
+            SettingsAction::StartChange,
+            SettingsAction::Logout,
+            SettingsAction::SteadyWifi(true),
+            SettingsAction::OpenRouterPort(true),
+            SettingsAction::Menu(Menu::UploadLimit),
+            SettingsAction::TakeOwnFiles(true),
+            SettingsAction::Ssh(false),
+            SettingsAction::SshAlwaysOwn(true),
+            SettingsAction::AdvertiseExit(true),
+            SettingsAction::RelayForOthers(true),
+            SettingsAction::Menu(Menu::Theme),
+            SettingsAction::Menu(Menu::Lang),
+            SettingsAction::AutoUpdate(true),
+            SettingsAction::CheckUpdate,
+        ];
+        let mut above = 0.0;
+        for action in &all {
+            let r = at(&s, action);
+            let (x, y) = ((r.left() + r.right()) / 2.0, (r.top() + r.bottom()) / 2.0);
+            assert_eq!(s.action_at(x, y).as_ref(), Some(action));
+            // The two buttons to leave a server are side by side
+            assert!(y >= above && r.bottom() < s.height(), "{action:?}");
+            above = y;
+        }
+    }
+
+    #[test]
+    fn a_list_stays_on_the_page_and_chooses() {
+        let fonts = Fonts::load().unwrap();
+        let mut s = showing(serde_json::json!({
+            "state": "running", "control_connected": true, "peers": [],
+        }));
+        for (menu, n) in [
+            (Menu::UploadLimit, UPLOAD_STEPS.len()),
+            (Menu::Theme, 3),
+            (Menu::Lang, LangPref::ALL.len()),
+        ] {
+            s.menu = Some(menu);
+            drawn(&mut s, &fonts);
+            let list = &s.regions[s.regions.len() - n - 1..];
+            assert_eq!(list[0].1, SettingsAction::Menu(menu));
+            let card = list[0].0;
+            assert!(card.top() > 0.0 && card.bottom() < s.height(), "{menu:?}");
+            for (r, action) in list[1..].iter().cloned() {
+                assert_eq!(s.action_at(r.left() + 9.0, r.top() + 9.0), Some(action));
+            }
+        }
     }
 }
